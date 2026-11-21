@@ -1392,6 +1392,8 @@
   "autopilot.modePanel.channelPreferenceHint": "When enabled, otherwise equal candidates matching the request protocol receive preference. Disabling removes only this preference score; eligibility, protocol conversion, priority, health checks, and failover remain unchanged.",
   "autopilot.modePanel.rateLimitDiscovery": "Enable rate limiting",
   "autopilot.modePanel.rateLimitDiscoveryHint": "Apply automatically discovered RPM and concurrency limits to requests. Manual limits and upstream 429 failover remain active.",
+  "autopilot.modePanel.keyAutoWeight": "Enable automatic key weighting",
+  "autopilot.modePanel.keyAutoWeightHint": "Demote keys based on recent success rate and consecutive failures, on top of manual weights. Enabled by default; independent of Kill Switch and rate limiting, without disabling circuits or model restrictions.",
   "autopilot.modePanel.killSwitchActive": "Kill switch is active. Smart routing is forced off. Disable the kill switch first to use other modes.",
   "autopilot.modePanel.killSwitchForced": "The AUTOPILOT_KILL_SWITCH environment variable is forcing an emergency stop; it cannot be disabled in the Web console.",
   "autopilot.modePanel.costPreference": "Cost Preference",

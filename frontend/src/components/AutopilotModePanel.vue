@@ -134,6 +134,17 @@
           <div class="text-caption text-medium-emphasis mt-1">
             {{ t('autopilot.modePanel.rateLimitDiscoveryHint') }}
           </div>
+          <v-switch
+            v-model="localConfig.keyAutoWeightEnabled"
+            :label="t('autopilot.modePanel.keyAutoWeight')"
+            color="primary"
+            density="compact"
+            hide-details
+            class="mt-3"
+          />
+          <div class="text-caption text-medium-emphasis mt-1">
+            {{ t('autopilot.modePanel.keyAutoWeightHint') }}
+          </div>
         </div>
 
         <!-- 保存按钮 -->
@@ -191,6 +202,7 @@ watch(() => props.config, (newCfg) => {
   localConfig.racingEnabled = newCfg.racingEnabled ?? false
   localConfig.channelPreferenceEnabled = newCfg.channelPreferenceEnabled ?? true
   localConfig.rateLimitDiscoveryEnabled = newCfg.rateLimitDiscoveryEnabled
+  localConfig.keyAutoWeightEnabled = newCfg.keyAutoWeightEnabled ?? true
 }, { deep: true })
 
 // 场景模式选项
@@ -254,6 +266,7 @@ const hasChanges = computed(() => {
     || (localConfig.racingEnabled ?? false) !== (props.config.racingEnabled ?? false)
     || (localConfig.channelPreferenceEnabled ?? true) !== (props.config.channelPreferenceEnabled ?? true)
     || localConfig.rateLimitDiscoveryEnabled !== props.config.rateLimitDiscoveryEnabled
+    || (localConfig.keyAutoWeightEnabled ?? true) !== (props.config.keyAutoWeightEnabled ?? true)
 })
 
 // 保存普通配置
@@ -271,6 +284,7 @@ function resetConfig() {
   localConfig.racingEnabled = props.config.racingEnabled ?? false
   localConfig.channelPreferenceEnabled = props.config.channelPreferenceEnabled ?? true
   localConfig.rateLimitDiscoveryEnabled = props.config.rateLimitDiscoveryEnabled
+  localConfig.keyAutoWeightEnabled = props.config.keyAutoWeightEnabled ?? true
 }
 
 // 深拷贝配置（只拷贝前端需要的字段）
@@ -286,6 +300,7 @@ function cloneConfig(src: SmartRoutingConfig): SmartRoutingConfig {
     racingEnabled: src.racingEnabled,
     channelPreferenceEnabled: src.channelPreferenceEnabled ?? true,
     rateLimitDiscoveryEnabled: src.rateLimitDiscoveryEnabled,
+    keyAutoWeightEnabled: src.keyAutoWeightEnabled ?? true,
   }
 }
 </script>

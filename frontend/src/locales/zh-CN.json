@@ -1392,6 +1392,8 @@
   "autopilot.modePanel.channelPreferenceHint": "开启时，同等条件下优先选择与请求协议相同的渠道；关闭后仅取消这项偏好评分，不改变渠道资格、协议转换、优先级、健康检查或故障转移。",
   "autopilot.modePanel.rateLimitDiscovery": "启用限流",
   "autopilot.modePanel.rateLimitDiscoveryHint": "控制自动发现的 RPM 和并发限额是否应用到请求；不关闭手工限额或上游 429 故障转移。",
+  "autopilot.modePanel.keyAutoWeight": "启用自动权重",
+  "autopilot.modePanel.keyAutoWeightHint": "根据 Key 近期成功率和连续失败自动降权，叠加手动权重排序；默认开启，不影响熔断与模型限制，独立于急停和限流开关。",
   "autopilot.modePanel.killSwitchActive": "急停开关已激活，智能路由已强制关闭。请先关闭急停开关以启用其他模式。",
   "autopilot.modePanel.killSwitchForced": "环境变量 AUTOPILOT_KILL_SWITCH 正在强制急停；Web 管理界面无法关闭此状态。",
   "autopilot.modePanel.costPreference": "价格偏好",

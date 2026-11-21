@@ -1750,6 +1750,7 @@ export interface SmartRoutingConfig {
   racingEnabled?: boolean
   channelPreferenceEnabled?: boolean
   rateLimitDiscoveryEnabled: boolean
+  keyAutoWeightEnabled?: boolean
 }
 
 /** PUT /smart-routing/config 请求体，只包含允许持久化的配置字段。 */
@@ -1760,6 +1761,7 @@ export interface SmartRoutingConfigUpdate {
   racingEnabled?: boolean
   channelPreferenceEnabled?: boolean
   rateLimitDiscoveryEnabled?: boolean
+  keyAutoWeightEnabled?: boolean
 }
 
 export interface CandidateScore {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/gin-gonic/gin"
@@ -21,7 +22,7 @@ func setupRoutingConfigRouter(deps *RoutingConfigDeps) *gin.Engine {
 	return r
 }
 
-func newRoutingConfigTestManager(t *testing.T, killSwitch bool) (*config.ConfigManager, string) {
+func newRoutingConfigTestManager(t *testing.T, killSwitch bool, scheduler ...*config.SchedulerConfig) (*config.ConfigManager, string) {
 	t.Helper()
 	dir := t.TempDir()
 	configFile := filepath.Join(dir, "config.json")
@@ -29,7 +30,11 @@ func newRoutingConfigTestManager(t *testing.T, killSwitch bool) (*config.ConfigM
 	autopilotConfig.KillSwitch = killSwitch
 	autopilotConfig.CostPreference.Mode = "balanced"
 	autopilotConfig.Scenario.Mode = "auto"
-	data, err := json.Marshal(config.Config{AutopilotRouting: autopilotConfig})
+	cfg := config.Config{AutopilotRouting: autopilotConfig}
+	if len(scheduler) > 0 {
+		cfg.Scheduler = scheduler[0]
+	}
+	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("序列化测试配置失败: %v", err)
 	}
@@ -61,6 +66,191 @@ func decodeRoutingConfigResponse(t *testing.T, recorder *httptest.ResponseRecord
 		t.Fatalf("解析 RoutingConfigResponse 失败: %v; body=%s", err, recorder.Body.String())
 	}
 	return response
+}
+
+func assertRoutingKeyAutoWeight(t *testing.T, recorder *httptest.ResponseRecorder, want bool) {
+	t.Helper()
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := response["keyAutoWeightEnabled"].(bool); !ok || got != want {
+		t.Fatalf("keyAutoWeightEnabled=%v want=%v; body=%s", response["keyAutoWeightEnabled"], want, recorder.Body.String())
+	}
+}
+
+func TestGetRoutingConfigKeyAutoWeightDefaultsToTrue(t *testing.T) {
+	// GET must use persisted scheduler settings, not the process-global runtime flag.
+	disabled := false
+	config.ApplySchedulerTuning(config.SchedulerConfig{KeyAutoWeight: &disabled})
+	t.Cleanup(func() { config.ApplySchedulerTuning(config.SchedulerConfig{}) })
+	for _, initial := range []*config.SchedulerConfig{nil, {}} {
+		manager, _ := newRoutingConfigTestManager(t, false, initial)
+		router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+		assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodGet, ""), true)
+	}
+}
+
+func TestPutRoutingConfigKeyAutoWeightCreatesMissingScheduler(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false)
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodPut, `{"keyAutoWeightEnabled":false}`), false)
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved config.Config
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Scheduler == nil || saved.Scheduler.KeyAutoWeight == nil || saved.Scheduler.KeyAutoWeightEnabled() {
+		t.Fatalf("missing explicit scheduler.keyAutoWeight=false on disk: %s", data)
+	}
+}
+
+func TestPutRoutingConfigUnrelatedUpdatePreservesDisabledKeyAutoWeight(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false, &config.SchedulerConfig{KeyAutoWeight: routingBool(false)})
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	// Leave runtime enabled to ensure responses reflect the manager's scheduler.
+	config.ApplySchedulerTuning(config.SchedulerConfig{})
+	for _, body := range []string{
+		`{"channelPreferenceEnabled":false}`, `{"rateLimitDiscoveryEnabled":false}`,
+		`{"racingEnabled":false}`, `{"costPreference":"quality_first"}`,
+		`{"scenario":"hard_problem"}`, `{"killSwitch":true}`,
+	} {
+		assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodPut, body), false)
+	}
+	assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodGet, ""), false)
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved config.Config
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Scheduler == nil || saved.Scheduler.KeyAutoWeight == nil || saved.Scheduler.KeyAutoWeightEnabled() {
+		t.Fatal("unrelated update did not preserve explicit keyAutoWeight=false on disk")
+	}
+}
+
+func TestPutRoutingConfigKeyAutoWeightPersistsAndAppliesRuntime(t *testing.T) {
+	disabled, enabled := false, true
+	manager, configFile := newRoutingConfigTestManager(t, false, &config.SchedulerConfig{
+		PromptAffinityFallback: &disabled, KeyAutoWeight: &enabled, StreamRepetitionLoopDetection: &disabled,
+	})
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	config.ApplySchedulerTuning(*manager.GetConfig().Scheduler)
+	t.Cleanup(func() { config.ApplySchedulerTuning(config.SchedulerConfig{}) })
+	for _, want := range []bool{false, true} {
+		before := manager.GetConfig().Scheduler
+		callbacks := make(chan config.Config, 1)
+		manager.RegisterOnConfigChange(func(cfg config.Config) {
+			config.ApplySchedulerTuning(*cfg.Scheduler)
+			callbacks <- cfg
+		})
+		body := `{"keyAutoWeightEnabled":false}`
+		if want {
+			body = `{"keyAutoWeightEnabled":true}`
+		}
+		assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodPut, body), want)
+		select {
+		case cfg := <-callbacks:
+			if cfg.Scheduler.KeyAutoWeightEnabled() != want || config.RuntimeKeyAutoWeightEnabled() != want {
+				t.Fatal("successful save did not apply scheduler callback to runtime")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("successful save did not fire config change callback")
+		}
+		if before.KeyAutoWeightEnabled() == want {
+			t.Fatal("setter modified the previous GetConfig scheduler snapshot")
+		}
+		data, err := os.ReadFile(configFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var root map[string]any
+		if err := json.Unmarshal(data, &root); err != nil {
+			t.Fatal(err)
+		}
+		scheduler, ok := root["scheduler"].(map[string]any)
+		if !ok || scheduler["keyAutoWeight"] != want || scheduler["promptAffinityFallback"] != false || scheduler["streamRepetitionLoopDetection"] != false {
+			t.Fatalf("disk scheduler not preserved: %+v", scheduler)
+		}
+		if autopilot, ok := root["autopilot"].(map[string]any); ok {
+			if _, exists := autopilot["keyAutoWeightEnabled"]; exists {
+				t.Fatal("keyAutoWeightEnabled must not be persisted under autopilot")
+			}
+		}
+		assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodGet, ""), want)
+		if err := manager.Close(); err != nil {
+			t.Fatal(err)
+		}
+		manager, err = config.NewConfigManager(configFile, filepath.Join(filepath.Dir(configFile), "backups"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = manager.Close() })
+		router = setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+		assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodGet, ""), want)
+	}
+}
+
+func TestPutRoutingConfigKeyAutoWeightSaveFailureKeepsMemoryAndCallbacks(t *testing.T) {
+	for _, initial := range []*config.SchedulerConfig{nil, {}, {KeyAutoWeight: routingBool(false)}, {KeyAutoWeight: routingBool(true)}} {
+		t.Run(string(mustJSON(t, initial)), func(t *testing.T) {
+			manager, configFile := newRoutingConfigTestManager(t, false, initial)
+			router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+			before := manager.GetConfig().Scheduler
+			beforeJSON := mustJSON(t, before)
+			callbacks := make(chan config.Config, 1)
+			manager.RegisterOnConfigChange(func(cfg config.Config) { callbacks <- cfg })
+			want := before.KeyAutoWeightEnabled()
+			config.ApplySchedulerTuning(config.SchedulerConfig{KeyAutoWeight: &want})
+			t.Cleanup(func() { config.ApplySchedulerTuning(config.SchedulerConfig{}) })
+			// A directory at the config path forces write failure even when run as root.
+			if err := os.Remove(configFile); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(configFile, 0700); err != nil {
+				t.Fatal(err)
+			}
+			body := `{"keyAutoWeightEnabled":false}`
+			if !want {
+				body = `{"keyAutoWeightEnabled":true}`
+			}
+			response := performRoutingConfigRequest(router, http.MethodPut, body)
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("PUT status=%d want=500 body=%s", response.Code, response.Body.String())
+			}
+			if !bytes.Equal(mustJSON(t, manager.GetConfig().Scheduler), beforeJSON) || !bytes.Equal(mustJSON(t, before), beforeJSON) {
+				t.Fatal("failed save changed scheduler or the previous snapshot")
+			}
+			assertRoutingKeyAutoWeight(t, performRoutingConfigRequest(router, http.MethodGet, ""), want)
+			select {
+			case <-callbacks:
+				t.Fatal("failed save fired config change callback")
+			case <-time.After(50 * time.Millisecond):
+			}
+			if config.RuntimeKeyAutoWeightEnabled() != want {
+				t.Fatal("failed save changed runtime")
+			}
+		})
+	}
+}
+
+func routingBool(value bool) *bool { return &value }
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestPutRoutingConfigPersistsRateLimitDiscoveryToggle(t *testing.T) {

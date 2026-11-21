@@ -159,6 +159,9 @@ async function handleConfigUpdate(updated: SmartRoutingConfig) {
     if (updated.rateLimitDiscoveryEnabled !== current.rateLimitDiscoveryEnabled) {
       payload.rateLimitDiscoveryEnabled = updated.rateLimitDiscoveryEnabled
     }
+    if ((updated.keyAutoWeightEnabled ?? true) !== (current.keyAutoWeightEnabled ?? true)) {
+      payload.keyAutoWeightEnabled = updated.keyAutoWeightEnabled ?? true
+    }
     if (
       current.killSwitchForced === false
       && typeof current.killSwitchConfigured === 'boolean'

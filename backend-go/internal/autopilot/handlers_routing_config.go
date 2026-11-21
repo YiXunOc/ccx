@@ -34,6 +34,7 @@ type RoutingConfigResponse struct {
 	RacingEnabled             bool                 `json:"racingEnabled,omitempty"`
 	ChannelPreferenceEnabled  bool                 `json:"channelPreferenceEnabled"`
 	RateLimitDiscoveryEnabled bool                 `json:"rateLimitDiscoveryEnabled"`
+	KeyAutoWeightEnabled      bool                 `json:"keyAutoWeightEnabled"`
 }
 
 // RoutingConfigUpdateRequest PUT /smart-routing/config 请求体。
@@ -46,6 +47,7 @@ type RoutingConfigUpdateRequest struct {
 	RacingEnabled             *bool  `json:"racingEnabled,omitempty"`
 	ChannelPreferenceEnabled  *bool  `json:"channelPreferenceEnabled,omitempty"`
 	RateLimitDiscoveryEnabled *bool  `json:"rateLimitDiscoveryEnabled,omitempty"`
+	KeyAutoWeightEnabled      *bool  `json:"keyAutoWeightEnabled,omitempty"`
 }
 
 // ─── 路由注册 ─────────────────────────────────────────────────────────────────────────
@@ -135,7 +137,14 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 		}
 
-		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.ChannelPreferenceEnabled == nil && req.RateLimitDiscoveryEnabled == nil {
+		if req.KeyAutoWeightEnabled != nil {
+			if err := deps.CfgManager.SetKeyAutoWeightEnabled(*req.KeyAutoWeightEnabled); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存自动权重配置失败"})
+				return
+			}
+		}
+
+		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.ChannelPreferenceEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "至少需要提供一项可修改的智能路由配置"})
 			return
 		}
@@ -167,7 +176,9 @@ func currentRoutingConfigResponse(cfgManager *config.ConfigManager) RoutingConfi
 	cfg := cfgManager.GetPersistedAutopilotRouting()
 	configured := cfg.KillSwitch
 	forced := isTruthyEnv(os.Getenv("AUTOPILOT_KILL_SWITCH"))
-	return routingConfigResponse(cfg, configured, forced, cfgManager.GetRacingEnabled())
+	response := routingConfigResponse(cfg, configured, forced, cfgManager.GetRacingEnabled())
+	response.KeyAutoWeightEnabled = cfgManager.GetKeyAutoWeightEnabled()
+	return response
 }
 
 func routingConfigResponse(cfg config.AutopilotRoutingConfig, killSwitchConfigured, killSwitchForced, racingEnabled bool) RoutingConfigResponse {

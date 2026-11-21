@@ -29,7 +29,9 @@ const VSwitchStub = defineComponent({
           ? 'channel-preference-control'
           : props.label.includes('rateLimitDiscovery')
             ? 'rate-limit-control'
-            : 'racing-control',
+            : props.label.includes('keyAutoWeight')
+              ? 'auto-weight-control'
+              : 'racing-control',
       disabled: props.disabled,
       'data-model': String(props.modelValue),
       onClick: () => emit('update:modelValue', !props.modelValue),
@@ -238,6 +240,52 @@ describe('AutopilotModePanel KillSwitch', () => {
     for (const messages of [zhCN, en, id]) {
       expect(messages['autopilot.modePanel.rateLimitDiscovery']).toBeTruthy()
       expect(messages['autopilot.modePanel.rateLimitDiscoveryHint']).toBeTruthy()
+    }
+  })
+
+  it('自动权重缺省开启，位于限流下方，急停时仍能单独保存关闭', async () => {
+    const wrapper = mountPanel(config({ killSwitchActive: true, rateLimitDiscoveryEnabled: false }))
+    const toggle = wrapper.get('.auto-weight-control')
+    expect(toggle.attributes('data-model')).toBe('true')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    const switches = wrapper.findAllComponents(VSwitchStub)
+    expect(switches.map(control => control.props('label')).slice(-2)).toEqual([
+      'autopilot.modePanel.rateLimitDiscovery',
+      'autopilot.modePanel.keyAutoWeight',
+    ])
+    await toggle.trigger('click')
+    expect(wrapper.emitted('update:config')).toBeUndefined()
+    expect(wrapper.get('.save-button').attributes('disabled')).toBeUndefined()
+    await wrapper.get('.save-button').trigger('click')
+    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0]).toMatchObject({
+      keyAutoWeightEnabled: false,
+      rateLimitDiscoveryEnabled: false,
+      killSwitchActive: true,
+    })
+  })
+
+  it('自动权重 false 回显、重置和保存后 props 同步', async () => {
+    const wrapper = mountPanel(config({ keyAutoWeightEnabled: false }))
+    const toggle = wrapper.get('.auto-weight-control')
+    expect(toggle.attributes('data-model')).toBe('false')
+    await toggle.trigger('click')
+    await wrapper.get('.reset-button').trigger('click')
+    expect(toggle.attributes('data-model')).toBe('false')
+    expect(wrapper.get('.save-button').attributes('disabled')).toBeDefined()
+    await toggle.trigger('click')
+    await wrapper.get('.save-button').trigger('click')
+    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0].keyAutoWeightEnabled).toBe(true)
+    await wrapper.setProps({ config: config({ keyAutoWeightEnabled: true }) })
+    expect(toggle.attributes('data-model')).toBe('true')
+    expect(wrapper.get('.save-button').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ config: config({ keyAutoWeightEnabled: false }) })
+    expect(toggle.attributes('data-model')).toBe('false')
+  })
+
+  it('自动权重三种语言均提供标签及说明', () => {
+    for (const messages of [zhCN, en, id]) {
+      expect(messages).toHaveProperty(['autopilot.modePanel.keyAutoWeight'])
+      expect(messages).toHaveProperty(['autopilot.modePanel.keyAutoWeightHint'])
     }
   })
 

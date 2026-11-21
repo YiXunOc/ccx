@@ -32,6 +32,33 @@ func (s *SchedulerConfig) KeyAutoWeightEnabled() bool {
 	return *s.KeyAutoWeight
 }
 
+// GetKeyAutoWeightEnabled 返回 scheduler 中的自动权重配置（缺省启用）。
+func (cm *ConfigManager) GetKeyAutoWeightEnabled() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.config.Scheduler.KeyAutoWeightEnabled()
+}
+
+// SetKeyAutoWeightEnabled 持久化自动权重开关；保存失败不改变内存或触发回调。
+func (cm *ConfigManager) SetKeyAutoWeightEnabled(enabled bool) error {
+	cm.mu.Lock()
+	previous := cm.config.Scheduler
+	// GetConfig 仍浅拷贝 Scheduler，使用新结构及新 bool 指针保护已有快照。
+	next := SchedulerConfig{}
+	if previous != nil {
+		next = *previous
+	}
+	next.KeyAutoWeight = &enabled
+	cm.config.Scheduler = &next
+	if err := cm.saveConfigLocked(cm.config); err != nil {
+		cm.config.Scheduler = previous
+		cm.mu.Unlock()
+		return err
+	}
+	cm.fireConfigChangeCallbacks()
+	return nil
+}
+
 // StreamRepetitionLoopDetectionEnabled 解析 streamRepetitionLoopDetection 生效值（nil → 默认开）。
 func (s *SchedulerConfig) StreamRepetitionLoopDetectionEnabled() bool {
 	if s == nil || s.StreamRepetitionLoopDetection == nil {
