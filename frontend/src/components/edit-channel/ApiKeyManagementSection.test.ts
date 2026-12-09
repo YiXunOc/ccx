@@ -257,6 +257,26 @@ describe('ApiKeyManagementSection', () => {
     expect((events[events.length - 1][0] as Array<Record<string, unknown>>)[0].availableModels).toEqual([])
   })
 
+  it('stores selected per-key available models as names, not option objects', async () => {
+    const wrapper = mountSection({
+      apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid-1', availableModels: ['alpha'] }],
+      modelOptions: [{ title: 'Alpha', value: 'alpha' }, { title: 'Beta', value: 'beta' }],
+      channelUid: 'ch-1',
+      channelKind: 'messages',
+    })
+    await nextTick()
+    await wrapper.find('[aria-label="channelCard.keyDetail"]').trigger('click')
+    await nextTick()
+    const editor = wrapper.findAllComponents(comboboxStub)
+      .find(component => JSON.stringify(component.props('modelValue')) === JSON.stringify(['alpha']))
+    expect(editor).toBeDefined()
+    await editor!.vm.$emit('update:modelValue', [{ title: 'Alpha', value: 'alpha' }, { title: 'Beta', value: 'beta' }])
+    await nextTick()
+    const events = wrapper.emitted('update:apiKeyConfigs') || []
+    expect((events[events.length - 1][0] as Array<Record<string, unknown>>)[0].availableModels).toEqual(['alpha', 'beta'])
+    expect(editor!.attributes('return-object')).toBe('false')
+  })
+
   it('opens multiplier editor with current policy', async () => {
     const wrapper = mountSection({
       apiKeyConfigs: [

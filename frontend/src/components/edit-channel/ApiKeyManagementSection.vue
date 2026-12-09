@@ -628,6 +628,7 @@
                     :items="modelOptions"
                     item-title="title"
                     item-value="value"
+                    :return-object="false"
                     multiple
                     chips
                     closable-chips
@@ -1796,7 +1797,7 @@ function availableModelsForKey(key: string): string[] {
 
 function stageAvailableModels(row: ChannelApiKeyRow, value: unknown) {
   const availableModels = (Array.isArray(value) ? value : value == null ? [] : [value])
-    .map(item => typeof item === 'string' ? item : String(item))
+    .map(item => typeof item === 'string' ? item : (item && typeof item === 'object' && 'value' in item && typeof item.value === 'string' ? item.value : ''))
     .map(model => model.trim())
     .filter(Boolean)
   const config = props.apiKeyConfigs?.find(cfg => cfg.key === row.key)
