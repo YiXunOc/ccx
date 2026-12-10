@@ -46,14 +46,16 @@ func TestPayloadAttemptFailoverModes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, mode := range []string{"off", "summary", "failed", "all"} {
 		t.Run(mode, func(t *testing.T) {
-			var received []string
+			var received, usedKeys []string
 			var mu sync.Mutex
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				mu.Lock()
 				received = append(received, string(body))
+				usedKeys = append(usedKeys, r.Header.Get("X-Test-Key"))
+				first := len(received) == 1
 				mu.Unlock()
-				if r.URL.Path == "/bad" {
+				if first {
 					w.WriteHeader(503)
 					_, _ = w.Write([]byte(`{"error":"PRIVATE"}`))
 					return
@@ -61,7 +63,7 @@ func TestPayloadAttemptFailoverModes(t *testing.T) {
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			}))
 			defer server.Close()
-			cfgManager, sched, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "capture", ChannelUID: "ch-capture", BaseURL: server.URL, APIKeys: []string{"capture-key"}, Status: "active", ServiceType: "openai"})
+			cfgManager, sched, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "capture", ChannelUID: "ch-capture", BaseURL: server.URL, APIKeys: []string{"capture-key", "capture-key-failover"}, Status: "active", ServiceType: "openai"})
 			defer cleanup()
 			var output payloadLogBuffer
 			old := log.Writer()
@@ -86,6 +88,9 @@ func TestPayloadAttemptFailoverModes(t *testing.T) {
 				},
 				func(c *gin.Context, u *config.UpstreamConfig, key string) (*http.Request, error) {
 					req, e := http.NewRequestWithContext(c.Request.Context(), "POST", u.BaseURL, strings.NewReader(body))
+					if e == nil {
+						req.Header.Set("X-Test-Key", key)
+					}
 					return observability.WithConvertedBytes(req, []byte(body)), e
 				}, nil, nil, nil,
 				func(c *gin.Context, r *http.Response, u *config.UpstreamConfig, key string, body []byte) (*types.Usage, error) {
@@ -99,7 +104,11 @@ func TestPayloadAttemptFailoverModes(t *testing.T) {
 			}
 			mu.Lock()
 			got := append([]string(nil), received...)
+			keys := append([]string(nil), usedKeys...)
 			mu.Unlock()
+			if len(keys) != 2 || keys[0] == keys[1] {
+				t.Fatalf("transient failure must switch key, got %q", keys)
+			}
 			if len(got) != 2 || got[0] != body || got[1] != body {
 				t.Fatalf("request changed: %q", got)
 			}

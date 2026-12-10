@@ -18,8 +18,11 @@ import (
 type FailureClass string
 
 const (
-	FailureClassNone         FailureClass = ""
-	FailureClassRetryable    FailureClass = "retryable"
+	FailureClassNone      FailureClass = ""
+	FailureClassRetryable FailureClass = "retryable"
+	// Transient requires an explicit caller verdict of temporary network/upstream
+	// failure; generic retryable may include Retry-After or structured errors.
+	FailureClassTransient    FailureClass = "transient"
 	FailureClassOverloaded   FailureClass = "overloaded"
 	FailureClassNonRetryable FailureClass = "non_retryable"
 	FailureClassQuota        FailureClass = "quota"
@@ -28,7 +31,7 @@ const (
 
 // IsBreakerRelevant 判断失败类型是否应影响 breaker 状态机。
 func (fc FailureClass) IsBreakerRelevant() bool {
-	return fc == FailureClassRetryable || fc == FailureClassOverloaded
+	return fc == FailureClassRetryable || fc == FailureClassTransient || fc == FailureClassOverloaded
 }
 
 func (fc FailureClass) OpensCircuitImmediately() bool {
@@ -153,6 +156,10 @@ type KeyMetrics struct {
 	BackoffLevel        int          `json:"backoffLevel"`
 	HalfOpenSuccesses   int          `json:"halfOpenSuccesses"`
 	ProbeInFlight       bool         `json:"-"`
+	recoveryGeneration  uint64       // invalidates earlier outgoing decisions
+	recoveryTrialID     uint64
+	recoveryPolicy      bool
+	recoveryLeases      map[uint64]struct{} // unsettled closed-state outbound attempts
 	// 滑动窗口记录（最近 N 次请求的结果，用于展示综合成功率）
 	recentResults []bool // true=success, false=failure
 	// breaker 滑动窗口（仅记录成功和可重试失败）
@@ -454,6 +461,7 @@ func (m *MetricsManager) loadFromStore() error {
 		metrics.HalfOpenSuccesses = state.HalfOpenSuccesses
 		metrics.ConsecutiveFailures = state.ConsecutiveFailures
 		metrics.ProbeInFlight = false
+		metrics.recoveryPolicy = metrics.CircuitState != CircuitStateClosed || state.RecoveryPolicy
 		m.refreshBreakerWindowsLocked(metrics, time.Now())
 	}
 
@@ -716,18 +724,14 @@ func (m *MetricsManager) hasAvailableIdentityCandidateLocked(baseURLs, apiKeys [
 				continue
 			}
 			seen[identityKey] = struct{}{}
-			metrics, exists := m.keyMetrics[identityKey]
-			if !exists {
-				for _, lookupKey := range m.metricsLookupKeys(baseURL, apiKey, serviceType) {
-					if lookupKey == identityKey {
-						continue
-					}
-					if metrics, exists = m.keyMetrics[lookupKey]; exists {
-						break
-					}
+			blocked := false
+			for _, metrics := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+				if metrics.CircuitState == CircuitStateOpen {
+					blocked = true
+					break
 				}
 			}
-			if !exists || metrics.CircuitState != CircuitStateOpen {
+			if !blocked {
 				return true
 			}
 		}

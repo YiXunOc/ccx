@@ -179,18 +179,23 @@ func (s *ChannelScheduler) federateDefaultCandidates(ctx context.Context, reques
 					continue
 				}
 				actualModel = resolvedModel
-			} else if s.modelSupportResolverFunc != nil {
-				supported, resolvedModel, _, _ := s.modelSupportResolverFunc(ctx, kind, upstream, model)
-				if !supported {
-					trace.skipChannel(sibling, "protocol_federation", "unsupported_model", model)
+			} else {
+				s.mu.RLock()
+				resolver := s.modelSupportResolverFunc
+				s.mu.RUnlock()
+				if resolver != nil {
+					supported, resolvedModel, _, _ := resolver(ctx, kind, upstream, model)
+					if !supported {
+						trace.skipChannel(sibling, "protocol_federation", "unsupported_model", model)
+						continue
+					}
+					if resolvedModel != "" {
+						actualModel = resolvedModel
+					}
+				} else if supported, reason := upstream.ExplainModelSupport(model); !supported {
+					trace.skipChannel(sibling, "protocol_federation", "unsupported_model", reason)
 					continue
 				}
-				if resolvedModel != "" {
-					actualModel = resolvedModel
-				}
-			} else if supported, reason := s.resolveModelSupport(ctx, kind, upstream, model); !supported {
-				trace.skipChannel(sibling, "protocol_federation", "unsupported_model", reason)
-				continue
 			}
 			sibling.ActualModel = actualModel
 			if s.channelModelCircuitOpenByRoute(upstream, sibling.Route, actualModel) {
@@ -242,9 +247,6 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			result = nil
 		}
 	}()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	userID := opts.UserID
 	// subagent 使用隔离的亲和 key，避免被主对话亲和拉到贵渠道；
 	// 这样 subagent 首次请求走 priority 排序选便宜渠道，后续命中自己的亲和复用缓存。
@@ -266,10 +268,14 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		return newSelectionTraceError(err, trace)
 	}
 
+	// 智能路由关闭时不应用任何 SmartFilter，包括显式注入的过滤器。
+	if bindingSnapshot.AutopilotRouting.KillSwitch {
+		opts.SmartFilter = nil
+	}
 	// 若 opts.SmartFilter 未显式设置但全局 provider 已注册，自动注入。
 	// 这样 handler 不需要感知 SmartRouter，由 main.go 统一注册。
 	var candidateSelectionObserver CandidateSelectionObserver
-	if opts.SmartFilter == nil && s.candidateFilterProvider != nil {
+	if !bindingSnapshot.AutopilotRouting.KillSwitch && opts.SmartFilter == nil {
 		opts.SmartFilter, candidateSelectionObserver = s.buildSmartFilterFromProvider(ctx, kind, model)
 	}
 
@@ -571,6 +577,10 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		filtered := opts.SmartFilter(ctx, activeChannels)
 		if len(filtered) > 0 {
 			activeChannels = filtered
+			// 用户配置的主备层级优先；同层保留 SmartRouter 的评分顺序。
+			sort.SliceStable(activeChannels, func(i, j int) bool {
+				return activeChannels[i].Priority < activeChannels[j].Priority
+			})
 		} else {
 			trace.setStage("smart_filter_empty_fallback", len(activeChannels))
 		}
@@ -593,15 +603,69 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	activeChannels = s.filterChannelsByModelCircuit(activeChannels, kind, model, trace)
 	trace.setStage("model_circuit_filter", len(activeChannels))
 	trace.setOrder("model_circuit_filter", activeChannels)
+	// 显式输出上限不足的渠道是可 clamp 的兜底候选，亲和也不得提前选中。
+	outputFallback := make(map[ChannelRouteKey]bool)
+	if s.configManager.GetEffectiveRoutingMode() != "off" {
+		if requirement := opts.ContextRequirement; requirement != nil && requirement.ExplicitOutputMax {
+			for _, ch := range activeChannels {
+				route := normalizedChannelRoute(ch, kind)
+				upstream := s.getUpstreamByRoute(route)
+				if upstream == nil {
+					continue
+				}
+				actualModel := model
+				if ch.ActualModel != "" {
+					actualModel = ch.ActualModel
+				}
+				capability := config.ResolveUpstreamCapability(actualModel, upstream, bindingSnapshot.UpstreamModelCapabilities).Capability
+				outputFallback[route.Key()] = capability.MaxOutputTokens > 0 && requirement.OutputTokens > capability.MaxOutputTokens
+			}
+		}
+		failureRates := make(map[ChannelRouteKey]float64, len(activeChannels))
+		for _, ch := range activeChannels {
+			route := normalizedChannelRoute(ch, kind)
+			failureRates[route.Key()] = s.channelFailureRate(s.getUpstreamByRoute(route), ChannelKind(route.Kind), "")
+		}
+		sort.SliceStable(activeChannels, func(i, j int) bool {
+			left := normalizedChannelRoute(activeChannels[i], kind)
+			right := normalizedChannelRoute(activeChannels[j], kind)
+			if outputFallback[left.Key()] != outputFallback[right.Key()] {
+				return !outputFallback[left.Key()]
+			}
+			if activeChannels[i].Priority != activeChannels[j].Priority {
+				return activeChannels[i].Priority < activeChannels[j].Priority
+			}
+			return failureRates[left.Key()] < failureRates[right.Key()]
+		})
+		trace.setOrder("health_soft_order", activeChannels)
+	}
 
-	// 1. 检查 Trace 亲和性（促销渠道失败时或无促销渠道时）
-	if userID != "" {
+	// 1. 关闭智能路由时严格遵守渠道配置顺序，不让亲和性重排。
+	if userID != "" && s.configManager.GetEffectiveRoutingMode() != "off" {
 		compositeKey := traceAffinityKey(kind, affinityUserID, opts.ContextRequirement)
 		if preferredRoute, ok := s.traceAffinity.GetPreferredRoute(compositeKey, string(kind)); ok {
 			preferredIdx := preferredRoute.Index
 			bestPriority := s.findBestAvailableChannelPriorityWithRoutes(activeChannels, failedChannels, failedRoutes, kind, model)
 			for _, ch := range activeChannels {
 				if ch.Route.Matches(preferredRoute) && !channelInfoFailed(ch, failedChannels, failedRoutes) {
+					deferAffinity := false
+					if outputFallback[normalizedChannelRoute(ch, kind).Key()] {
+						for _, alternative := range activeChannels {
+							if alternative.Priority <= ch.Priority && !outputFallback[normalizedChannelRoute(alternative, kind).Key()] &&
+								!channelInfoFailed(alternative, failedChannels, failedRoutes) && alternative.Status == "active" {
+								candidateRoute := normalizedChannelRoute(alternative, kind)
+								candidateUpstream := s.getUpstreamByRoute(candidateRoute)
+								if candidateUpstream != nil && s.channelIsRuntimeAvailable(candidateUpstream, ChannelKind(candidateRoute.Kind), candidateRoute.Index, "") {
+									trace.skipChannel(ch, "trace_affinity", "output_fallback_deferred", "")
+									deferAffinity = true
+									break
+								}
+							}
+						}
+					}
+					if deferAffinity {
+						continue
+					}
 					// 检查渠道状态：只有 active 状态才使用亲和性
 					if ch.Status != "active" {
 						prefix := kindSchedulerLogPrefix(kind)
@@ -622,7 +686,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 					// filterChannelsByModelCircuit 从 activeChannels 剔除、走不到这里；
 					// 但该过滤 fail-open，全渠道熔断时会保留原列表。此时长会话的亲和性
 					// 会持续粘在故障组合上（本机制要解决的正是这种放大），故显式再判一次。
-					if s.channelModelCircuitOpenByRoute(upstream, ch.Route, model) {
+					if s.channelModelCircuitOpenByRoute(upstream, ch.Route, s.candidateCircuitModel(upstream, ch, model)) {
 						prefix := kindSchedulerLogPrefix(kind)
 						log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 模型 %q 处于熔断隔离期 (user: %s)",
 							prefix, preferredIdx, ch.Name, model, maskUserID(userID))
@@ -674,18 +738,9 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			attemptModel = ch.ActualModel
 		}
 
-		// 跳过失败率过高的渠道（已熔断或即将熔断）；联邦 sibling 按其执行协议读运行态。
-		channelState := s.channelCircuitState(upstream, executionKind, "")
-		if channelState == metrics.CircuitStateOpen || !s.channelIsHealthy(upstream, executionKind, "") {
-			failureRate := s.channelFailureRate(upstream, executionKind, "")
-			prefix := kindSchedulerLogPrefix(executionKind)
-			if channelState == metrics.CircuitStateOpen {
-				log.Printf("[%s-Channel] 警告: 跳过 open 渠道: [%d] %s (失败率: %.1f%%)", prefix, ch.Index, ch.Name, failureRate*100)
-				trace.skipChannel(ch, "priority_order", "circuit_open", fmt.Sprintf("failureRate=%.1f%%", failureRate*100))
-			} else {
-				log.Printf("[%s-Channel] 警告: 跳过不健康渠道: [%d] %s (失败率: %.1f%%)", prefix, ch.Index, ch.Name, failureRate*100)
-				trace.skipChannel(ch, "priority_order", "unhealthy", fmt.Sprintf("failureRate=%.1f%%", failureRate*100))
-			}
+		// 聚合失败率只作排序信号，不阻断有可用 Key 的渠道。
+		if !s.channelHasRuntimeKey(upstream, executionKind) {
+			trace.skipChannel(ch, "priority_order", "all_keys_open", "")
 			continue
 		}
 
@@ -697,35 +752,40 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			continue
 		}
 
-		if deferred, ratio, scope, cooldown := s.channelRateLimitSoftDeferred(upstream, executionKind, route.Index, attemptModel, time.Now()); deferred {
-			prefix := kindSchedulerLogPrefix(kind)
-			if cooldown {
-				log.Printf("[%s-RateLimit] 软跳过高水位渠道: [%d] %s scope=%s usage=%.0f%% cooldown (high=%.0f%%, recover<%.0f%%/%s)",
-					prefix, ch.Index, upstream.Name, scope, ratio*100, rateLimitLoadShedHighWatermark*100, rateLimitLoadShedLowWatermark*100, rateLimitLoadShedRecovery)
-			} else {
-				log.Printf("[%s-RateLimit] 软跳过高水位渠道: [%d] %s scope=%s usage=%.0f%% (high=%.0f%%, recover<%.0f%%/%s)",
-					prefix, ch.Index, upstream.Name, scope, ratio*100, rateLimitLoadShedHighWatermark*100, rateLimitLoadShedLowWatermark*100, rateLimitLoadShedRecovery)
+		if !bindingSnapshot.AutopilotRouting.KillSwitch {
+			if deferred, ratio, scope, cooldown := s.channelRateLimitSoftDeferred(upstream, executionKind, route.Index, attemptModel, time.Now()); deferred {
+				prefix := kindSchedulerLogPrefix(kind)
+				if cooldown {
+					log.Printf("[%s-RateLimit] 软跳过高水位渠道: [%d] %s scope=%s usage=%.0f%% cooldown (high=%.0f%%, recover<%.0f%%/%s)",
+						prefix, ch.Index, upstream.Name, scope, ratio*100, rateLimitLoadShedHighWatermark*100, rateLimitLoadShedLowWatermark*100, rateLimitLoadShedRecovery)
+				} else {
+					log.Printf("[%s-RateLimit] 软跳过高水位渠道: [%d] %s scope=%s usage=%.0f%% (high=%.0f%%, recover<%.0f%%/%s)",
+						prefix, ch.Index, upstream.Name, scope, ratio*100, rateLimitLoadShedHighWatermark*100, rateLimitLoadShedLowWatermark*100, rateLimitLoadShedRecovery)
+				}
+				softSkipped = append(softSkipped, softSkippedChannel{
+					channel:  ch,
+					upstream: upstream,
+					ratio:    ratio,
+					scope:    scope,
+				})
+				reason := "rate_limit_pressure"
+				if cooldown {
+					reason = "rate_limit_cooldown"
+				}
+				trace.skipChannel(ch, "priority_order", reason, fmt.Sprintf("scope=%s usage=%.0f%%", scope, ratio*100))
+				continue
 			}
-			softSkipped = append(softSkipped, softSkippedChannel{
-				channel:  ch,
-				upstream: upstream,
-				ratio:    ratio,
-				scope:    scope,
-			})
-			reason := "rate_limit_pressure"
-			if cooldown {
-				reason = "rate_limit_cooldown"
-			}
-			trace.skipChannel(ch, "priority_order", reason, fmt.Sprintf("scope=%s usage=%.0f%%", scope, ratio*100))
-			continue
 		}
 
 		// 配额饱和沉底：配额接近耗尽或已耗尽的渠道沉到非饱和渠道之后，
 		// 不剔除（fail-open）。全员饱和时全体回候选。
-		if s.quotaManager != nil && upstream.ChannelUID != "" {
-			if s.quotaManager.IsChannelSaturated(upstream.ChannelUID, time.Now().UnixMilli()) {
+		s.mu.RLock()
+		quotaManager := s.quotaManager
+		s.mu.RUnlock()
+		if !bindingSnapshot.AutopilotRouting.KillSwitch && quotaManager != nil && upstream.ChannelUID != "" {
+			if quotaManager.IsChannelSaturated(upstream.ChannelUID, time.Now().UnixMilli()) {
 				prefix := kindSchedulerLogPrefix(kind)
-				truth := s.quotaManager.GetChannelTruth(upstream.ChannelUID)
+				truth := quotaManager.GetChannelTruth(upstream.ChannelUID)
 				log.Printf("[%s-Quota] 配额饱和沉底: [%d] %s truth=%s (非饱和渠道耗尽后回退)",
 					prefix, ch.Index, upstream.Name, truth)
 				quotaSunk = append(quotaSunk, softSkippedChannel{
@@ -803,7 +863,7 @@ func (s *ChannelScheduler) channelAvailableForCandidateFilter(ch ChannelInfo, up
 	if s.channelInRuntimeCooldownByRoute(route) {
 		return false
 	}
-	return s.channelCircuitState(upstream, executionKind, "") != metrics.CircuitStateOpen
+	return s.channelHasRuntimeKey(upstream, executionKind)
 }
 
 // channelModelCircuitOpen 判断渠道下该模型是否已在所有 Key 上熔断。
@@ -840,6 +900,22 @@ func (s *ChannelScheduler) channelModelCircuitOpen(upstream *config.UpstreamConf
 	return tracker.ChannelModelCircuitOpen(upstream.ChannelUID, keyHashes, model)
 }
 
+// candidateCircuitModel avoids checking an ingress alias when a managed binding
+// can still resolve a different physical model after key selection.
+func (s *ChannelScheduler) candidateCircuitModel(upstream *config.UpstreamConfig, ch ChannelInfo, model string) string {
+	actual := model
+	if ch.ActualModel != "" {
+		actual = ch.ActualModel
+	}
+	s.mu.RLock()
+	hasResolver := s.modelSupportResolverFunc != nil
+	s.mu.RUnlock()
+	if upstream != nil && upstream.AutoManaged && hasResolver && upstream.ManualModel(model) == "" && (ch.ActualModel == "" || ch.ActualModel == model) {
+		return ""
+	}
+	return actual
+}
+
 // filterChannelsByModelCircuit 排除该模型已在全部 Key 上熔断的渠道。
 //
 // 与 active_model_filter 的区别：后者读静态 supportedModels 配置，这里读运行时健康度。
@@ -859,10 +935,7 @@ func (s *ChannelScheduler) filterChannelsByModelCircuit(channels []ChannelInfo, 
 		route := normalizedChannelRoute(ch, kind)
 		upstream := s.getUpstreamByRoute(route)
 		executionKind := ChannelKind(route.Kind)
-		actualModel := model
-		if ch.ActualModel != "" {
-			actualModel = ch.ActualModel
-		}
+		actualModel := s.candidateCircuitModel(upstream, ch, model)
 		if s.channelModelCircuitOpen(upstream, executionKind, actualModel) {
 			skipped = append(skipped, ch)
 			continue
@@ -929,6 +1002,31 @@ func (s *ChannelScheduler) channelCircuitState(upstream *config.UpstreamConfig, 
 		return metrics.CircuitStateClosed
 	}
 	return s.getMetricsManager(kind).GetChannelCircuitStateMultiURL(upstream.GetAllBaseURLs(), upstream.APIKeys, NormalizedMetricsServiceType(kind, upstream.ServiceType), model)
+}
+
+// channelHasRuntimeKey checks actual Key circuits, not aggregate failure history.
+func (s *ChannelScheduler) channelHasRuntimeKey(upstream *config.UpstreamConfig, kind ChannelKind) bool {
+	if upstream == nil {
+		return false
+	}
+	mm := s.getMetricsManager(kind)
+	if mm == nil {
+		return false
+	}
+	service := NormalizedMetricsServiceType(kind, upstream.ServiceType)
+	urls := upstream.GetAllBaseURLs()
+	for _, candidate := range keypool.CandidatesForModel(upstream, nil, "") {
+		bound := upstream.BoundBaseURLForKey(candidate.APIKey)
+		for _, url := range urls {
+			if bound != "" && bound != url {
+				continue
+			}
+			if mm.GetKeyCircuitState(url, candidate.APIKey, service) != metrics.CircuitStateOpen {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // channelInRuntimeCooldown 判断渠道是否处于运行态 cooldown。
@@ -1192,13 +1290,7 @@ func (s *ChannelScheduler) channelIsRuntimeAvailable(upstream *config.UpstreamCo
 	if !channelHasSelectableKey(upstream) {
 		return false
 	}
-	if s.channelCircuitState(upstream, kind, model) == metrics.CircuitStateOpen {
-		return false
-	}
-	if !s.channelIsHealthy(upstream, kind, model) {
-		return false
-	}
-	return !s.channelInRuntimeCooldown(kind, channelIndex)
+	return s.channelHasRuntimeKey(upstream, kind) && !s.channelInRuntimeCooldown(kind, channelIndex)
 }
 
 // resolveContextWindow 把注册表窗口合成为有效窗口（学习证据注入点）。
@@ -1520,6 +1612,8 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 	var bestChannel *ChannelInfo
 	var bestUpstream *config.UpstreamConfig
 	bestFailureRate := float64(2)
+	bestPriority := int(^uint(0) >> 1)
+	intelligent := s.configManager.GetEffectiveRoutingMode() != "off"
 
 	for i := range activeChannels {
 		ch := &activeChannels[i]
@@ -1532,12 +1626,20 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 		if !channelHasSelectableKey(upstream) {
 			continue
 		}
-		if s.channelCircuitState(upstream, ChannelKind(route.Kind), "") == metrics.CircuitStateOpen || s.channelInRuntimeCooldownByRoute(route) {
+		if !s.channelHasRuntimeKey(upstream, ChannelKind(route.Kind)) || s.channelInRuntimeCooldownByRoute(route) {
 			continue
 		}
 
+		if !intelligent {
+			if ch.Priority < bestPriority {
+				bestPriority = ch.Priority
+				bestChannel, bestUpstream = ch, upstream
+			}
+			continue
+		}
 		failureRate := s.channelFailureRate(upstream, ChannelKind(route.Kind), "")
-		if failureRate < bestFailureRate {
+		if ch.Priority < bestPriority || (ch.Priority == bestPriority && failureRate < bestFailureRate) {
+			bestPriority = ch.Priority
 			bestFailureRate = failureRate
 			bestChannel = ch
 			bestUpstream = upstream
@@ -1647,8 +1749,8 @@ func (s *ChannelScheduler) getActiveChannelsWithTrace(ctx context.Context, kind 
 		}
 	}
 
-	// 按优先级排序（数字越小优先级越高）
-	sort.Slice(activeChannels, func(i, j int) bool {
+	// 按优先级稳定排序；同级维持配置顺序。
+	sort.SliceStable(activeChannels, func(i, j int) bool {
 		return activeChannels[i].Priority < activeChannels[j].Priority
 	})
 
@@ -1786,11 +1888,14 @@ func (s *ChannelScheduler) buildSmartFilterFromProvider(
 	kind ChannelKind,
 	model string,
 ) (func(context.Context, []ChannelInfo) []ChannelInfo, CandidateSelectionObserver) {
-	if s.candidateFilterProvider == nil {
+	s.mu.RLock()
+	provider := s.candidateFilterProvider
+	s.mu.RUnlock()
+	if provider == nil {
 		return nil, nil
 	}
 
-	filter, observer := s.candidateFilterProvider(ctx, kind, model)
+	filter, observer := provider(ctx, kind, model)
 	if filter == nil {
 		return nil, nil // off / kill switch
 	}

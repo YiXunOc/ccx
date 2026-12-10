@@ -85,8 +85,10 @@ type modelCircuitState struct {
 // 使用独立的锁而非复用 MetricsManager.mu：后者覆盖 requestHistory 等热路径写入，
 // 把模型级判定塞进同一临界区会无谓地扩大竞争范围。
 type ModelCircuitTracker struct {
-	mu     sync.Mutex
-	states map[modelCircuitKey]*modelCircuitState
+	mu                  sync.Mutex
+	states              map[modelCircuitKey]*modelCircuitState
+	transient           map[modelCircuitKey]*transientCircuitState
+	transientGeneration uint64
 	// logPrefix 用于日志标签，取自 MetricsManager.apiType（如 "messages"）。
 	logPrefix string
 }
@@ -99,6 +101,7 @@ func NewModelCircuitTracker(apiType string) *ModelCircuitTracker {
 	}
 	return &ModelCircuitTracker{
 		states:    make(map[modelCircuitKey]*modelCircuitState),
+		transient: make(map[modelCircuitKey]*transientCircuitState),
 		logPrefix: prefix,
 	}
 }
@@ -365,13 +368,11 @@ func (t *ModelCircuitTracker) channelModelCircuitOpenAt(channelUID string, keyHa
 	defer t.mu.Unlock()
 
 	for _, keyHash := range keyHashes {
-		st := t.states[modelCircuitKey{channelUID: channelUID, keyHash: keyHash, model: model}]
-		if st == nil || st.openUntil.IsZero() {
-			return false
+		if t.transientBlocked(channelUID, keyHash, model, now) {
+			continue
 		}
-		// 已到期 → 该 Key 即将被放行，渠道整体不算熔断。
-		// 口径与 isModelCircuitOpenAt 完全一致，避免"渠道级说熔断、Key 级已放行"的矛盾。
-		if !now.Before(st.openUntil) {
+		st := t.states[modelCircuitKey{channelUID: channelUID, keyHash: keyHash, model: model}]
+		if st == nil || st.openUntil.IsZero() || !now.Before(st.openUntil) {
 			return false
 		}
 	}
@@ -420,13 +421,19 @@ func (t *ModelCircuitTracker) isAvailableAt(channelUID, keyHash, routeModel stri
 	if t == nil || channelUID == "" {
 		return true // fail-open
 	}
-	// global bucket open → 整把 Key 不可用
-	if t.isModelCircuitOpenAt(channelUID, keyHash, "", now) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.transientBlocked(channelUID, keyHash, routeModel, now) {
 		return false
 	}
-	// exact bucket open → 该模型不可用
-	if routeModel != "" && t.isModelCircuitOpenAt(channelUID, keyHash, routeModel, now) {
-		return false
+	for _, model := range []string{"", routeModel} {
+		st := t.states[modelCircuitKey{channelUID, keyHash, model}]
+		if st != nil && !st.openUntil.IsZero() && now.Before(st.openUntil) {
+			return false
+		}
+		if model == routeModel {
+			break
+		}
 	}
 	return true
 }
@@ -444,6 +451,11 @@ func (t *ModelCircuitTracker) DeleteByChannelUID(channelUID string) {
 			delete(t.states, k)
 		}
 	}
+	for k := range t.transient {
+		if k.channelUID == channelUID {
+			delete(t.transient, k)
+		}
+	}
 }
 
 // DeleteByChannelUIDAndKeyHash 删除指定渠道下特定 Key 的全部 breaker 条目
@@ -457,6 +469,11 @@ func (t *ModelCircuitTracker) DeleteByChannelUIDAndKeyHash(channelUID, keyHash s
 	for k := range t.states {
 		if k.channelUID == channelUID && k.keyHash == keyHash {
 			delete(t.states, k)
+		}
+	}
+	for k := range t.transient {
+		if k.channelUID == channelUID && k.keyHash == keyHash {
+			delete(t.transient, k)
 		}
 	}
 }

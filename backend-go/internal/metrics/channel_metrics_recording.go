@@ -338,6 +338,13 @@ func (m *MetricsManager) RecordRequestFinalizeOutcome(baseURL, apiKey, serviceTy
 	if metrics == nil {
 		metrics = m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
 	}
+	// In the lease policy, an unknown/already consumed request ID is not a
+	// qualified outbound result. Never synthesize a fresh outcome from it.
+	if metrics != nil && metrics.recoveryPolicy {
+		if idx, ok := metrics.pendingHistoryIdx[requestID]; !ok || idx < 0 || idx >= len(metrics.requestHistory) {
+			return
+		}
+	}
 	if metrics != nil && metrics.MetricsKey != m.metricsIdentityKey(baseURL, apiKey, serviceType) {
 		metrics = m.getOrCreateKey(baseURL, apiKey, serviceType)
 	}

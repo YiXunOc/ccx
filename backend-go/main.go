@@ -221,6 +221,30 @@ func healthCheckAPIType(channelType string) string {
 	return channelType
 }
 
+// newHealthCheckFailureRecorder 仅保留保活失败的来源日志；Key 与模型恢复只能由真实请求的 lease 裁决。
+func newHealthCheckFailureRecorder(channelScheduler *scheduler.ChannelScheduler, getConfig func() config.Config) healthcheck.RecordFailureFunc {
+	return func(channelType string, channelIndex int, baseURL, apiKey, serviceType, model, detail string) {
+		kind := scheduler.ChannelKind(channelType)
+		normalizedServiceType := scheduler.NormalizedMetricsServiceType(kind, serviceType)
+		channelName := ""
+		cfg := getConfig()
+		if upstreams := healthcheck.UpstreamsFor(&cfg, channelType); channelIndex >= 0 && channelIndex < len(upstreams) {
+			channelName = upstreams[channelIndex].Name
+		}
+		metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, normalizedServiceType)
+		common.RecordChannelLogWithSource(
+			channelScheduler.GetChannelLogStore(kind),
+			metricsKey,
+			channelIndex,
+			model, "", 0, 0, false,
+			apiKey, baseURL, detail, channelType,
+			false,
+			metrics.RequestSourceHealthCheck,
+			channelName,
+		)
+	}
+}
+
 func parseCLIArgs(args []string) (cliOptions, error) {
 	opts := cliOptions{Action: cliActionRun}
 	if len(args) == 1 && args[0] == "version" {
@@ -506,7 +530,7 @@ func main() {
 		if cfg.Scheduler != nil {
 			tuning = *cfg.Scheduler
 		}
-		config.ApplySchedulerTuning(tuning)
+		config.ApplySchedulerTuningForRouting(tuning, !cfg.AutopilotRouting.KillSwitch)
 		utils.SetPromptAffinityFallback(tuning.PromptAffinityFallbackEnabled())
 	}
 	applySchedulerTuning(cfgManager.GetConfig())
@@ -1139,29 +1163,8 @@ func main() {
 					log.Printf("[HealthCheck-Blacklist] 警告: 拉黑 Key 失败: %v", err)
 				}
 			},
-			// 失败喂熔断：按渠道类型喂对应指标管理器，并写入渠道日志（保活验证失败此前对渠道日志不可见）
-			func(channelType string, channelIndex int, baseURL, apiKey, serviceType, model, detail string) {
-				kind := scheduler.ChannelKind(channelType)
-				normalizedServiceType := scheduler.NormalizedMetricsServiceType(kind, serviceType)
-				channelScheduler.RecordFailure(baseURL, apiKey, normalizedServiceType, model, kind)
-
-				channelName := ""
-				cfg := cfgManager.GetConfig()
-				if upstreams := healthcheck.UpstreamsFor(&cfg, channelType); channelIndex >= 0 && channelIndex < len(upstreams) {
-					channelName = upstreams[channelIndex].Name
-				}
-				metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, normalizedServiceType)
-				common.RecordChannelLogWithSource(
-					channelScheduler.GetChannelLogStore(kind),
-					metricsKey,
-					channelIndex,
-					model, "", 0, 0, false,
-					apiKey, baseURL, detail, channelType,
-					false,
-					metrics.RequestSourceHealthCheck,
-					channelName,
-				)
-			},
+			// 保活失败只写来源日志和 key_health（由 Manager 写），不参与 Key/模型恢复裁决。
+			newHealthCheckFailureRecorder(channelScheduler, func() config.Config { return cfgManager.GetConfig() }),
 			healthcheck.Options{},
 		)
 		healthCheckManager.SetModelCircuitLookup(func(channelType string) *metrics.ModelCircuitTracker {

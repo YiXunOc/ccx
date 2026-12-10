@@ -144,7 +144,7 @@ func handleMultiChannel(
 			metricsManager := channelScheduler.GetMetricsManagerForRoute(executionRoute)
 
 			if isCompactionV2 && needsLocalCompact(upstream) {
-				success, successKey, compactErr := tryLocalCompactV2WithAllKeys(c, upstream, executionRoute.Index, responsesReq.Model, cfgManager, channelScheduler, channelScheduler.GetChannelLogStoreForRoute(executionRoute), bodyBytes, envCfg, sessionManager)
+				success, successKey, compactErr := tryLocalCompactV2WithAllKeys(c, upstream, executionRoute.Index, responsesReq.Model, cfgManager, channelScheduler, channelScheduler.GetChannelLogStoreForRoute(executionRoute), bodyBytes, envCfg, sessionManager, metricsManager)
 				result := common.MultiChannelAttemptResult{Attempted: true, SuccessKey: successKey, Route: executionRoute}
 				if success {
 					result.Handled = true

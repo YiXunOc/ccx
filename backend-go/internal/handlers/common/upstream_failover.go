@@ -36,8 +36,6 @@ const (
 	upstreamOverloadedCooldown       = 15 * time.Second
 	upstreamAccountRateLimitCooldown = 15 * time.Second
 	upstreamLocalModerationCooldown  = 5 * time.Minute
-	halfOpenProbeWaitTimeout         = 5 * time.Second
-	halfOpenProbePollInterval        = 100 * time.Millisecond
 	shortEmptyResponseRetryWindow    = 10 * time.Second
 )
 
@@ -547,18 +545,37 @@ func TryUpstreamWithAllKeys(
 	var lastFailoverError *FailoverError
 	deprioritizeCandidates := make(map[string]bool)
 	failedQuotaGroups := make(map[string]bool)
-	probeAcquired := make(map[string]bool)
+	// Lease 属于实际出站尝试；所有非裁决退出仅释放资格，不改变恢复状态。
+	var activeKeyLease metrics.KeyRecoveryLease
+	releaseKeyLease := func() {
+		metricsManager.SettleKeyRecoveryLease(activeKeyLease, false, metrics.FailureClassNone)
+		activeKeyLease = metrics.KeyRecoveryLease{}
+	}
+	settleKeyLease := func(success bool, failureClass metrics.FailureClass) {
+		metricsManager.SettleKeyRecoveryLease(activeKeyLease, success, failureClass)
+		activeKeyLease = metrics.KeyRecoveryLease{}
+	}
+	// 每次真实出站尝试独占 lease；所有 continue/return 都由下一轮或 defer 兜底释放。
+	modelAttemptTracker := metricsManager.ModelCircuit()
+	var activeModelAttempt metrics.AttemptLease
+	releaseModelAttempt := func() {
+		modelAttemptTracker.ReleaseAttempt(activeModelAttempt)
+		activeModelAttempt = metrics.AttemptLease{}
+	}
+	recordTransientAttempt := func(summary, circuitModel string) {
+		if opened, until := modelAttemptTracker.RecordTransientFailure(activeModelAttempt, summary); opened {
+			RequestLogf(c, "[%s-ModelCircuit] 渠道 %s 模型 %s 临时故障，隔离至 %s",
+				apiType, upstream.Name, circuitModel, until.Format(time.RFC3339))
+		}
+		releaseModelAttempt()
+	}
 	// 当前持有的限速并发信号量释放函数（兜底：函数任意路径返回时释放，避免泄漏）
 	var activeRateLimitRelease func()
 	defer func() {
+		releaseModelAttempt()
+		releaseKeyLease()
 		if activeRateLimitRelease != nil {
 			activeRateLimitRelease()
-		}
-		for key := range probeAcquired {
-			parts := strings.SplitN(key, "|", 2)
-			if len(parts) == 2 {
-				metricsManager.ReleaseProbe(parts[0], parts[1], metricsServiceType)
-			}
 		}
 	}()
 
@@ -681,6 +698,11 @@ func TryUpstreamWithAllKeys(
 	if upstream.ManualModel(originalModel) != "" {
 		endpointPolicy = nil // manual target takes precedence over automatic model/endpoint choices
 	}
+	// The auto target is per binding and unresolved until after selecting a key.
+	// Do not reject an ingress alias here; the final physical model is gated below.
+	if endpointPolicy != nil && (endpointPolicy.ResolvedTargetForBinding != nil || endpointPolicy.ResolvedTargetByEndpointUID != nil || endpointPolicy.ResolvedModelByEndpointUID != nil) {
+		modelCircuit = modelCircuitChecker(metricsManager, "")
+	}
 	urlResults = applyPolicyToURLs(endpointPolicy, urlResults, apiType, c)
 
 	for urlIdx, urlResult := range urlResults {
@@ -704,6 +726,9 @@ func TryUpstreamWithAllKeys(
 			// 流式桥接改写标记同样按 attempt 重置：仅对已应用改写的 Key 生效，
 			// 防止上一 attempt 的标记污染无需改写的后续 Key（见 ForceStreamRequestBody）。
 			SetUpstreamStreamBridge(c, false)
+			// 上一轮若通过忽略/取消/竞速路径结束，释放恢复槽。
+			releaseModelAttempt()
+			releaseKeyLease()
 			// 释放上一轮 attempt 的并发信号量（首次为空操作）
 			if activeRateLimitRelease != nil {
 				activeRateLimitRelease()
@@ -798,26 +823,7 @@ func TryUpstreamWithAllKeys(
 				logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "circuit", "open")
 				continue
 			}
-			if circuitState == metrics.CircuitStateHalfOpen {
-				probeKey := currentBaseURL + "|" + apiKey
-				if !metricsManager.TryAcquireProbe(currentBaseURL, apiKey, metricsServiceType) {
-					RequestLogf(c, "[%s-Circuit] half-open 探针已占用，等待 Key 恢复: %s", apiType, utils.MaskAPIKey(apiKey))
-					acquired, state := waitForHalfOpenProbe(c.Request.Context(), metricsManager, currentBaseURL, apiKey, metricsServiceType)
-					if acquired {
-						probeAcquired[probeKey] = true
-						RequestLogf(c, "[%s-Circuit] 等待后取得 half-open 探针 Key: %s", apiType, utils.MaskAPIKey(apiKey))
-					} else if state == metrics.CircuitStateClosed {
-						RequestLogf(c, "[%s-Circuit] half-open 探针已由其他请求恢复，继续使用 Key: %s", apiType, utils.MaskAPIKey(apiKey))
-					} else {
-						failedKeys[apiKey] = true
-						logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "half_open", "probe_timeout_or_open")
-						continue
-					}
-				} else {
-					probeAcquired[probeKey] = true
-					RequestLogf(c, "[%s-Circuit] 使用 half-open 探针 Key: %s", apiType, utils.MaskAPIKey(apiKey))
-				}
-			}
+			// Pending is a read-only candidate; eligibility is decided atomically immediately before outbound.
 
 			decisionReason := selectedKeyDecisionReason(internalRetry, pinnedAPIKey, apiKey)
 			displayMax := maxRetries
@@ -1155,20 +1161,12 @@ func TryUpstreamWithAllKeys(
 				RequestLogf(c, "[%s-KeyModel] 跳过 (Key %s, 模型 %s)：处于限制期，尝试下一个 Key/渠道",
 					apiType, utils.MaskAPIKey(apiKey), actualAttemptModel)
 				failedKeys[apiKey] = true
-				if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-					metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-					delete(probeAcquired, probeKey)
-				}
 				continue
 			}
 			if actualAttemptModel != "" && !keypool.IsModelAvailableForKey(upstream, apiKey, actualAttemptModel) {
 				RequestLogf(c, "[%s-KeyModel] 跳过 (Key %s, 模型 %s)：不在 availableModels 白名单，尝试下一个 Key/渠道",
 					apiType, utils.MaskAPIKey(apiKey), actualAttemptModel)
 				failedKeys[apiKey] = true
-				if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-					metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-					delete(probeAcquired, probeKey)
-				}
 				continue
 			}
 
@@ -1177,6 +1175,33 @@ func TryUpstreamWithAllKeys(
 				actualOriginalModel = model
 			}
 
+			// 本次真实出站前按执行模型获取恢复名额；候选查询仅只读，
+			// 构建/持久限制/限速均不能消耗探测名额。
+			var modelAttemptAllowed bool
+			// Transient isolation follows the actual wire model. Legacy cumulative
+			// failure accounting retains its separate base-model contract.
+			transientModel := actualAttemptModel
+			activeModelAttempt, modelAttemptAllowed = modelAttemptTracker.AcquireAttempt(
+				upstream.ChannelUID, metrics.ModelCircuitKeyHash(apiKey), transientModel)
+			if !modelAttemptAllowed {
+				failedKeys[apiKey] = true
+				continue
+			}
+			// This lease-aware check includes legacy/global isolation without
+			// rejecting the recovery probe's own in-flight slot.
+			if !modelAttemptTracker.ValidateAttempt(activeModelAttempt) {
+				releaseModelAttempt()
+				failedKeys[apiKey] = true
+				continue
+			}
+			// Acquire the key only after model admission; if key admission fails, return the model slot.
+			var keyAttemptAllowed bool
+			activeKeyLease, keyAttemptAllowed = metricsManager.AcquireKeyRecoveryLease(currentBaseURL, apiKey, metricsServiceType)
+			if !keyAttemptAllowed {
+				releaseModelAttempt()
+				failedKeys[apiKey] = true
+				continue
+			}
 			// 记录请求开始
 			channelScheduler.RecordRequestStart(currentBaseURL, apiKey, metricsServiceType, executionKind)
 
@@ -1324,6 +1349,21 @@ func TryUpstreamWithAllKeys(
 			requestUpstream := applyAdaptiveResponseHeaderTimeout(
 				c, apiType, endpointPolicy, upstream, upstreamCopy, currentBaseURL, apiKey, globalResponseHeaderTimeout, isStream,
 			)
+			// Recheck after log/metrics work as well as after key admission. These
+			// managers have separate locks; no transaction spans the eventual send.
+			if !modelAttemptTracker.ValidateAttempt(activeModelAttempt) ||
+				!metricsManager.ValidateKeyRecoveryLease(activeKeyLease) {
+				releaseModelAttempt()
+				releaseKeyLease()
+				metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
+				channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+				CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, "admission changed before outbound", isRetryAttempt)
+				if payloadObserver != nil {
+					finishPayloadAttempt(c, payloadObserver, context.Canceled, 0, payloadWriteBefore)
+				}
+				failedKeys[apiKey] = true
+				continue
+			}
 			// 出站尝试摘要：一行说清"这条请求实际发到哪、用什么模型、是否被映射"。
 			// 动机：完整出站体日志（[X-Request-Body] 实际请求体）控制台侧被截断到
 			// consoleJSONTextLimit 字符，而 model 字段位于 JSON 尾部——控制台视角
@@ -1344,6 +1384,21 @@ func TryUpstreamWithAllKeys(
 				RequestLogf(c, "[%s-UpstreamAttempt] 渠道=[%d] %s (%s) url=%s 模型 %q -> %q 映射=%s key=%s",
 					apiType, executionIndex, upstream.Name, executionAPIType, currentBaseURL,
 					originalModel, actualAttemptModel, mappingNote, utils.MaskAPIKey(apiKey))
+			}
+			// Last admission check directly before transport. An isolation opening
+			// concurrently after this check still has a small non-atomic window.
+			if !modelAttemptTracker.ValidateAttempt(activeModelAttempt) ||
+				!metricsManager.ValidateKeyRecoveryLease(activeKeyLease) {
+				releaseModelAttempt()
+				releaseKeyLease()
+				metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
+				channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+				CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, "admission changed before outbound", isRetryAttempt)
+				if payloadObserver != nil {
+					finishPayloadAttempt(c, payloadObserver, context.Canceled, 0, payloadWriteBefore)
+				}
+				failedKeys[apiKey] = true
+				continue
 			}
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
@@ -1373,7 +1428,8 @@ func TryUpstreamWithAllKeys(
 				cfgManager.MarkKeyAsFailed(apiKey, executionAPIType)
 				metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
 				channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-				recordModelCircuitFailure(c, metricsManager, upstream, apiKey, circuitModel, err.Error(), apiType)
+				settleKeyLease(false, metrics.FailureClassTransient)
+				recordTransientAttempt(err.Error(), transientModel)
 				if markURLFailure != nil {
 					markURLFailure(currentBaseURL)
 				}
@@ -1568,10 +1624,6 @@ func TryUpstreamWithAllKeys(
 									retryAPIKey = apiKey
 									metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
 									channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-									if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-										metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-										delete(probeAcquired, probeKey)
-									}
 									CompleteLog(channelLogStore, metricsKey, logRequestID, resp.StatusCode, false, string(respBodyBytes), isRetryAttempt)
 									RequestLogf(c, "[%s-OutputLimit] 渠道 %s 模型 %s 拒绝输出 token %d（上限 %d），已记忆并下调后同 Key 重试",
 										apiType, upstream.Name, attemptModel, requested, signal.MaxOutputTokens)
@@ -1594,10 +1646,6 @@ func TryUpstreamWithAllKeys(
 							retryAPIKey = apiKey
 							metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
 							channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-							if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-								metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-								delete(probeAcquired, probeKey)
-							}
 							CompleteLog(channelLogStore, metricsKey, logRequestID, resp.StatusCode, false, string(respBodyBytes), isRetryAttempt)
 							RequestLogf(c, "[%s-DeprecatedParam] 渠道 %s 模型 %s 拒绝参数 %q，已记忆并剥离后同 Key 重试",
 								apiType, upstream.Name, attemptModel, param)
@@ -1630,10 +1678,6 @@ func TryUpstreamWithAllKeys(
 							retryAPIKey = apiKey
 							metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
 							channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-							if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-								metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-								delete(probeAcquired, probeKey)
-							}
 							CompleteLog(channelLogStore, metricsKey, logRequestID, resp.StatusCode, false, string(respBodyBytes), isRetryAttempt)
 							RequestLogf(c, "[%s-ChannelCompat] 渠道 %s 模型 %s 缺少能力 %s，已记忆并应用兼容改写后同 Key 重试",
 								apiType, upstream.Name, attemptModel, signal.Trait)
@@ -1739,8 +1783,16 @@ func TryUpstreamWithAllKeys(
 					// 反映的是额度或瞬时负载，已由 cooldown / scope 冷却处理，
 					// 记到模型头上会让限流误伤该模型的可用性。
 					if failureClass == metrics.FailureClassRetryable && !blResult.ShouldBlacklist {
-						recordModelCircuitFailure(c, metricsManager, upstream, apiKey, circuitModel,
-							errorBodySummaryForLog(apiType, resp.StatusCode, respBodyBytes), apiType)
+						// Only upstream server faults enter the temporary recovery gate.
+						// Structured 4xx model/parameter rejections may fail over, but are not transient.
+						if resp.StatusCode >= 500 && resp.StatusCode < 600 && resp.Header.Get("Retry-After") == "" && !blResult.ShouldBlacklist && !isTemporarilyOverloaded && !isAccountPoolUnavailable && !isAccountRateLimited && !isNonRetryableError(respBodyBytes, apiType) && keyModelRestrictionReason(respBodyBytes) == "" {
+							settleKeyLease(false, metrics.FailureClassTransient)
+							recordTransientAttempt(errorBodySummaryForLog(apiType, resp.StatusCode, respBodyBytes), transientModel)
+						} else {
+							settleKeyLease(false, failureClass)
+						}
+						// Old cumulative breaker is not fed by transient attempts: it could
+						// otherwise extend fixed ten-second isolation to sixty seconds.
 					}
 					if markURLFailure != nil {
 						markURLFailure(currentBaseURL)
@@ -1834,6 +1886,7 @@ func TryUpstreamWithAllKeys(
 					}
 				}
 				metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassNonRetryable)
+				settleKeyLease(false, metrics.FailureClassNonRetryable)
 				channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 				// 不计入模型级熔断：本分支是 shouldFailover=false 的场景
 				// （invalid_request / bad_request / 上游内容审核），问题出在请求本身而非
@@ -1964,6 +2017,7 @@ func TryUpstreamWithAllKeys(
 					// 问题出在请求本身而非渠道-模型健康度。不逐 Key/渠道重放，也不做渠道级
 					// 惩罚（不标记 Key/URL 失败、不计模型级熔断），直接返回真实错误。
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassNonRetryable)
+					settleKeyLease(false, metrics.FailureClassNonRetryable)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusBadRequest, false, rejected.Error(), isRetryAttempt)
 					RequestLogf(c, "[%s-RequestRejected] 上游以流内错误拒绝请求 (Key: %s): %s", apiType, utils.MaskAPIKey(apiKey), rejected.Error())
@@ -1981,10 +2035,6 @@ func TryUpstreamWithAllKeys(
 						retryAPIKey = apiKey
 						metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
 						channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-						if probeAcquired[retryKey] {
-							metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-							delete(probeAcquired, retryKey)
-						}
 						CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
 						RequestLogf(c, "[%s-EmptyResponse-Retry] 上游短空响应 (Key: %s, 耗时: %dms)，同渠道同 Key 重试一次",
 							apiType, utils.MaskAPIKey(apiKey), elapsed.Milliseconds())
@@ -1995,7 +2045,8 @@ func TryUpstreamWithAllKeys(
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 					// 空响应 / 无效响应体 / 首字超时 / 断流都是该渠道-模型确实不可用的表现。
-					recordModelCircuitFailure(c, metricsManager, upstream, apiKey, circuitModel, err.Error(), apiType)
+					settleKeyLease(false, metrics.FailureClassTransient)
+					recordTransientAttempt(err.Error(), transientModel)
 					if markURLFailure != nil {
 						markURLFailure(currentBaseURL)
 					}
@@ -2027,6 +2078,7 @@ func TryUpstreamWithAllKeys(
 					}
 					cfgManager.MarkKeyAsFailed(apiKey, executionAPIType)
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
+					settleKeyLease(false, metrics.FailureClassQuota)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 					if markURLFailure != nil {
 						markURLFailure(currentBaseURL)
@@ -2045,6 +2097,7 @@ func TryUpstreamWithAllKeys(
 					cfgManager.MarkKeyAsFailed(apiKey, executionAPIType)
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+					settleKeyLease(false, metrics.FailureClassNonRetryable)
 					recordModelCircuitForcedFailure(c, metricsManager, upstream, apiKey, circuitModel, err.Error(), apiType)
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
 					RequestLogf(c, "[%s-RepetitionLoop] 模型输出无限重复，已中止流并强制隔离该渠道模型 (Key: %s)", apiType, utils.MaskAPIKey(apiKey))
@@ -2053,7 +2106,8 @@ func TryUpstreamWithAllKeys(
 					cfgManager.MarkKeyAsFailed(apiKey, executionAPIType)
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
-					recordModelCircuitFailure(c, metricsManager, upstream, apiKey, circuitModel, err.Error(), apiType)
+					settleKeyLease(false, metrics.FailureClassTransient)
+					recordTransientAttempt(err.Error(), transientModel)
 					// 记录渠道日志
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
 					RequestLogf(c, "[%s-Key] 警告: 响应处理失败: %v", apiType, err)
@@ -2070,6 +2124,9 @@ func TryUpstreamWithAllKeys(
 				endpointUID := autopilot.GenerateEndpointUID(upstream.ChannelUID, currentBaseURL, keyHash)
 				notifyEndpointResultHook(endpointUID, true)
 			}
+			modelAttemptTracker.RecordAttemptSuccess(activeModelAttempt)
+			activeModelAttempt = metrics.AttemptLease{}
+			settleKeyLease(true, metrics.FailureClassNone)
 			metricsManager.RecordRequestFinalizeSuccess(currentBaseURL, apiKey, metricsServiceType, requestID, usage)
 			channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 			// 成功即解除该渠道-模型的失败累积；若这是熔断到期后放行的探针，
@@ -2082,10 +2139,6 @@ func TryUpstreamWithAllKeys(
 				systemHeaderFilterCache.Set(upstream.ChannelUID, keyHash, redirectedModel, getCurrentFilterLevel(upstream.ChannelUID, keyHash, redirectedModel))
 			}
 
-			if probeKey := currentBaseURL + "|" + apiKey; probeAcquired[probeKey] {
-				metricsManager.ReleaseProbe(currentBaseURL, apiKey, metricsServiceType)
-				delete(probeAcquired, probeKey)
-			}
 			// 记录渠道日志（竞速赢家补记 won 标记；武装未竞速时清除创建期角色标记）
 			CompleteChannelLogWithRacingOutcome(channelLogStore, metricsKey, logRequestID, c)
 			CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, true, "", isRetryAttempt)
@@ -2139,35 +2192,6 @@ func BuildDefaultURLResults(urls []string) []warmup.URLLatencyResult {
 		}
 	}
 	return results
-}
-
-func waitForHalfOpenProbe(ctx context.Context, metricsManager *metrics.MetricsManager, baseURL, apiKey, serviceType string) (bool, metrics.CircuitState) {
-	if metricsManager == nil {
-		return false, metrics.CircuitStateOpen
-	}
-
-	timer := time.NewTimer(halfOpenProbeWaitTimeout)
-	defer timer.Stop()
-	ticker := time.NewTicker(halfOpenProbePollInterval)
-	defer ticker.Stop()
-
-	lastState := metrics.CircuitStateHalfOpen
-	for {
-		select {
-		case <-ctx.Done():
-			return false, lastState
-		case <-timer.C:
-			return false, lastState
-		case <-ticker.C:
-			lastState = metricsManager.GetKeyCircuitState(baseURL, apiKey, serviceType)
-			if lastState != metrics.CircuitStateHalfOpen {
-				return false, lastState
-			}
-			if metricsManager.TryAcquireProbe(baseURL, apiKey, serviceType) {
-				return true, metrics.CircuitStateHalfOpen
-			}
-		}
-	}
 }
 
 // ── EndpointAttemptPolicy 辅助函数 ──
@@ -2769,7 +2793,7 @@ func modelCircuitChecker(metricsManager *metrics.MetricsManager, circuitModel st
 		return nil
 	}
 	return func(channelUID, apiKey, _ string) bool {
-		return tracker.IsModelCircuitOpen(channelUID, metrics.ModelCircuitKeyHash(apiKey), circuitModel)
+		return !tracker.IsAvailable(channelUID, metrics.ModelCircuitKeyHash(apiKey), circuitModel)
 	}
 }
 

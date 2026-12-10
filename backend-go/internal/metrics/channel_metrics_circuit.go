@@ -117,12 +117,16 @@ func (m *MetricsManager) persistCircuitStateLocked(metrics *KeyMetrics) {
 		HalfOpenSuccesses:   metrics.HalfOpenSuccesses,
 		ConsecutiveFailures: metrics.ConsecutiveFailures,
 		ResetAt:             metrics.ResetAt,
+		RecoveryPolicy:      metrics.recoveryPolicy,
 	}); err != nil {
 		log.Printf("[Metrics-Circuit] 警告: 持久化熔断状态失败 (key=%s, state=%s): %v", metrics.KeyMask, metrics.CircuitState.String(), err)
 	}
 }
 
 func (m *MetricsManager) resetCircuitStateLocked(metrics *KeyMetrics, clearBreakerWindow bool) {
+	metrics.recoveryGeneration++
+	metrics.recoveryTrialID = 0
+	metrics.recoveryLeases = nil
 	from := metrics.CircuitState
 	metrics.CircuitState = CircuitStateClosed
 	metrics.CircuitBrokenAt = nil
@@ -141,11 +145,18 @@ func (m *MetricsManager) resetCircuitStateLocked(metrics *KeyMetrics, clearBreak
 }
 
 func (m *MetricsManager) moveCircuitToOpenLocked(metrics *KeyMetrics, now time.Time, escalate bool, reason string) {
+	metrics.recoveryGeneration++
+	metrics.recoveryTrialID = 0
+	metrics.recoveryLeases = nil
 	from := metrics.CircuitState
 	if escalate {
 		metrics.BackoffLevel++
 	}
 	delay := m.nextBackoffDuration(metrics.BackoffLevel)
+	if metrics.recoveryPolicy {
+		delay = 10 * time.Second
+		metrics.BackoffLevel = 0
+	}
 	nextRetryAt := now.Add(delay)
 	metrics.CircuitState = CircuitStateOpen
 	metrics.CircuitBrokenAt = &now
@@ -159,6 +170,9 @@ func (m *MetricsManager) moveCircuitToOpenLocked(metrics *KeyMetrics, now time.T
 }
 
 func (m *MetricsManager) moveCircuitToHalfOpenLocked(metrics *KeyMetrics, now time.Time) {
+	metrics.recoveryGeneration++
+	metrics.recoveryTrialID = 0
+	metrics.recoveryLeases = nil
 	from := metrics.CircuitState
 	metrics.CircuitState = CircuitStateHalfOpen
 	metrics.HalfOpenAt = &now
@@ -251,9 +265,129 @@ func (m *MetricsManager) advanceCircuitStateIfDueLocked(metrics *KeyMetrics, now
 	}
 }
 
+// KeyRecoveryLease is a generation-bound qualification for an actual outbound request.
+type KeyRecoveryLease struct {
+	metrics    *KeyMetrics
+	generation uint64
+	id         uint64
+	trialID    uint64
+	trial      bool
+}
+
+// AcquireKeyRecoveryLease atomically admits an outbound attempt. After cooldown,
+// only one real request may verify the pending (half-open) state at a time.
+func (m *MetricsManager) AcquireKeyRecoveryLease(baseURL, apiKey, serviceType string) (KeyRecoveryLease, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	metrics := m.getWritableMetricsLocked(baseURL, apiKey, serviceType)
+	// A canonical identity and a migrated legacy identity may coexist. Never
+	// admit on the healthy copy while another compatible identity is isolated.
+	for _, variant := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+		m.advanceCircuitStateIfDueLocked(variant, time.Now())
+		if m.circuitStateSeverity(variant.CircuitState) > m.circuitStateSeverity(metrics.CircuitState) {
+			metrics = variant
+		}
+	}
+	metrics.recoveryPolicy = true
+	m.advanceCircuitStateIfDueLocked(metrics, time.Now())
+	if metrics.CircuitState == CircuitStateOpen || metrics.CircuitState == CircuitStateHalfOpen && metrics.recoveryTrialID != 0 {
+		return KeyRecoveryLease{}, false
+	}
+	lease := KeyRecoveryLease{metrics: metrics, generation: metrics.recoveryGeneration}
+	if metrics.CircuitState == CircuitStateHalfOpen {
+		m.nextRequestID++
+		metrics.recoveryTrialID = m.nextRequestID
+		metrics.ProbeInFlight = true
+		lease.trial, lease.trialID = true, metrics.recoveryTrialID
+	} else {
+		m.nextRequestID++
+		lease.id = m.nextRequestID
+		if metrics.recoveryLeases == nil {
+			metrics.recoveryLeases = make(map[uint64]struct{})
+		}
+		metrics.recoveryLeases[lease.id] = struct{}{}
+	}
+	return lease, true
+}
+
+// ValidateKeyRecoveryLease checks that admission still belongs to the active
+// key generation after model admission, bookkeeping, and other concurrent verdicts.
+func (m *MetricsManager) ValidateKeyRecoveryLease(lease KeyRecoveryLease) bool {
+	if lease.metrics == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	km := lease.metrics
+	if m.keyMetrics[km.MetricsKey] != km || km.recoveryGeneration != lease.generation || !km.recoveryPolicy {
+		return false
+	}
+	if lease.trial {
+		return lease.trialID != 0 && km.CircuitState == CircuitStateHalfOpen && km.recoveryTrialID == lease.trialID
+	}
+	_, ok := km.recoveryLeases[lease.id]
+	return lease.id != 0 && ok && km.CircuitState == CircuitStateClosed
+}
+
+// SettleKeyRecoveryLease is the sole new-policy route verdict. Recording without
+// a lease remains observational, including L1/L2 keepalive accounting.
+func (m *MetricsManager) SettleKeyRecoveryLease(lease KeyRecoveryLease, success bool, failureClass FailureClass) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	km := lease.metrics
+	if km == nil || m.keyMetrics[km.MetricsKey] != km || km.recoveryGeneration != lease.generation || !km.recoveryPolicy {
+		return
+	}
+	if lease.trial {
+		if lease.trialID == 0 || km.recoveryTrialID != lease.trialID || km.CircuitState != CircuitStateHalfOpen {
+			return
+		}
+		km.recoveryTrialID = 0
+		km.ProbeInFlight = false
+		km.recoveryGeneration++
+		if success {
+			km.HalfOpenSuccesses++
+			if km.HalfOpenSuccesses >= 2 {
+				// Keep historical request counts, but do not let pre-recovery
+				// failures re-enter the breaker window on the next read.
+				now := time.Now()
+				km.ResetAt = &now
+				m.resetCircuitStateLocked(km, true)
+				m.refreshBreakerWindowsLocked(km, now)
+			} else {
+				m.persistCircuitStateLocked(km)
+			}
+			return
+		}
+		if failureClass == FailureClassTransient {
+			m.moveCircuitToOpenLocked(km, time.Now(), false, "trial_failed")
+		} else if failureClass != FailureClassNone {
+			// A completed non-transient failure breaks the qualifying-success streak.
+			// None means the trial was canceled or ignored: only free its slot.
+			km.HalfOpenSuccesses = 0
+			m.persistCircuitStateLocked(km)
+		}
+		return
+	}
+	// Consume the individual lease without invalidating other concurrent
+	// attempts in this generation. A state transition invalidates them all.
+	if _, ok := km.recoveryLeases[lease.id]; !ok || lease.id == 0 {
+		return
+	}
+	delete(km.recoveryLeases, lease.id)
+	if km.CircuitState == CircuitStateClosed && !success && failureClass == FailureClassTransient {
+		m.moveCircuitToOpenLocked(km, time.Now(), false, "transient_failure")
+	}
+}
+
 func (m *MetricsManager) handleBreakerSuccessLocked(metrics *KeyMetrics, now time.Time) {
-	m.advanceCircuitStateIfDueLocked(metrics, now)
+	if !metrics.recoveryPolicy {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+	}
 	m.refreshBreakerWindowsLocked(metrics, now)
+	if metrics.recoveryPolicy {
+		return
+	}
 	metrics.ConsecutiveFailures = 0
 
 	switch metrics.CircuitState {
@@ -276,8 +410,13 @@ func (m *MetricsManager) handleBreakerSuccessLocked(metrics *KeyMetrics, now tim
 
 func (m *MetricsManager) handleBreakerFailureLocked(metrics *KeyMetrics, failureClass FailureClass, now time.Time) {
 	failureClass = normalizeFailureClass(false, failureClass)
-	m.advanceCircuitStateIfDueLocked(metrics, now)
+	if !metrics.recoveryPolicy {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+	}
 	m.refreshBreakerWindowsLocked(metrics, now)
+	if metrics.recoveryPolicy {
+		return
+	}
 	if !failureClass.IsBreakerRelevant() {
 		// 非 breaker 相关失败仅更新观测统计，不需要同步持久化熔断状态
 		return

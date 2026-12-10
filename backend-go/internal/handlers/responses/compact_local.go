@@ -14,6 +14,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/converters"
 	"github.com/BenedictKing/ccx/internal/errutil"
 	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/providers"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/BenedictKing/ccx/internal/types"
@@ -369,11 +370,12 @@ func tryLocalCompactWithKey(
 	envCfg *config.EnvConfig,
 	cfgManager *config.ConfigManager,
 	sessionManager *session.SessionManager,
+	manager *metrics.MetricsManager,
 ) (bool, *compactError) {
 	// 解析原始请求判断 stream
 	var originalReq types.ResponsesRequest
 	if err := json.Unmarshal(bodyBytes, &originalReq); err != nil {
-		return false, &compactError{status: 400, body: []byte(`{"error":"解析 compact 请求失败"}`), shouldFailover: false, err: err}
+		return false, &compactError{status: 400, body: []byte(`{"error":"解析 compact 请求失败"}`), shouldFailover: false, notSent: true, err: err}
 	}
 
 	stream := originalReq.Stream
@@ -383,7 +385,7 @@ func tryLocalCompactWithKey(
 	templateStore := getTaskTemplateStoreFromContext(c)
 	localBody, err := buildLocalCompactRequestBodyWithLogTag(bodyBytes, stream, sessionManager, common.RequestLogTag(c), upstream, templateStore)
 	if err != nil {
-		return false, &compactError{status: 400, body: []byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())), shouldFailover: false, err: err}
+		return false, &compactError{status: 400, body: []byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())), shouldFailover: false, notSent: true, err: err}
 	}
 
 	// 通过 provider 转换并构建上游请求
@@ -391,13 +393,22 @@ func tryLocalCompactWithKey(
 	provider := &providers.ResponsesProvider{SessionManager: sessionManager}
 	req, _, err := provider.ConvertBodyToProviderRequest(c, upstream, apiKey, localBody, "/v1/responses")
 	if err != nil {
-		return false, &compactError{status: 500, body: []byte(`{"error":"构建本地 compact 上游请求失败"}`), shouldFailover: true, err: err}
+		return false, &compactError{status: 500, body: []byte(`{"error":"构建本地 compact 上游请求失败"}`), shouldFailover: true, notSent: true, err: err}
 	}
 	req = common.WithRequestLogContext(req, c)
 
 	// 发送请求
-	resp, err := common.SendRequest(req, upstream, envCfg, stream, "Responses")
+	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, compactOutboundModel(req, upstream, originalReq.Model), manager, envCfg, stream)
+	if finish != nil {
+		defer finish(false)
+	}
+	if denied != nil {
+		return false, denied
+	}
 	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return false, &compactError{status: 499, notSent: true, err: err}
+		}
 		return false, &compactError{status: 502, body: []byte(`{"error":"本地 compact 上游请求失败"}`), shouldFailover: true, err: err}
 	}
 	defer errutil.IgnoreDeferred(resp.Body.Close)
@@ -410,10 +421,17 @@ func tryLocalCompactWithKey(
 		return false, &compactError{status: resp.StatusCode, body: respBody, shouldFailover: shouldFailover}
 	}
 
+	var success bool
+	var compactErr *compactError
 	if stream {
-		return handleLocalCompactStream(c, resp, upstream.ServiceType, originalReq, sessionManager)
+		success, compactErr = handleLocalCompactStream(c, resp, upstream.ServiceType, originalReq, sessionManager)
+	} else {
+		success, compactErr = handleLocalCompactNonStream(c, resp, upstream.ServiceType, originalReq, sessionManager)
 	}
-	return handleLocalCompactNonStream(c, resp, upstream.ServiceType, originalReq, sessionManager)
+	if success && c.Request.Context().Err() == nil {
+		finish(true)
+	}
+	return success, compactErr
 }
 
 // PLACEHOLDER_HANDLE_NONSTREAM
@@ -527,14 +545,9 @@ func handleLocalCompactStream(
 	var summaryBuf strings.Builder
 	var responseID string
 
-	// 设置 SSE headers
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-	c.Status(200)
-	flusher, _ := c.Writer.(http.Flusher)
-
+	// Buffer compact SSE until a usable summary is known. An empty or broken
+	// upstream stream must not commit HTTP 200 or count as recovery success.
+	var events []string
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), utils.ResponsesSSEScannerMaxBufferSize)
 
@@ -576,13 +589,14 @@ func handleLocalCompactStream(
 			// 收集摘要文本
 			collectStreamSummary(event, &summaryBuf, &responseID)
 
-			if _, err := c.Writer.Write([]byte(event)); err != nil {
-				return true, nil
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+			events = append(events, event)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return false, &compactError{status: 502, body: []byte(`{"error":"读取本地 compact 流失败"}`), shouldFailover: true, err: err}
+	}
+	if summaryBuf.Len() == 0 {
+		return false, &compactError{status: 502, body: []byte(`{"error":"本地 compact 未返回摘要内容"}`), shouldFailover: true}
 	}
 
 	// 写回 session
@@ -606,6 +620,19 @@ func handleLocalCompactStream(
 		writeCompactedSession(resp, originalReq, sessionManager)
 	}
 
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+	for _, event := range events {
+		if _, err := c.Writer.Write([]byte(event)); err != nil {
+			return false, &compactError{status: 499, notSent: true, err: err}
+		}
+		if flusher, ok := c.Writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
 	return true, nil
 }
 
@@ -711,7 +738,7 @@ func handleLocalCompactV2Stream(
 
 	for _, event := range buildCompactionV2SSEEvents(responsesResp) {
 		if _, err := c.Writer.Write([]byte(event)); err != nil {
-			return true, nil
+			return false, &compactError{status: 499, notSent: true, err: err}
 		}
 		if flusher, ok := c.Writer.(http.Flusher); ok {
 			flusher.Flush()

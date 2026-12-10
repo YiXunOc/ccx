@@ -137,6 +137,57 @@ func pinKindFilter(kind ChannelKind) func(context.Context, []ChannelInfo) []Chan
 	}
 }
 
+func TestProtocolFederationPreservesManualPriorityAcrossKinds(t *testing.T) {
+	cfg := federationTestConfig()
+	cfg.Upstream[0].Priority = 1
+	cfg.ChatUpstream[0].Priority = 2
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetModelSupportResolverProvider(newFederationResolver())
+	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo {
+			result := make([]ChannelInfo, 0, len(channels))
+			for _, ch := range channels {
+				if ch.Route.Kind == string(ChannelKindChat) {
+					result = append(result, ch)
+				}
+			}
+			for _, ch := range channels {
+				if ch.Route.Kind != string(ChannelKindChat) {
+					result = append(result, ch)
+				}
+			}
+			return result
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Route.Kind != string(ChannelKindMessages) {
+		t.Fatalf("converted sibling crossed manual priority: selected %#v", result.Route)
+	}
+}
+
+func TestProtocolFederationHigherPrioritySiblingCanWin(t *testing.T) {
+	cfg := federationTestConfig()
+	cfg.Upstream[0].Priority = 2
+	cfg.ChatUpstream[0].Priority = 1
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetModelSupportResolverProvider(newFederationResolver())
+	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo { return channels },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Route.Kind != string(ChannelKindChat) || result.Upstream.ChannelUID != "chat-k3" {
+		t.Fatalf("higher priority sibling not selected: %#v", result.Route)
+	}
+}
+
 func TestProtocolFederationSelectsChatSiblingWithK3Model(t *testing.T) {
 	s, cleanup := createTestScheduler(t, federationTestConfig())
 	defer cleanup()

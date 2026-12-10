@@ -14,21 +14,16 @@ func (m *MetricsManager) IsKeyHealthy(baseURL, apiKey, serviceType string) bool 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
-	if metrics == nil {
-		return true // 没有记录，默认健康
-	}
 	now := time.Now()
-	m.advanceCircuitStateIfDueLocked(metrics, now)
-	m.refreshBreakerWindowsLocked(metrics, now)
-	if metrics.CircuitState == CircuitStateOpen {
-		return false
+	for _, metrics := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+		m.refreshBreakerWindowsLocked(metrics, now)
+		if metrics.CircuitState == CircuitStateOpen ||
+			len(metrics.breakerResults) > 0 && m.calculateKeyBreakerFailureRateInternal(metrics) >= m.failureThreshold {
+			return false
+		}
 	}
-	if len(metrics.breakerResults) == 0 {
-		return true
-	}
-
-	return m.calculateKeyBreakerFailureRateInternal(metrics) < m.failureThreshold
+	return true
 }
 
 // IsChannelHealthy 判断渠道是否健康（基于当前活跃 Keys 聚合计算）
@@ -125,12 +120,30 @@ func (m *MetricsManager) channelBreakerSnapshotLocked(baseURLs, activeKeys []str
 	}
 	cutoff := now.Add(-defaultBreakerHealthWindow)
 	records := make([]channelBreakerRecord, 0)
+	blockedVariants := make(map[*KeyMetrics]bool)
+	for _, baseURL := range baseURLs {
+		for _, apiKey := range activeKeys {
+			variants := m.getMetricsVariantsLocked(baseURL, apiKey, serviceType)
+			blocked := false
+			for _, metrics := range variants {
+				m.advanceCircuitStateIfDueLocked(metrics, now)
+				if metrics.CircuitState == CircuitStateOpen {
+					blocked = true
+				}
+			}
+			if blocked {
+				for _, metrics := range variants {
+					blockedVariants[metrics] = true
+				}
+			}
+		}
+	}
 
 	for _, metrics := range m.getIdentityMetricsByMultiURLAndKeysLocked(baseURLs, activeKeys, serviceType) {
 		legacyBreakerResults := append([]bool(nil), metrics.breakerResults...)
 		m.advanceCircuitStateIfDueLocked(metrics, now)
 		m.refreshBreakerWindowsLocked(metrics, now)
-		if metrics.CircuitState == CircuitStateOpen {
+		if blockedVariants[metrics] || metrics.CircuitState == CircuitStateOpen {
 			snapshot.hasOpenState = true
 			continue
 		}
@@ -270,18 +283,19 @@ func (m *MetricsManager) CalculateKeyFailureRate(baseURL, apiKey, serviceType st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
-	if metrics == nil {
-		return 0
-	}
 	now := time.Now()
-	m.advanceCircuitStateIfDueLocked(metrics, now)
-	m.refreshBreakerWindowsLocked(metrics, now)
-	if metrics.CircuitState == CircuitStateOpen && len(metrics.breakerResults) == 0 {
-		return 1
+	var highest float64
+	for _, metrics := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+		m.refreshBreakerWindowsLocked(metrics, now)
+		if metrics.CircuitState == CircuitStateOpen && len(metrics.breakerResults) == 0 {
+			return 1
+		}
+		if rate := m.calculateKeyBreakerFailureRateInternal(metrics); rate > highest {
+			highest = rate
+		}
 	}
-
-	return m.calculateKeyBreakerFailureRateInternal(metrics)
+	return highest
 }
 
 // CalculateChannelFailureRate 计算渠道聚合 breaker 失败率
@@ -776,6 +790,9 @@ func (m *MetricsManager) ResetKey(baseURL, apiKey, serviceType string) {
 
 	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
 	if metrics != nil {
+		metrics.recoveryGeneration++
+		metrics.recoveryTrialID = 0
+		metrics.recoveryLeases = nil
 		metrics.RequestCount = 0
 		metrics.SuccessCount = 0
 		metrics.FailureCount = 0
@@ -972,14 +989,16 @@ func (m *MetricsManager) GetKeyCircuitState(baseURL, apiKey, serviceType string)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
-	if metrics == nil {
-		return CircuitStateClosed
-	}
 	now := time.Now()
-	m.advanceCircuitStateIfDueLocked(metrics, now)
-	m.refreshBreakerWindowsLocked(metrics, now)
-	return metrics.CircuitState
+	state := CircuitStateClosed
+	for _, metrics := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+		m.refreshBreakerWindowsLocked(metrics, now)
+		if m.circuitStateSeverity(metrics.CircuitState) > m.circuitStateSeverity(state) {
+			state = metrics.CircuitState
+		}
+	}
+	return state
 }
 
 // TryAcquireProbe 尝试占用 half-open 探针资格。
@@ -994,6 +1013,9 @@ func (m *MetricsManager) TryAcquireProbe(baseURL, apiKey, serviceType string) bo
 	now := time.Now()
 	m.advanceCircuitStateIfDueLocked(metrics, now)
 	m.refreshBreakerWindowsLocked(metrics, now)
+	if metrics.recoveryPolicy {
+		return false
+	} // no generation token: cannot own a new-policy trial
 	if metrics.CircuitState != CircuitStateHalfOpen || metrics.ProbeInFlight {
 		return false
 	}
@@ -1008,6 +1030,9 @@ func (m *MetricsManager) ReleaseProbe(baseURL, apiKey, serviceType string) {
 
 	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
 	if metrics != nil {
+		if metrics.recoveryPolicy {
+			return
+		} // unqualified release cannot free a newer trial
 		metrics.ProbeInFlight = false
 	}
 }
@@ -1031,16 +1056,21 @@ func (m *MetricsManager) channelCircuitStateMultiURLLocked(baseURLs []string, ac
 	hasHalfOpen := false
 	for _, baseURL := range baseURLs {
 		for _, apiKey := range activeKeys {
-			metrics := m.getIdentityMetricsLocked(baseURL, apiKey, serviceType)
-			if metrics == nil {
+			variants := m.getMetricsVariantsLocked(baseURL, apiKey, serviceType)
+			if len(variants) == 0 {
 				return CircuitStateClosed
 			}
-			m.advanceCircuitStateIfDueLocked(metrics, now)
-			m.refreshBreakerWindowsLocked(metrics, now)
-			if metrics.CircuitState == CircuitStateClosed {
+			blocked, pending := false, false
+			for _, metrics := range variants {
+				m.advanceCircuitStateIfDueLocked(metrics, now)
+				m.refreshBreakerWindowsLocked(metrics, now)
+				blocked = blocked || metrics.CircuitState == CircuitStateOpen
+				pending = pending || metrics.CircuitState == CircuitStateHalfOpen
+			}
+			if !blocked && !pending {
 				return CircuitStateClosed
 			}
-			if metrics.CircuitState == CircuitStateHalfOpen {
+			if !blocked && pending {
 				hasHalfOpen = true
 			}
 		}
@@ -1074,12 +1104,13 @@ func (m *MetricsManager) ShouldSuspendKey(baseURL, apiKey, serviceType string) b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	metrics := m.getFirstMatchingMetricsLocked(baseURL, apiKey, serviceType)
-	if metrics == nil {
-		return false
-	}
 	now := time.Now()
-	m.advanceCircuitStateIfDueLocked(metrics, now)
-	m.refreshBreakerWindowsLocked(metrics, now)
-	return metrics.CircuitState == CircuitStateOpen
+	for _, metrics := range m.getMetricsVariantsLocked(baseURL, apiKey, serviceType) {
+		m.advanceCircuitStateIfDueLocked(metrics, now)
+		m.refreshBreakerWindowsLocked(metrics, now)
+		if metrics.CircuitState == CircuitStateOpen {
+			return true
+		}
+	}
+	return false
 }

@@ -2,11 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/quota"
 	"github.com/BenedictKing/ccx/internal/ratelimit"
 )
 
@@ -401,7 +403,7 @@ func TestFallbackSkipsRuntimeCooldownChannel(t *testing.T) {
 	}
 }
 
-func TestFallbackSkipsCombinedUnhealthyChannel(t *testing.T) {
+func TestFallbackKeepsChannelWithHealthyKeyDespiteAggregateFailures(t *testing.T) {
 	cfg := config.Config{
 		Upstream: []config.UpstreamConfig{
 			{
@@ -444,8 +446,322 @@ func TestFallbackSkipsCombinedUnhealthyChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fallback 选择失败: %v", err)
 	}
-	if result.ChannelIndex != 1 {
-		t.Fatalf("期望跳过组合失败渠道并选择 index=1，实际为 index=%d", result.ChannelIndex)
+	if result.ChannelIndex != 0 {
+		t.Fatalf("期望保留仍有健康 Key 的高优先级渠道 index=0，实际为 index=%d", result.ChannelIndex)
+	}
+}
+
+func TestSmartFilterSamePriorityUsesAggregateHealthAsSoftOrder(t *testing.T) {
+	s, cleanup := createTestScheduler(t, config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a", "sk-b", "sk-good"}, Status: "active", Priority: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 1},
+	}})
+	defer cleanup()
+	s.messagesMetricsManager.UpdateCircuitBreakerConfig(metrics.CircuitBreakerParams{WindowSize: 50, FailureThreshold: .85, ConsecutiveFailuresThreshold: 10})
+	for i := 0; i < 10; i++ {
+		key := "sk-a"
+		if i%2 != 0 {
+			key = "sk-b"
+		}
+		s.messagesMetricsManager.RecordFailure("https://first.example.com", key, "claude", "")
+	}
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages,
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo { return channels },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 1 {
+		t.Fatalf("same-priority healthy channel should rank first: got %d", got.ChannelIndex)
+	}
+}
+
+func TestSmartFilterCannotCrossConfiguredChannelPriority(t *testing.T) {
+	s, cleanup := createTestScheduler(t, config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 2},
+	}})
+	defer cleanup()
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages,
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo {
+			return []ChannelInfo{channels[1], channels[0]}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("smart score crossed manual priority: got %d", got.ChannelIndex)
+	}
+}
+
+func TestSelectionDoesNotDeadlockWhenProviderUpdatedDuringModelResolution(t *testing.T) {
+	cfg := config.Config{Upstream: []config.UpstreamConfig{{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	s.SetModelSupportResolverProvider(func(_ context.Context, _ ChannelKind, _ *config.UpstreamConfig, _ string) (bool, string, string, string) {
+		close(entered)
+		<-resume
+		return true, "", "", ""
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "agent",
+			ContextRequirement: &ContextRequirement{InputTokens: 1000, OutputTokens: 1000, RequiredTokens: 2000}})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("resolver was not entered")
+	}
+	updated := make(chan struct{})
+	go func() { s.SetContextWindowResolverProvider(nil); close(updated) }()
+	// Ensure the writer is queued before allowing selection to reach its next read-lock.
+	select {
+	case <-updated:
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(resume)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("selection deadlocked behind queued provider update")
+	}
+	select {
+	case <-updated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider update did not finish")
+	}
+}
+
+func TestOffModeDoesNotSinkPriorityForQuotaPressure(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "first", ChannelUID: "quota-first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "second", ChannelUID: "quota-second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	qm := quota.NewManager()
+	limit, remaining := 10000.0, 500.0
+	qm.UpdateChannelProviderAPI("quota-first", "account", []quota.Value{{Dimension: quota.DimTokens, Limit: &limit, Remaining: &remaining}}, nil)
+	s.SetQuotaManager(qm)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("off mode quota pressure bypassed higher priority: got %d", got.ChannelIndex)
+	}
+}
+
+func TestOffModeDoesNotSoftShedHigherPriorityChannel(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1, RateLimitRPM: 4, RateLimitWindowMinutes: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	limiter := s.GetRateLimitManager().GetOrCreate("Messages", 0, ratelimit.Config{RPM: 4, WindowSeconds: 60})
+	for i := 0; i < 2; i++ {
+		release, err := limiter.Acquire(context.Background(), time.Millisecond, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+	}
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("off mode soft shed configured priority channel: got %d", got.ChannelIndex)
+	}
+}
+
+func TestOffModeIgnoresExplicitSmartFilter(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	called := false
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages,
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo { called = true; return channels[1:] },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called || got.ChannelIndex != 0 {
+		t.Fatalf("off mode applied smart filter: called=%v channel=%d", called, got.ChannelIndex)
+	}
+}
+
+func TestOffModeStillDefersOutputClampFallback(t *testing.T) {
+	cfg := config.Config{
+		AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true},
+		ContextRouting:   config.ContextRoutingConfig{},
+		Upstream: []config.UpstreamConfig{
+			{Name: "clamp", BaseURL: "https://clamp.example.com", APIKeys: []string{"sk-clamp"}, Status: "active", Priority: 1,
+				ModelCapabilities: map[string]config.UpstreamModelCapability{"agent": {ContextWindowTokens: 1000000, MaxOutputTokens: 64000}}},
+			{Name: "exact", BaseURL: "https://exact.example.com", APIKeys: []string{"sk-exact"}, Status: "active", Priority: 2,
+				ModelCapabilities: map[string]config.UpstreamModelCapability{"agent": {ContextWindowTokens: 1000000, MaxOutputTokens: 128000}}},
+		},
+	}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "agent",
+		ContextRequirement: &ContextRequirement{InputTokens: 1000, OutputTokens: 128000, RequiredTokens: 129000, ExplicitOutputMax: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 1 {
+		t.Fatalf("output-capable route should precede clamp fallback: got %d", got.ChannelIndex)
+	}
+}
+
+func TestAffinityDoesNotPromoteOutputClampFallback(t *testing.T) {
+	cfg := config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "clamp", BaseURL: "https://clamp.example.com", APIKeys: []string{"sk-clamp"}, Status: "active", Priority: 1,
+			ModelCapabilities: map[string]config.UpstreamModelCapability{"agent": {ContextWindowTokens: 1000000, MaxOutputTokens: 64000}}},
+		{Name: "exact", BaseURL: "https://exact.example.com", APIKeys: []string{"sk-exact"}, Status: "active", Priority: 1,
+			ModelCapabilities: map[string]config.UpstreamModelCapability{"agent": {ContextWindowTokens: 1000000, MaxOutputTokens: 128000}}},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":test-user:ctx-200k", 0)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "agent", UserID: "test-user",
+		ContextRequirement: &ContextRequirement{InputTokens: 1000, OutputTokens: 128000, RequiredTokens: 129000, ExplicitOutputMax: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 1 {
+		t.Fatalf("affinity promoted output clamp candidate over exact-capacity route: got %d", got.ChannelIndex)
+	}
+}
+
+func TestRuntimeKeyAvailabilityRespectsEndpointBinding(t *testing.T) {
+	const primary = "https://primary.example.com"
+	const backup = "https://backup.example.com"
+	cfg := config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "bound", BaseURL: primary, BaseURLs: []string{primary, backup},
+			APIKeys: []string{"sk-a", "sk-b"}, APIKeyConfigs: []config.APIKeyConfig{
+				{Key: "sk-a", BaseURL: primary}, {Key: "sk-b", BaseURL: backup}}, Status: "active", Priority: 1},
+		{Name: "fallback", BaseURL: "https://fallback.example.com", APIKeys: []string{"sk-fallback"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	mm := s.messagesMetricsManager
+	mm.UpdateCircuitBreakerConfig(metrics.CircuitBreakerParams{WindowSize: 50, FailureThreshold: .85, ConsecutiveFailuresThreshold: 10})
+	for i := 0; i < 10; i++ {
+		mm.RecordFailure(primary, "sk-a", "claude", "")
+		mm.RecordFailure(backup, "sk-b", "claude", "")
+	}
+	upstream := s.getUpstreamByIndex(0, ChannelKindMessages)
+	if s.channelHasRuntimeKey(upstream, ChannelKindMessages) {
+		t.Fatal("both bound identities are open; unrelated key/URL pairs must not appear available")
+	}
+}
+
+func TestOffModeKeepsPriorityWhenChannelAggregateIsUnhealthy(t *testing.T) {
+	cfg := config.Config{
+		AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true},
+		Upstream: []config.UpstreamConfig{
+			{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-bad-a", "sk-bad-b", "sk-good"}, Status: "active", Priority: 1},
+			{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 2},
+		},
+	}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.messagesMetricsManager.UpdateCircuitBreakerConfig(metrics.CircuitBreakerParams{
+		WindowSize: 50, FailureThreshold: .85, ConsecutiveFailuresThreshold: 10,
+	})
+	for i := 0; i < 10; i++ {
+		key := "sk-bad-a"
+		if i%2 != 0 {
+			key = "sk-bad-b"
+		}
+		s.messagesMetricsManager.RecordFailure("https://first.example.com", key, "claude", "")
+	}
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("off mode skipped priority channel with healthy key: got %d", got.ChannelIndex)
+	}
+}
+
+func TestOffModeFallbackKeepsPriorityDespiteAggregateFailures(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a", "sk-b", "sk-good"}, Status: "active", Priority: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.messagesMetricsManager.UpdateCircuitBreakerConfig(metrics.CircuitBreakerParams{WindowSize: 50, FailureThreshold: .85, ConsecutiveFailuresThreshold: 10})
+	for i := 0; i < 10; i++ {
+		key := "sk-a"
+		if i%2 != 0 {
+			key = "sk-b"
+		}
+		s.messagesMetricsManager.RecordFailure("https://first.example.com", key, "claude", "")
+	}
+	channels := []ChannelInfo{{Index: 0, Priority: 1, Status: "active"}, {Index: 1, Priority: 2, Status: "active"}}
+	got, err := s.selectFallbackChannel(channels, map[int]bool{}, ChannelKindMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("fallback bypassed first channel: got %d", got.ChannelIndex)
+	}
+}
+
+func TestOffModeKeepsConfiguredOrderAtEqualPriority(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}}
+	for i := 0; i < 8; i++ {
+		cfg.Upstream = append(cfg.Upstream, config.UpstreamConfig{
+			Name: fmt.Sprintf("channel-%d", i), BaseURL: fmt.Sprintf("https://channel-%d.example.com", i),
+			APIKeys: []string{fmt.Sprintf("sk-%d", i)}, Status: "active", Priority: 1,
+		})
+	}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	for i := 0; i < len(cfg.Upstream); i++ {
+		failed := make(map[int]bool)
+		for prev := 0; prev < i; prev++ {
+			failed[prev] = true
+		}
+		got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, FailedChannels: failed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ChannelIndex != i {
+			t.Fatalf("equal-priority channel order: got %d, want %d", got.ChannelIndex, i)
+		}
+	}
+}
+
+func TestOffModeDoesNotPreferEqualPriorityAffinity(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 1},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":test-user", 1)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "test-user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("off mode affinity superseded configured order: got %d", got.ChannelIndex)
 	}
 }
 

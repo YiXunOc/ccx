@@ -145,6 +145,7 @@ func initSchema(db *sql.DB) error {
 			half_open_successes INTEGER NOT NULL DEFAULT 0,
 			consecutive_failures INTEGER NOT NULL DEFAULT 0,
 			reset_at_ns INTEGER,
+			recovery_policy INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (metrics_key, api_type)
 		);
@@ -369,6 +370,11 @@ func initSchema(db *sql.DB) error {
 		}
 	}
 
+	// Older rows retain their exact next_retry_at. The new flag defaults off;
+	// they enter new semantics only on a subsequent state transition.
+	if _, err := db.Exec("ALTER TABLE circuit_states ADD COLUMN recovery_policy INTEGER NOT NULL DEFAULT 0"); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("add recovery_policy: %w", err)
+	}
 	return nil
 }
 
@@ -574,7 +580,7 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 	rows, err := tx.Query(`
 		SELECT metrics_key, api_type, base_url, key_mask, circuit_state,
 		       circuit_opened_at, half_open_at, next_retry_at,
-		       backoff_level, half_open_successes, consecutive_failures, updated_at
+		       backoff_level, half_open_successes, consecutive_failures, updated_at, recovery_policy
 		FROM circuit_states
 	`)
 	if err != nil {
@@ -588,6 +594,7 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 	for rows.Next() {
 		var row persistedCircuitStateRow
 		var openedAt, halfOpenAt, nextRetryAt sql.NullInt64
+		var recoveryPolicy int
 		if err := rows.Scan(
 			&row.MetricsKey,
 			&row.APIType,
@@ -601,9 +608,11 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 			&row.HalfOpenSuccesses,
 			&row.ConsecutiveFailures,
 			&row.UpdatedAt,
+			&recoveryPolicy,
 		); err != nil {
 			return migratedCount, mergedCount, fmt.Errorf("扫描 circuit_states 失败: %w", err)
 		}
+		row.RecoveryPolicy = recoveryPolicy != 0
 		if openedAt.Valid {
 			t := time.Unix(openedAt.Int64, 0)
 			row.CircuitOpenedAt = &t
@@ -649,8 +658,8 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 		INSERT INTO circuit_states (
 			metrics_key, api_type, base_url, key_mask, circuit_state,
 			circuit_opened_at, half_open_at, next_retry_at,
-			backoff_level, half_open_successes, consecutive_failures, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			backoff_level, half_open_successes, consecutive_failures, updated_at, recovery_policy
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return migratedCount, mergedCount, fmt.Errorf("准备写入 circuit_states 失败: %w", err)
@@ -658,6 +667,10 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 	defer errutil.IgnoreDeferred(stmt.Close)
 
 	for _, row := range merged {
+		recoveryPolicy := 0
+		if row.RecoveryPolicy {
+			recoveryPolicy = 1
+		}
 		var openedAt any
 		if row.CircuitOpenedAt != nil {
 			openedAt = row.CircuitOpenedAt.Unix()
@@ -683,6 +696,7 @@ func migrateCircuitStatesTx(tx *sql.Tx, mapping map[string]map[string]metricsKey
 			row.HalfOpenSuccesses,
 			row.ConsecutiveFailures,
 			time.Now().Unix(),
+			recoveryPolicy,
 		); err != nil {
 			return migratedCount, mergedCount, fmt.Errorf("重建 circuit_states 失败(metricsKey=%s, apiType=%s): %w", row.MetricsKey, row.APIType, err)
 		}
@@ -695,6 +709,7 @@ func mergePersistedCircuitState(dst, src *persistedCircuitStateRow) {
 	if dst == nil || src == nil {
 		return
 	}
+	dst.RecoveryPolicy = dst.RecoveryPolicy || src.RecoveryPolicy
 	if circuitStateSeverity(src.CircuitState) > circuitStateSeverity(dst.CircuitState) {
 		dst.CircuitState = src.CircuitState
 	}
@@ -895,7 +910,7 @@ func (s *SQLiteStore) LoadCircuitStates(apiType string) (map[string]*PersistentC
 	rows, err := s.db.Query(`
 		SELECT metrics_key, base_url, key_mask, circuit_state,
 		       circuit_opened_at, half_open_at, next_retry_at,
-		       backoff_level, half_open_successes, consecutive_failures, reset_at_ns
+		       backoff_level, half_open_successes, consecutive_failures, reset_at_ns, recovery_policy
 		FROM circuit_states
 		WHERE api_type = ?
 	`, apiType)
@@ -908,6 +923,7 @@ func (s *SQLiteStore) LoadCircuitStates(apiType string) (map[string]*PersistentC
 	for rows.Next() {
 		var state PersistentCircuitState
 		var openedAt, halfOpenAt, nextRetryAt, resetAt sql.NullInt64
+		var recoveryPolicy int
 		if err := rows.Scan(
 			&state.MetricsKey,
 			&state.BaseURL,
@@ -920,10 +936,12 @@ func (s *SQLiteStore) LoadCircuitStates(apiType string) (map[string]*PersistentC
 			&state.HalfOpenSuccesses,
 			&state.ConsecutiveFailures,
 			&resetAt,
+			&recoveryPolicy,
 		); err != nil {
 			return nil, err
 		}
 		state.APIType = apiType
+		state.RecoveryPolicy = recoveryPolicy != 0
 		if resetAt.Valid {
 			t := time.Unix(0, resetAt.Int64)
 			state.ResetAt = &t
@@ -948,6 +966,10 @@ func (s *SQLiteStore) LoadCircuitStates(apiType string) (map[string]*PersistentC
 
 // UpsertCircuitState 写入或更新 breaker 状态。
 func (s *SQLiteStore) UpsertCircuitState(state PersistentCircuitState) error {
+	recoveryPolicy := 0
+	if state.RecoveryPolicy {
+		recoveryPolicy = 1
+	}
 	var openedAt any
 	if state.CircuitOpenedAt != nil {
 		openedAt = state.CircuitOpenedAt.Unix()
@@ -968,8 +990,8 @@ func (s *SQLiteStore) UpsertCircuitState(state PersistentCircuitState) error {
 		INSERT INTO circuit_states (
 			metrics_key, api_type, base_url, key_mask, circuit_state,
 			circuit_opened_at, half_open_at, next_retry_at,
-			backoff_level, half_open_successes, consecutive_failures, updated_at, reset_at_ns
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			backoff_level, half_open_successes, consecutive_failures, updated_at, reset_at_ns, recovery_policy
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(metrics_key, api_type) DO UPDATE SET
 			base_url = excluded.base_url,
 			key_mask = excluded.key_mask,
@@ -981,8 +1003,9 @@ func (s *SQLiteStore) UpsertCircuitState(state PersistentCircuitState) error {
 			half_open_successes = excluded.half_open_successes,
 			consecutive_failures = excluded.consecutive_failures,
 			reset_at_ns = excluded.reset_at_ns,
+			recovery_policy = excluded.recovery_policy,
 			updated_at = excluded.updated_at
-	`, state.MetricsKey, state.APIType, state.BaseURL, state.KeyMask, state.CircuitState, openedAt, halfOpenAt, nextRetryAt, state.BackoffLevel, state.HalfOpenSuccesses, state.ConsecutiveFailures, time.Now().Unix(), resetAt)
+	`, state.MetricsKey, state.APIType, state.BaseURL, state.KeyMask, state.CircuitState, openedAt, halfOpenAt, nextRetryAt, state.BackoffLevel, state.HalfOpenSuccesses, state.ConsecutiveFailures, time.Now().Unix(), resetAt, recoveryPolicy)
 	return err
 }
 

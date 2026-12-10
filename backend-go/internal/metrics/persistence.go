@@ -74,6 +74,7 @@ type PersistentCircuitState struct {
 	HalfOpenSuccesses   int
 	ConsecutiveFailures int64
 	ResetAt             *time.Time // 恢复边界；之前请求仅供历史统计
+	RecoveryPolicy      bool       // old rows default false
 }
 
 // PersistentRecord 持久化记录结构

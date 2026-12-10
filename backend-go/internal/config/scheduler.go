@@ -79,9 +79,14 @@ var runtimeSchedulerTuning atomic.Pointer[schedulerTuning]
 
 // ApplySchedulerTuning 由 main.go 在启动与配置热重载时写入生效值。
 func ApplySchedulerTuning(cfg SchedulerConfig) {
+	ApplySchedulerTuningForRouting(cfg, true)
+}
+
+// ApplySchedulerTuningForRouting applies the saved setting only while smart routing is on.
+func ApplySchedulerTuningForRouting(cfg SchedulerConfig, routingEnabled bool) {
 	runtimeSchedulerTuning.Store(&schedulerTuning{
 		promptAffinityFallback: cfg.PromptAffinityFallbackEnabled(),
-		keyAutoWeight:          cfg.KeyAutoWeightEnabled(),
+		keyAutoWeight:          routingEnabled && cfg.KeyAutoWeightEnabled(),
 		streamRepetitionLoop:   cfg.StreamRepetitionLoopDetectionEnabled(),
 	})
 }
