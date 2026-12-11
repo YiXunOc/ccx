@@ -843,6 +843,9 @@ func imagesErrorResponse(c *gin.Context, statusCode int, message, errorType, cod
 }
 
 func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Images") {
+		return
+	}
 	if failoverErr != nil {
 		c.Data(failoverErr.Status, "application/json", failoverErr.Body)
 		return
@@ -855,6 +858,9 @@ func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, 
 }
 
 func handleAllKeysFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Images") {
+		return
+	}
 	if failoverErr != nil {
 		c.Data(failoverErr.Status, "application/json", failoverErr.Body)
 		return

@@ -511,6 +511,7 @@ func RunRacingAttempt(
 			return win.selection, winResult
 		}
 		result.AlsoFailedRoutes = runs.failedRouteList()
+		result = runs.preferRealShadowFailure(result)
 		return in.Selection, result
 	}
 
@@ -525,6 +526,7 @@ func RunRacingAttempt(
 			return win.selection, winResult
 		}
 		result.AlsoFailedRoutes = runs.failedRouteList()
+		result = runs.preferRealShadowFailure(result)
 		return in.Selection, result
 	}
 	if !in.IsStream {
@@ -853,6 +855,33 @@ func (r *racingRuns) failedRouteList() []scheduler.ChannelRouteKey {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]scheduler.ChannelRouteKey(nil), r.failedRouteKeys...)
+}
+
+// preferRealShadowFailure preserves a genuine shadow failure when the primary
+// encountered only a request-level capacity rejection and nobody committed.
+func (r *racingRuns) preferRealShadowFailure(primary MultiChannelAttemptResult) MultiChannelAttemptResult {
+	if _, capacity := scheduler.AsContextCapacityError(primary.LastError); !capacity || primary.FailoverError != nil {
+		return primary
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, run := range r.runs {
+		shadow, ok := r.results[run.branchID]
+		if !ok || shadow.Handled {
+			continue
+		}
+		if shadow.FailoverError != nil {
+			primary.FailoverError = shadow.FailoverError
+			primary.LastError = shadow.LastError
+			return primary
+		}
+		if shadow.LastError != nil && isRealBranchFailure(shadow.LastError) {
+			if _, capacity := scheduler.AsContextCapacityError(shadow.LastError); !capacity {
+				primary.LastError = shadow.LastError
+			}
+		}
+	}
+	return primary
 }
 
 // copyBranchKeysBack 影子赢家结算后把分支 gin keys 合并回主 context，

@@ -720,6 +720,9 @@ func handleSuccess(
 
 // handleAllChannelsFailed 处理所有渠道失败的情况
 func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Gemini") {
+		return
+	}
 	if failoverErr != nil {
 		c.Data(failoverErr.Status, "application/json", failoverErr.Body)
 		return
@@ -741,6 +744,9 @@ func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, 
 
 // handleAllKeysFailed 处理所有 Key 失败的情况
 func handleAllKeysFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Gemini") {
+		return
+	}
 	if failoverErr != nil {
 		c.Data(failoverErr.Status, "application/json", failoverErr.Body)
 		return

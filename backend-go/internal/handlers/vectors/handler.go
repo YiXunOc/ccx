@@ -421,6 +421,9 @@ func vectorsErrorResponse(c *gin.Context, statusCode int, message, errorType, co
 }
 
 func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Vectors") {
+		return
+	}
 	if failoverErr != nil {
 		c.Data(failoverErr.Status, "application/json", failoverErr.Body)
 		return

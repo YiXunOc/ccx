@@ -134,6 +134,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	failedRoutes := make(map[scheduler.ChannelRouteKey]bool)
 	var lastError error
 	var lastFailoverError *FailoverError
+	// A real upstream failure outranks a capacity rejection irrespective of
+	// attempt order; only all-capacity attempts may yield a capacity 400.
+	var capacityError error
 	hasImageContent := false
 	requestBody := GetEffectiveRequestBody(c, nil)
 	if len(requestBody) > 0 {
@@ -190,7 +193,11 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 					RequestLogf(c, "[%s-Select-Trace] outcome=failed attempt=%d %s", apiType, channelAttempt+1, scheduler.FormatSelectionTraceDetailed(trace))
 				}
 			}
-			lastError = err
+			if _, capacity := scheduler.AsContextCapacityError(err); capacity {
+				capacityError = err
+			} else if lastFailoverError == nil {
+				lastError = err
+			}
 			break
 		}
 		if channelAttempt == 0 && selection.CandidateCount > 0 {
@@ -308,7 +315,11 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 				lastError = fmt.Errorf("渠道 [%d] 失败", channelIndex)
 			}
 		} else if result.LastError != nil {
-			lastError = result.LastError
+			if _, capacity := scheduler.AsContextCapacityError(result.LastError); capacity {
+				capacityError = result.LastError
+			} else if lastFailoverError == nil {
+				lastError = result.LastError
+			}
 		}
 
 		if result.Attempted && upstream != nil {
@@ -324,6 +335,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	}
 
 	RequestLogf(c, "[%s-Error] 所有渠道都失败了", apiType)
+	if lastFailoverError == nil && lastError == nil {
+		lastError = capacityError
+	}
 	handleAllFailed(c, lastFailoverError, lastError)
 	if pendingOutcome != nil {
 		notifyRoutingOutcome(pendingOutcome.selection, buildRoutingOutcome(

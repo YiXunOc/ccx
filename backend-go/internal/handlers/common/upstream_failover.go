@@ -1454,15 +1454,18 @@ func TryUpstreamWithAllKeys(
 				continue
 			}
 
-			// 学习上游限流头：动态调整限速器状态（cooldown 等）
-			if rateLimitMgr := channelScheduler.GetRateLimitManager(); rateLimitMgr != nil {
-				now := time.Now()
-				if limiter := rateLimitMgr.Get(executionAPIType, executionIndex); limiter != nil {
-					limiter.ApplyUpstreamHints(resp.Header, resp.StatusCode, now)
-				}
-				if selection.LimiterScope != "" {
-					if limiter := rateLimitMgr.GetScoped(executionAPIType, executionIndex, selection.LimiterScope); limiter != nil {
+			// 限流响应头必须在非 2xx body 分类后应用：请求级容量拒绝
+			// 即使携带 Retry-After，也不能冷却健康渠道。
+			applyRateLimitHints := func() {
+				if rateLimitMgr := channelScheduler.GetRateLimitManager(); rateLimitMgr != nil {
+					now := time.Now()
+					if limiter := rateLimitMgr.Get(executionAPIType, executionIndex); limiter != nil {
 						limiter.ApplyUpstreamHints(resp.Header, resp.StatusCode, now)
+					}
+					if selection.LimiterScope != "" {
+						if limiter := rateLimitMgr.GetScoped(executionAPIType, executionIndex, selection.LimiterScope); limiter != nil {
+							limiter.ApplyUpstreamHints(resp.Header, resp.StatusCode, now)
+						}
 					}
 				}
 			}
@@ -1493,6 +1496,41 @@ func TryUpstreamWithAllKeys(
 				finishPayloadAttempt(c, payloadObserver, payloadReadErr, resp.StatusCode, payloadWriteBefore)
 				_ = resp.Body.Close()
 				respBodyBytes = utils.DecompressGzipIfNeeded(resp, respBodyBytes)
+
+				// 全局无候选容量拒绝属于请求错误，不进入限流、Key/模型/渠道健康反馈。
+				// 客户端取消或竞速败出时仍结清本次出站，但不向已提交的 writer 写第二个响应。
+				if payloadReadErr == nil {
+					if capacity := globalContextCapacityFromUpstream(resp.StatusCode, respBodyBytes); capacity != nil {
+						if racingClaimedByOtherBranch(c) {
+							settleKeyLease(false, metrics.FailureClassNonRetryable)
+							modelAttemptTracker.ReleaseAttempt(activeModelAttempt)
+							activeModelAttempt = metrics.AttemptLease{}
+							metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
+							channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+							MarkChannelLogRacingLost(channelLogStore, metricsKey, logRequestID)
+							CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, racing.ErrRacingSuperseded.Error(), isRetryAttempt)
+							return false, "", 0, nil, nil, racing.ErrRacingSuperseded
+						}
+						if err := c.Request.Context().Err(); err != nil {
+							settleKeyLease(false, metrics.FailureClassNonRetryable)
+							modelAttemptTracker.ReleaseAttempt(activeModelAttempt)
+							activeModelAttempt = metrics.AttemptLease{}
+							metricsManager.RecordRequestFinalizeClientCancel(currentBaseURL, apiKey, metricsServiceType, requestID)
+							channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+							CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, "client canceled", isRetryAttempt)
+							return true, "", 0, nil, nil, err
+						}
+						metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassNonRetryable)
+						settleKeyLease(false, metrics.FailureClassNonRetryable)
+						modelAttemptTracker.ReleaseAttempt(activeModelAttempt)
+						activeModelAttempt = metrics.AttemptLease{}
+						channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+						CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusBadRequest, false, string(respBodyBytes), isRetryAttempt)
+						recordAttemptCompleted(c, logRequestID, upstream.ChannelUID, "request_error", http.StatusBadRequest, time.Since(attemptStartedAt).Milliseconds())
+						return false, "", 0, nil, nil, capacity
+					}
+				}
+				applyRateLimitHints()
 
 				// 记录错误响应头（用于诊断限流 header）
 				LogUpstreamResponseHeaders(c, resp, envCfg, apiType)
@@ -1898,6 +1936,8 @@ func TryUpstreamWithAllKeys(
 				return true, "", 0, nil, nil, nil
 			}
 
+			// 成功响应继续学习限流头；非 2xx 已在 body 分类后学习。
+			applyRateLimitHints()
 			// 成功响应（2xx）：通知 Discoverer（header/success 路径），reason 为空
 			ratelimit.NotifySignal(
 				upstream.ChannelUID, signalEndpointUID, metricsKey, executionAPIType, upstream.Name, isStream,

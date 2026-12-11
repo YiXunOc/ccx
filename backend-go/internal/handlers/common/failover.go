@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/BenedictKing/ccx/internal/scheduler"
+	"github.com/BenedictKing/ccx/internal/types"
 	"github.com/BenedictKing/ccx/internal/utils"
 	"github.com/gin-gonic/gin"
 )
@@ -857,8 +858,7 @@ func HandleAllChannelsFailed(c *gin.Context, lastFailoverError *FailoverError, l
 	}
 	// 上下文容量不足是请求属性而非服务故障：透传 400 context_length_exceeded，
 	// Codex 等客户端才能识别并触发压缩，而不是当作可重试的 503 无限重试。
-	if capErr, ok := scheduler.AsContextCapacityError(lastError); ok {
-		respondContextCapacityExceeded(c, capErr)
+	if lastFailoverError == nil && RespondContextCapacityError(c, lastError, apiType) {
 		return
 	}
 	c.JSON(503, gin.H{
@@ -872,7 +872,19 @@ func HandleAllChannelsFailed(c *gin.Context, lastFailoverError *FailoverError, l
 
 // respondContextCapacityExceeded 按上游 OpenAI 的 400 语义回包，
 // message 措辞与官方 context_length_exceeded 对齐以最大化客户端识别率。
-func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCapacityError) {
+// RespondContextCapacityError emits a terminal request error only when the caller
+// has no actual upstream failure to prefer. Candidates must not call this while
+// other routes (including racing shadows) are still eligible.
+func RespondContextCapacityError(c *gin.Context, err error, apiType string) bool {
+	capErr, ok := scheduler.AsContextCapacityError(err)
+	if !ok {
+		return false
+	}
+	respondContextCapacityExceeded(c, capErr, apiType)
+	return true
+}
+
+func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCapacityError, apiType string) {
 	outputTokens := capErr.TotalBudget - capErr.InputTokens
 	if outputTokens < 0 {
 		outputTokens = 0
@@ -889,6 +901,10 @@ func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCap
 			capErr.TotalBudget, capErr.InputTokens, outputTokens,
 		)
 	}
+	if strings.EqualFold(apiType, "Gemini") {
+		c.JSON(400, types.GeminiError{Error: types.GeminiErrorDetail{Code: 400, Message: message, Status: "INVALID_ARGUMENT"}})
+		return
+	}
 	c.JSON(400, gin.H{
 		"error": gin.H{
 			"message": message,
@@ -903,6 +919,9 @@ func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCap
 func HandleAllKeysFailed(c *gin.Context, lastFailoverError *FailoverError, lastError error, apiType string) {
 	// 保留明确的模型路由错误语义，其余情况默认返回通用错误
 	if handleModelRoutingError(c, lastFailoverError) {
+		return
+	}
+	if lastFailoverError == nil && RespondContextCapacityError(c, lastError, apiType) {
 		return
 	}
 	c.JSON(503, gin.H{
