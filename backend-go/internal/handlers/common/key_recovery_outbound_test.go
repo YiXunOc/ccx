@@ -1,6 +1,7 @@
 package common
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -23,11 +24,13 @@ func TestOrdinaryOutboundKeyIsolationIndependentOfModelGate(t *testing.T) {
 	h := newCrossModelHarness(t, server.URL)
 	defer h.cleanup()
 	mm := h.channelScheduler.GetMetricsManagerForRoute(h.executionRoute)
-	lease, admitted := mm.AcquireKeyRecoveryLease(server.URL, "sk-gpt", "openai")
-	if !admitted {
-		t.Fatal("initial key lease denied")
+	for _, id := range []string{"failure-1", "failure-2", "failure-3"} {
+		lease, admitted := mm.AcquireKeyRecoveryLease(server.URL, "sk-gpt", "openai", id, "")
+		if !admitted {
+			t.Fatalf("key isolated before %s", id)
+		}
+		mm.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 	}
-	mm.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 	_, _, _, _ = h.run(t, []byte(`{"model":"gpt-5.6-sol","input":"ping","stream":false}`))
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("isolated key reached upstream despite available model: %d", got)
@@ -77,11 +80,6 @@ func TestOrdinaryOutboundKeyRecoveryLeaseRealRequests(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		if n == 1 {
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(`{"error":{"message":"temporary gateway failure","type":"server_error"}}`))
-			return
-		}
-		if n == 2 {
 			close(entered)
 			<-resume
 		}
@@ -93,9 +91,15 @@ func TestOrdinaryOutboundKeyRecoveryLeaseRealRequests(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.6-sol","input":"ping","stream":false}`)
 	mm := h.channelScheduler.GetMetricsManagerForRoute(h.executionRoute)
 	key, svc := "sk-gpt", "openai"
-	_, _, _, _ = h.run(t, body)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("first outbound = %d", got)
+	for i := 1; i <= 3; i++ {
+		lease, ok := mm.AcquireKeyRecoveryLease(server.URL, key, svc, fmt.Sprintf("setup-%d", i), fmt.Sprintf("model-%d", i))
+		if !ok {
+			t.Fatal("key isolated before three independent failures")
+		}
+		mm.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("fixture unexpectedly sent %d upstream calls", got)
 	}
 	if state := mm.GetKeyCircuitState(server.URL, key, svc); state != metrics.CircuitStateOpen {
 		t.Fatalf("transient failure should isolate key, state=%v", state)
@@ -115,7 +119,7 @@ func TestOrdinaryOutboundKeyRecoveryLeaseRealRequests(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("competing request waited for pending recovery")
 	}
-	if got := calls.Load(); got != 2 {
+	if got := calls.Load(); got != 1 {
 		t.Fatalf("pending key allowed second outbound: %d", got)
 	}
 	close(resume)
@@ -131,7 +135,7 @@ func TestOrdinaryOutboundKeyRecoveryLeaseRealRequests(t *testing.T) {
 	}
 	mm.SettleKeyRecoveryLease(ignored, false, metrics.FailureClassNone)
 	_, _, _, _ = h.run(t, body)
-	if got := calls.Load(); got != 3 {
+	if got := calls.Load(); got != 2 {
 		t.Fatalf("second qualifying success blocked: %d", got)
 	}
 	if state := mm.GetKeyCircuitState(server.URL, key, svc); state != metrics.CircuitStateClosed {

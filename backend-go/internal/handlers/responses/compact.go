@@ -62,6 +62,7 @@ func CompactHandler(
 		if c.IsAborted() {
 			return
 		}
+		common.EnsureRequestCorrelation(c)
 
 		// 读取请求体
 		maxBodySize := envCfg.MaxRequestBodySize

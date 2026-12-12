@@ -5,14 +5,25 @@ import (
 	"time"
 )
 
+// Open only after three independent real outbound failures.
+func openModelAfterThreeTransientFailures(t *testing.T, tracker *ModelCircuitTracker, channel, key, model string, at time.Time) AttemptLease {
+	t.Helper()
+	var last AttemptLease
+	for i, id := range []string{"a", "b", "c"} {
+		lease, ok := tracker.acquireAttemptAt(channel, key, model, at.Add(time.Duration(i)*time.Millisecond), id)
+		if !ok {
+			t.Fatalf("premature model isolation before %s", id)
+		}
+		tracker.recordTransientFailureAt(lease, "503", at.Add(time.Duration(i)*time.Millisecond))
+		last = lease
+	}
+	return last
+}
+
 func TestTransientRecoveryRequiresRealLeasedAttempts(t *testing.T) {
 	tkr := NewModelCircuitTracker("test")
 	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	first, ok := tkr.acquireAttemptAt("c", "k", "m", base)
-	if !ok {
-		t.Fatal("initial outbound attempt rejected")
-	}
-	tkr.recordTransientFailureAt(first, "503", base)
+	openModelAfterThreeTransientFailures(t, tkr, "c", "k", "m", base)
 	if _, ok := tkr.acquireAttemptAt("c", "k", "m", base.Add(9*time.Second)); ok {
 		t.Fatal("isolation ended before ten seconds")
 	}
@@ -33,8 +44,7 @@ func TestTransientRecoveryRequiresRealLeasedAttempts(t *testing.T) {
 func TestTransientRecoveryProgressiveSuccessAndOldGenerationAfterReopen(t *testing.T) {
 	tkr := NewModelCircuitTracker("test")
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	first, _ := tkr.acquireAttemptAt("c", "k", "m", now)
-	tkr.recordTransientFailureAt(first, "503", now)
+	openModelAfterThreeTransientFailures(t, tkr, "c", "k", "m", now)
 	a, ok := tkr.acquireAttemptAt("c", "k", "m", now.Add(11*time.Second))
 	if !ok {
 		t.Fatal("recovery request blocked")
@@ -52,8 +62,7 @@ func TestTransientRecoveryProgressiveSuccessAndOldGenerationAfterReopen(t *testi
 		t.Fatal("two successes did not restore normal traffic")
 	}
 	// Reopening a new circuit must not reuse the generation of an ancient attempt.
-	again, _ := tkr.acquireAttemptAt("c", "k", "m", now.Add(13*time.Second))
-	tkr.recordTransientFailureAt(again, "503", now.Add(13*time.Second))
+	openModelAfterThreeTransientFailures(t, tkr, "c", "k", "m", now.Add(13*time.Second))
 	tkr.recordAttemptSuccessAt(a, now.Add(24*time.Second))
 	tkr.recordAttemptSuccessAt(a, now.Add(24*time.Second))
 	if _, ok := tkr.acquireAttemptAt("c", "k", "m", now.Add(14*time.Second)); ok {
@@ -64,8 +73,7 @@ func TestTransientRecoveryProgressiveSuccessAndOldGenerationAfterReopen(t *testi
 func TestTransientRecoveryChannelGateIsReadOnlyAndCleanupDropsTransient(t *testing.T) {
 	tkr := NewModelCircuitTracker("test")
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	first, _ := tkr.acquireAttemptAt("c", "k", "m", now)
-	tkr.recordTransientFailureAt(first, "502", now)
+	openModelAfterThreeTransientFailures(t, tkr, "c", "k", "m", now)
 	if !tkr.channelModelCircuitOpenAt("c", []string{"k"}, "m", now.Add(time.Second)) {
 		t.Fatal("channel candidate gate should see isolation")
 	}
@@ -93,8 +101,7 @@ func TestTransientRecoveryDeleteKeyDropsOnlyMatchingTransientState(t *testing.T)
 	tkr := NewModelCircuitTracker("test")
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	for _, key := range []string{"a", "b"} {
-		lease, _ := tkr.acquireAttemptAt("c", key, "m", now)
-		tkr.recordTransientFailureAt(lease, "502", now)
+		openModelAfterThreeTransientFailures(t, tkr, "c", key, "m", now)
 	}
 	tkr.DeleteByChannelUIDAndKeyHash("c", "a")
 	if !tkr.isAvailableAt("c", "a", "m", now.Add(time.Second)) {
@@ -123,8 +130,7 @@ func TestTransientRecoveryDoesNotRetainHealthyAttempts(t *testing.T) {
 func TestTransientRecoveryOnlyCountsOneTerminalResultPerLease(t *testing.T) {
 	tkr := NewModelCircuitTracker("test")
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	first, _ := tkr.acquireAttemptAt("c", "k", "m", now)
-	tkr.recordTransientFailureAt(first, "503", now)
+	openModelAfterThreeTransientFailures(t, tkr, "c", "k", "m", now)
 	a, _ := tkr.acquireAttemptAt("c", "k", "m", now.Add(11*time.Second))
 	tkr.recordAttemptSuccessAt(a, now.Add(11*time.Second))
 	tkr.recordAttemptSuccessAt(a, now.Add(11*time.Second))
@@ -141,9 +147,13 @@ func TestTransientRecoveryOnlyCountsOneTerminalResultPerLease(t *testing.T) {
 func TestTransientRecoveryRejectsOldCompletionAndSameGenerationFailure(t *testing.T) {
 	tkr := NewModelCircuitTracker("test")
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
-	old, _ := tkr.acquireAttemptAt("c", "k", "m", now)
 	second, _ := tkr.acquireAttemptAt("c", "k", "m", now)
-	_, firstUntil := tkr.recordTransientFailureAt(old, "503", now)
+	first, _ := tkr.acquireAttemptAt("c", "k", "m", now, "trigger-a")
+	tkr.recordTransientFailureAt(first, "503", now)
+	third, _ := tkr.acquireAttemptAt("c", "k", "m", now, "trigger-b")
+	tkr.recordTransientFailureAt(third, "503", now)
+	trigger, _ := tkr.acquireAttemptAt("c", "k", "m", now, "trigger-c")
+	_, firstUntil := tkr.recordTransientFailureAt(trigger, "503", now)
 	_, sameUntil := tkr.recordTransientFailureAt(second, "503", now.Add(time.Second))
 	if !sameUntil.Equal(firstUntil) {
 		t.Fatalf("same generation extended isolation: %v vs %v", sameUntil, firstUntil)

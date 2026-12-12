@@ -397,6 +397,21 @@ func (t *ModelCircuitTracker) cleanupAt(now time.Time) {
 			delete(t.states, k)
 		}
 	}
+	for k, st := range t.transient {
+		if st.pending || st.active != 0 {
+			continue
+		}
+		fresh := st.failures[:0]
+		for _, evidence := range st.failures {
+			if !now.Before(evidence.at) && now.Sub(evidence.at) <= transientFailureWindow {
+				fresh = append(fresh, evidence)
+			}
+		}
+		st.failures = fresh
+		if len(st.failures) == 0 {
+			delete(t.transient, k)
+		}
+	}
 }
 
 // TrackedCount 返回当前追踪的组合数量（供测试与诊断使用）。

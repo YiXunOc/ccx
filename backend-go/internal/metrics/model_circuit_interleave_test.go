@@ -15,6 +15,13 @@ func TestKeyAttemptRecheckRejectsIsolationOpenedAfterAdmission(t *testing.T) {
 		t.Fatal("concurrent admission denied")
 	}
 	manager.SettleKeyRecoveryLease(other, false, FailureClassTransient)
+	for _, id := range []string{"second", "third"} {
+		lease, admitted := manager.AcquireKeyRecoveryLease(base, key, service, id, "")
+		if !admitted {
+			t.Fatal("premature key isolation")
+		}
+		manager.SettleKeyRecoveryLease(lease, false, FailureClassTransient)
+	}
 	if manager.ValidateKeyRecoveryLease(old) {
 		t.Fatal("stale key lease sent after isolation")
 	}
@@ -40,6 +47,13 @@ func TestModelAttemptRecheckRejectsIsolationOpenedDuringKeyAcquisition(t *testin
 	}
 	defer manager.SettleKeyRecoveryLease(key, false, FailureClassNone)
 	tracker.RecordTransientFailure(concurrent, "502")
+	for _, id := range []string{"second", "third"} {
+		lease, admitted := tracker.AcquireAttempt("ch", hash, "physical", id)
+		if !admitted {
+			t.Fatal("premature model isolation")
+		}
+		tracker.RecordTransientFailure(lease, "502")
+	}
 	if tracker.ValidateAttempt(old) {
 		t.Fatal("stale model lease sent after other attempt opened isolation")
 	}

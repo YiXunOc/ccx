@@ -118,12 +118,12 @@ func TestTryUpstreamTransientRecoveryLimitsRealOutboundUntilTwoSuccesses(t *test
 	resume := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
-		if n == 1 {
+		if n <= 3 {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":{"message":"temporary gateway failure","type":"server_error"}}`))
 			return
 		}
-		if n == 2 {
+		if n == 4 {
 			close(entered)
 			<-resume
 		}
@@ -133,9 +133,11 @@ func TestTryUpstreamTransientRecoveryLimitsRealOutboundUntilTwoSuccesses(t *test
 	h := newCrossModelHarness(t, server.URL)
 	defer h.cleanup()
 	body := []byte(`{"model":"gpt-5.6-sol","input":"ping","stream":false}`)
-	_, _, _, _ = h.run(t, body)
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("initial outbound = %d, want 1", got)
+	for i := int32(1); i <= 3; i++ {
+		_, _, _, _ = h.run(t, body)
+		if got := requests.Load(); got != i {
+			t.Fatalf("failure %d: outbound=%d", i, got)
+		}
 	}
 	time.Sleep(10100 * time.Millisecond)
 	finished := make(chan struct{})
@@ -146,7 +148,7 @@ func TestTryUpstreamTransientRecoveryLimitsRealOutboundUntilTwoSuccesses(t *test
 		t.Fatal("real recovery request never reached upstream")
 	}
 	_, _, _, _ = h.run(t, body)
-	if got := requests.Load(); got != 2 {
+	if got := requests.Load(); got != 4 {
 		t.Fatalf("in-flight recovery allowed another outbound: %d", got)
 	}
 	close(resume)
@@ -156,7 +158,7 @@ func TestTryUpstreamTransientRecoveryLimitsRealOutboundUntilTwoSuccesses(t *test
 		t.Fatal("recovery request did not finish")
 	}
 	_, _, _, _ = h.run(t, body)
-	if got := requests.Load(); got != 3 {
+	if got := requests.Load(); got != 5 {
 		t.Fatalf("second success attempt was blocked: %d", got)
 	}
 	tracker := h.channelScheduler.GetMetricsManagerForRoute(h.executionRoute).ModelCircuit()
@@ -195,12 +197,14 @@ func TestTryUpstreamTransientModelCircuitBlocksSubsequentOutboundAttempt(t *test
 	defer h.cleanup()
 	body := []byte(`{"model":"gpt-5.6-sol","input":"ping","stream":false}`)
 
-	_, _, _, _ = h.run(t, body)
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("first outbound count = %d, want 1", got)
+	for i := int32(1); i <= 3; i++ {
+		_, _, _, _ = h.run(t, body)
+		if got := requests.Load(); got != i {
+			t.Fatalf("failure %d: outbound=%d", i, got)
+		}
 	}
 	_, _, _, _ = h.run(t, body)
-	if got := requests.Load(); got != 1 {
+	if got := requests.Load(); got != 3 {
 		t.Fatalf("second request must be held during the 10s model isolation, outbound count = %d", got)
 	}
 }

@@ -98,7 +98,9 @@ func TestAutoMappedTransientCircuitUsesPhysicalModel(t *testing.T) {
 				return nil, nil
 			}, "alias", "", 0, sch.GetChannelLogStore(scheduler.ChannelKindResponses), WithEndpointAttemptPolicy(policy))
 	}
-	run()
+	for i := 0; i < 3; i++ {
+		run()
+	}
 	tracker := sch.GetResponsesMetricsManager().ModelCircuit()
 	hash := metrics.ModelCircuitKeyHash("sk-physical")
 	if tracker.IsAvailable(up.ChannelUID, hash, "physical") {
@@ -108,7 +110,7 @@ func TestAutoMappedTransientCircuitUsesPhysicalModel(t *testing.T) {
 		t.Fatal("alias must not inherit physical-model isolation")
 	}
 	run()
-	if got := outbound.Load(); got != 1 {
-		t.Fatalf("isolated physical model sent %d requests; want 1", got)
+	if got := outbound.Load(); got != 3 {
+		t.Fatalf("isolated physical model sent %d requests; want 3", got)
 	}
 }

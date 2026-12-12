@@ -99,15 +99,25 @@ func TestRecoveryPolicyPersistencePreservesLegacyDeadlineAndRestartsPending(t *t
 	}
 }
 
+func openKeyAfterThreeTransientFailures(t *testing.T, m *MetricsManager, url, key, service string) KeyRecoveryLease {
+	t.Helper()
+	var last KeyRecoveryLease
+	for _, id := range []string{"failure-1", "failure-2", "failure-3"} {
+		lease, ok := m.AcquireKeyRecoveryLease(url, key, service, id, "")
+		if !ok {
+			t.Fatalf("premature key isolation before %s", id)
+		}
+		m.SettleKeyRecoveryLease(lease, false, FailureClassTransient)
+		last = lease
+	}
+	return last
+}
+
 func TestKeyRecoveryLeaseWaitsForRealRequestAndRejectsStaleGeneration(t *testing.T) {
 	m := NewMetricsManager()
 	defer m.Stop()
 	url, key, service := "https://recover.example", "sk-recover", "claude"
-	first, ok := m.AcquireKeyRecoveryLease(url, key, service)
-	if !ok {
-		t.Fatal("closed key must admit a real outgoing request")
-	}
-	m.SettleKeyRecoveryLease(first, false, FailureClassTransient)
+	first := openKeyAfterThreeTransientFailures(t, m, url, key, service)
 	state := m.GetKeyMetrics(url, key, service)
 	if state.CircuitState != CircuitStateOpen || state.NextRetryAt == nil {
 		t.Fatalf("first transient failure must isolate: %+v", state)
@@ -160,12 +170,8 @@ func TestKeyRecoveryProgressiveSuccessClearsOldBreakerEvidence(t *testing.T) {
 	m := NewMetricsManager()
 	defer m.Stop()
 	url, key, service := "https://progress.example", "sk-progress", "claude"
-	first, ok := m.AcquireKeyRecoveryLease(url, key, service)
-	if !ok {
-		t.Fatal("first acquire")
-	}
 	m.RecordFailureWithClass(url, key, service, "", FailureClassRetryable)
-	m.SettleKeyRecoveryLease(first, false, FailureClassTransient)
+	openKeyAfterThreeTransientFailures(t, m, url, key, service)
 	m.mu.Lock()
 	km := m.getFirstMatchingMetricsLocked(url, key, service)
 	due := time.Now().Add(-time.Second)
@@ -257,6 +263,16 @@ func TestKeyRecoveryConcurrentFailureStillIsolatesAfterAnotherSuccess(t *testing
 	}
 	m.SettleKeyRecoveryLease(successLease, true, FailureClassNone)
 	m.SettleKeyRecoveryLease(failureLease, false, FailureClassTransient)
+	if got := m.GetKeyCircuitState(u, k, svc); got != CircuitStateClosed {
+		t.Fatalf("one failure isolated key: %s", got)
+	}
+	for i := 0; i < 2; i++ {
+		lease, allowed := m.AcquireKeyRecoveryLease(u, k, svc)
+		if !allowed {
+			t.Fatal("premature isolation")
+		}
+		m.SettleKeyRecoveryLease(lease, false, FailureClassTransient)
+	}
 	if got := m.GetKeyCircuitState(u, k, svc); got != CircuitStateOpen {
 		t.Fatalf("concurrent transient failure was discarded: %s", got)
 	}
@@ -271,11 +287,7 @@ func TestKeyRecoveryUnknownFinalizeCannotResolveNewGeneration(t *testing.T) {
 	m := NewMetricsManager()
 	defer m.Stop()
 	u, k, svc := "https://unknown.example", "sk-unknown", "claude"
-	lease, ok := m.AcquireKeyRecoveryLease(u, k, svc)
-	if !ok {
-		t.Fatal("closed key rejected")
-	}
-	m.SettleKeyRecoveryLease(lease, false, FailureClassTransient)
+	openKeyAfterThreeTransientFailures(t, m, u, k, svc)
 	m.mu.Lock()
 	km := m.getFirstMatchingMetricsLocked(u, k, svc)
 	due := time.Now().Add(-time.Second)
@@ -303,11 +315,7 @@ func TestKeyRecoveryTrialNonTransientFailureBreaksSuccessStreak(t *testing.T) {
 	m := NewMetricsManager()
 	defer m.Stop()
 	u, k, svc := "https://trial-streak.example", "sk-streak", "claude"
-	initial, ok := m.AcquireKeyRecoveryLease(u, k, svc)
-	if !ok {
-		t.Fatal("initial acquire")
-	}
-	m.SettleKeyRecoveryLease(initial, false, FailureClassTransient)
+	openKeyAfterThreeTransientFailures(t, m, u, k, svc)
 	m.mu.Lock()
 	km := m.getFirstMatchingMetricsLocked(u, k, svc)
 	due := time.Now().Add(-time.Second)

@@ -159,7 +159,8 @@ type KeyMetrics struct {
 	recoveryGeneration  uint64       // invalidates earlier outgoing decisions
 	recoveryTrialID     uint64
 	recoveryPolicy      bool
-	recoveryLeases      map[uint64]struct{} // unsettled closed-state outbound attempts
+	recoveryLeases      map[uint64]struct{}    // unsettled closed-state outbound attempts
+	transientFailures   []keyTransientEvidence // distinct logical requests within short window
 	// 滑动窗口记录（最近 N 次请求的结果，用于展示综合成功率）
 	recentResults []bool // true=success, false=failure
 	// breaker 滑动窗口（仅记录成功和可重试失败）

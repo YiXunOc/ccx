@@ -23,20 +23,26 @@ func TestHealthCheckFailureCallbackObservesWithoutDecidingRecovery(t *testing.T)
 			cfg := config.Config{Upstream: []config.UpstreamConfig{{ChannelUID: uid, Name: "probe", BaseURL: "https://probe.example", APIKeys: []string{key}, ServiceType: "claude"}}}
 			baseURL := cfg.Upstream[0].BaseURL
 			tracker := mm.ModelCircuit()
-			initial, ok := tracker.AcquireAttempt(uid, metrics.ModelCircuitKeyHash(key), model)
-			if !ok {
-				t.Fatal("initial model attempt rejected")
+			for _, id := range []string{"model-failure-1", "model-failure-2", "model-failure-3"} {
+				lease, ok := tracker.AcquireAttempt(uid, metrics.ModelCircuitKeyHash(key), model, id)
+				if !ok {
+					t.Fatalf("model isolated before %s", id)
+				}
+				tracker.RecordTransientFailure(lease, "503")
 			}
-			tracker.RecordTransientFailure(initial, "503")
 			if !tracker.ChannelModelCircuitOpen(uid, []string{metrics.ModelCircuitKeyHash(key)}, model) {
 				t.Fatal("model isolation not set")
 			}
 			// A real outbound failure creates a Key isolation; a keepalive must not extend it.
-			lease, ok := mm.AcquireKeyRecoveryLease(baseURL, key, "claude")
-			if !ok {
-				t.Fatal("initial key attempt rejected")
+			for _, failure := range []struct{ id, model string }{
+				{"key-failure-1", "model-a"}, {"key-failure-2", "model-b"}, {"key-failure-3", "model-c"},
+			} {
+				lease, ok := mm.AcquireKeyRecoveryLease(baseURL, key, "claude", failure.id, failure.model)
+				if !ok {
+					t.Fatalf("key isolated before %s", failure.id)
+				}
+				mm.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 			}
-			mm.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 			before := mm.GetKeyMetrics(baseURL, key, "claude")
 			if before.NextRetryAt == nil {
 				t.Fatal("key isolation not set")

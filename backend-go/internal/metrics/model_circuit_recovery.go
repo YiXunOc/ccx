@@ -1,12 +1,16 @@
 package metrics
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // AttemptLease identifies an actual outbound attempt and the breaker generation it entered.
 // A zero lease is inert (for legacy callers and channels without an identity).
 type AttemptLease struct {
 	key        modelCircuitKey
 	generation uint64
+	requestID  string
 	recovery   bool
 	valid      bool
 	terminal   *bool // shared by copies; protected by tracker.mu
@@ -14,6 +18,13 @@ type AttemptLease struct {
 
 const transientIsolation = 10 * time.Second
 const recoverySuccessTarget = 2
+const transientFailureWindow = 5 * time.Minute
+const transientFailureThreshold = 3
+
+type transientFailureEvidence struct {
+	requestID string
+	at        time.Time
+}
 
 type transientCircuitState struct {
 	generation uint64
@@ -22,15 +33,15 @@ type transientCircuitState struct {
 	inFlight   int
 	active     int // all admitted attempts in this generation, including normal traffic
 	successes  int
+	failures   []transientFailureEvidence
 }
 
 // AcquireAttempt is called only when the selected key is about to go outbound;
 // candidate enumeration must never consume recovery capacity.
-func (t *ModelCircuitTracker) AcquireAttempt(channelUID, keyHash, model string) (AttemptLease, bool) {
-	return t.acquireAttemptAt(channelUID, keyHash, model, time.Now())
+func (t *ModelCircuitTracker) AcquireAttempt(channelUID, keyHash, model string, requestID ...string) (AttemptLease, bool) {
+	return t.acquireAttemptAt(channelUID, keyHash, model, time.Now(), requestID...)
 }
-
-func (t *ModelCircuitTracker) acquireAttemptAt(channelUID, keyHash, model string, now time.Time) (AttemptLease, bool) {
+func (t *ModelCircuitTracker) acquireAttemptAt(channelUID, keyHash, model string, now time.Time, requestID ...string) (AttemptLease, bool) {
 	if t == nil || channelUID == "" {
 		return AttemptLease{}, true
 	}
@@ -52,7 +63,16 @@ func (t *ModelCircuitTracker) acquireAttemptAt(channelUID, keyHash, model string
 		st = &transientCircuitState{generation: t.transientGeneration}
 		t.transient[key] = st
 	}
-	lease := AttemptLease{key: key, generation: st.generation, recovery: st.pending, valid: true, terminal: new(bool)}
+	id := ""
+	if len(requestID) > 0 {
+		id = requestID[0]
+	}
+	if id == "" {
+		// Existing callers without a correlation ID retain one-attempt-one-evidence semantics.
+		t.transientGeneration++
+		id = fmt.Sprintf("attempt:%d", t.transientGeneration)
+	}
+	lease := AttemptLease{key: key, generation: st.generation, requestID: id, recovery: st.pending, valid: true, terminal: new(bool)}
 	st.active++
 	if st.pending {
 		st.inFlight++
@@ -119,7 +139,7 @@ func (t *ModelCircuitTracker) releaseAttempt(lease AttemptLease) {
 	if lease.recovery && st.inFlight > 0 {
 		st.inFlight--
 	}
-	if !st.pending && st.active == 0 {
+	if !st.pending && st.active == 0 && len(st.failures) == 0 {
 		delete(t.transient, lease.key)
 	}
 }
@@ -153,6 +173,27 @@ func (t *ModelCircuitTracker) recordTransientFailureAt(lease AttemptLease, _ str
 	if st.pending && !lease.recovery {
 		return false, st.until
 	}
+	if !st.pending {
+		if st.active > 0 {
+			st.active--
+		}
+		fresh := st.failures[:0]
+		for _, evidence := range st.failures {
+			if !now.Before(evidence.at) && now.Sub(evidence.at) <= transientFailureWindow {
+				fresh = append(fresh, evidence)
+			}
+		}
+		st.failures = fresh
+		for _, evidence := range st.failures {
+			if evidence.requestID == lease.requestID {
+				return false, time.Time{}
+			}
+		}
+		st.failures = append(st.failures, transientFailureEvidence{lease.requestID, now})
+		if len(st.failures) < transientFailureThreshold {
+			return false, time.Time{}
+		}
+	}
 	t.transientGeneration++
 	st.generation = t.transientGeneration
 	st.pending = true
@@ -160,6 +201,7 @@ func (t *ModelCircuitTracker) recordTransientFailureAt(lease AttemptLease, _ str
 	st.inFlight = 0
 	st.active = 0
 	st.successes = 0
+	st.failures = nil
 	return true, st.until
 }
 
@@ -184,6 +226,7 @@ func (t *ModelCircuitTracker) recordAttemptSuccessAt(lease AttemptLease, now tim
 		st.active--
 	}
 	if !st.pending {
+		st.failures = nil
 		if st.active == 0 {
 			delete(t.transient, lease.key)
 		}

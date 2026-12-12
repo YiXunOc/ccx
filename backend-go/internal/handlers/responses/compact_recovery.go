@@ -13,6 +13,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/keypool"
 	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/observability"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 )
 
@@ -23,12 +24,17 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 	if !keypool.IsModelAvailableForKey(upstream, apiKey, model) {
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
-	keyLease, allowed := manager.AcquireKeyRecoveryLease(upstream.BaseURL, apiKey, compactMetricsService(upstream))
+	correlationID := observability.Correlation(req.Context())
+	if correlationID == "" {
+		correlationID = observability.NewCorrelationID()
+		req = req.WithContext(observability.WithCorrelation(req.Context(), correlationID))
+	}
+	keyLease, allowed := manager.AcquireKeyRecoveryLease(upstream.BaseURL, apiKey, compactMetricsService(upstream), correlationID, model)
 	if !allowed {
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
 	tracker := manager.ModelCircuit()
-	modelLease, allowed := tracker.AcquireAttempt(upstream.ChannelUID, metrics.ModelCircuitKeyHash(apiKey), model)
+	modelLease, allowed := tracker.AcquireAttempt(upstream.ChannelUID, metrics.ModelCircuitKeyHash(apiKey), model, correlationID)
 	if !allowed {
 		manager.SettleKeyRecoveryLease(keyLease, false, metrics.FailureClassNone)
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil

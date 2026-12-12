@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"fmt"
 	"log"
 	"time"
 
@@ -127,6 +128,7 @@ func (m *MetricsManager) resetCircuitStateLocked(metrics *KeyMetrics, clearBreak
 	metrics.recoveryGeneration++
 	metrics.recoveryTrialID = 0
 	metrics.recoveryLeases = nil
+	metrics.transientFailures = nil
 	from := metrics.CircuitState
 	metrics.CircuitState = CircuitStateClosed
 	metrics.CircuitBrokenAt = nil
@@ -270,13 +272,21 @@ type KeyRecoveryLease struct {
 	metrics    *KeyMetrics
 	generation uint64
 	id         uint64
+	requestID  string
+	model      string
 	trialID    uint64
 	trial      bool
 }
 
+type keyTransientEvidence struct {
+	requestID string
+	model     string
+	at        time.Time
+}
+
 // AcquireKeyRecoveryLease atomically admits an outbound attempt. After cooldown,
 // only one real request may verify the pending (half-open) state at a time.
-func (m *MetricsManager) AcquireKeyRecoveryLease(baseURL, apiKey, serviceType string) (KeyRecoveryLease, bool) {
+func (m *MetricsManager) AcquireKeyRecoveryLease(baseURL, apiKey, serviceType string, identity ...string) (KeyRecoveryLease, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	metrics := m.getWritableMetricsLocked(baseURL, apiKey, serviceType)
@@ -294,6 +304,12 @@ func (m *MetricsManager) AcquireKeyRecoveryLease(baseURL, apiKey, serviceType st
 		return KeyRecoveryLease{}, false
 	}
 	lease := KeyRecoveryLease{metrics: metrics, generation: metrics.recoveryGeneration}
+	if len(identity) > 0 {
+		lease.requestID = identity[0]
+	}
+	if len(identity) > 1 {
+		lease.model = identity[1]
+	}
 	if metrics.CircuitState == CircuitStateHalfOpen {
 		m.nextRequestID++
 		metrics.recoveryTrialID = m.nextRequestID
@@ -302,6 +318,9 @@ func (m *MetricsManager) AcquireKeyRecoveryLease(baseURL, apiKey, serviceType st
 	} else {
 		m.nextRequestID++
 		lease.id = m.nextRequestID
+		if lease.requestID == "" {
+			lease.requestID = fmt.Sprintf("attempt:%d", lease.id)
+		}
 		if metrics.recoveryLeases == nil {
 			metrics.recoveryLeases = make(map[uint64]struct{})
 		}
@@ -375,8 +394,42 @@ func (m *MetricsManager) SettleKeyRecoveryLease(lease KeyRecoveryLease, success 
 		return
 	}
 	delete(km.recoveryLeases, lease.id)
-	if km.CircuitState == CircuitStateClosed && !success && failureClass == FailureClassTransient {
-		m.moveCircuitToOpenLocked(km, time.Now(), false, "transient_failure")
+	if km.CircuitState != CircuitStateClosed {
+		return
+	}
+	if success {
+		km.transientFailures = nil
+		return
+	}
+	if failureClass != FailureClassTransient {
+		return
+	}
+	now := time.Now()
+	fresh := km.transientFailures[:0]
+	for _, evidence := range km.transientFailures {
+		if !now.Before(evidence.at) && now.Sub(evidence.at) <= transientFailureWindow {
+			fresh = append(fresh, evidence)
+		}
+	}
+	km.transientFailures = fresh
+	for _, evidence := range fresh {
+		if evidence.requestID == lease.requestID {
+			return
+		}
+	}
+	km.transientFailures = append(km.transientFailures, keyTransientEvidence{lease.requestID, lease.model, now})
+	if len(km.transientFailures) > transientFailureThreshold {
+		km.transientFailures = km.transientFailures[len(km.transientFailures)-transientFailureThreshold:]
+	}
+	if len(km.transientFailures) < transientFailureThreshold {
+		return
+	}
+	models := make(map[string]struct{})
+	for _, evidence := range km.transientFailures {
+		models[evidence.model] = struct{}{}
+	}
+	if len(models) > 1 || lease.model == "" {
+		m.moveCircuitToOpenLocked(km, now, false, "transient_failure")
 	}
 }
 

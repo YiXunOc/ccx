@@ -68,6 +68,17 @@ func performCompactRequest(t *testing.T, router *gin.Engine, body string) *httpt
 	return w
 }
 
+func isolateCompactModel(t *testing.T, tracker *metrics.ModelCircuitTracker, channel, key, model string) {
+	t.Helper()
+	for _, id := range []string{"a", "b", "c"} {
+		lease, ok := tracker.AcquireAttempt(channel, metrics.ModelCircuitKeyHash(key), model, id)
+		if !ok {
+			t.Fatalf("model isolated before %s", id)
+		}
+		tracker.RecordTransientFailure(lease, "upstream failure")
+	}
+}
+
 func TestCompactHandler_SingleChannelRespectsModelRecoveryGate(t *testing.T) {
 	var calls int
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,11 +89,7 @@ func TestCompactHandler_SingleChannelRespectsModelRecoveryGate(t *testing.T) {
 	defer upstream.Close()
 	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "gate", BaseURL: upstream.URL, APIKeys: []string{"sk-test"}, ServiceType: "responses", Status: "active", ChannelUID: "compact-gate"}})
 	tracker := sch.GetResponsesMetricsManager().ModelCircuit()
-	lease, ok := tracker.AcquireAttempt("compact-gate", metrics.ModelCircuitKeyHash("sk-test"), "gpt-5")
-	if !ok {
-		t.Fatal("initial lease denied")
-	}
-	tracker.RecordTransientFailure(lease, "upstream failure")
+	isolateCompactModel(t, tracker, "compact-gate", "sk-test", "gpt-5")
 	w := performCompactRequest(t, router, `{"model":"gpt-5","input":"hello"}`)
 	if w.Code != http.StatusServiceUnavailable || calls != 0 {
 		t.Fatalf("status=%d outbound=%d; want 503 and zero outbound", w.Code, calls)
@@ -98,11 +105,13 @@ func TestCompactHandler_SingleChannelKeyGateTriesNextKeyWithoutAccountingDenied(
 	defer upstream.Close()
 	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "key-gate", BaseURL: upstream.URL, APIKeys: []string{"sk-first", "sk-second"}, ServiceType: "responses", Status: "active", ChannelUID: "compact-key-gate"}})
 	manager := sch.GetResponsesMetricsManager()
-	lease, ok := manager.AcquireKeyRecoveryLease(upstream.URL, "sk-first", "responses")
-	if !ok {
-		t.Fatal("initial key lease denied")
+	for _, id := range []string{"a", "b", "c"} {
+		lease, ok := manager.AcquireKeyRecoveryLease(upstream.URL, "sk-first", "responses", id, "")
+		if !ok {
+			t.Fatalf("key isolated before %s", id)
+		}
+		manager.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 	}
-	manager.SettleKeyRecoveryLease(lease, false, metrics.FailureClassTransient)
 	w := performCompactRequest(t, router, `{"model":"gpt-5","input":"hello"}`)
 	if w.Code != http.StatusOK || len(calls) != 1 || calls[0] != "Bearer sk-second" {
 		t.Fatalf("status=%d calls=%v body=%s", w.Code, calls, w.Body.String())
@@ -140,7 +149,7 @@ func TestCompactHandler_NativeFailureThenLocalFallbackAccountsBothAttempts(t *te
 	}
 }
 
-func TestCompactHandler_NativeTransientFailureDoesNotImmediatelyRetryLocalOnSameKey(t *testing.T) {
+func TestCompactHandler_NativeTransientFailureRetriesLocalWithoutDoubleCounting(t *testing.T) {
 	calls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -150,12 +159,16 @@ func TestCompactHandler_NativeTransientFailureDoesNotImmediatelyRetryLocalOnSame
 	defer upstream.Close()
 	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "transient", BaseURL: upstream.URL, APIKeys: []string{"sk-transient"}, ServiceType: "responses", Status: "active", ChannelUID: "compact-transient"}})
 	w := performCompactRequest(t, router, `{"model":"gpt-5","input":"hello"}`)
-	if w.Code != http.StatusServiceUnavailable || calls != 1 {
-		t.Fatalf("status=%d outbound=%d; want one native attempt, no local outbound", w.Code, calls)
+	if w.Code != http.StatusServiceUnavailable || calls != 2 {
+		t.Fatalf("status=%d outbound=%d; want native attempt and local fallback", w.Code, calls)
 	}
 	got := sch.GetResponsesMetricsManager().ToResponseMultiURL(0, []string{upstream.URL}, []string{"sk-transient"}, "responses", 0)
-	if got.RequestCount != 1 || got.FailureCount != 1 {
-		t.Fatalf("metrics=%+v; want one failed outbound", got)
+	if got.RequestCount != 2 || got.FailureCount != 2 {
+		t.Fatalf("metrics=%+v; want two actual failed attempts", got)
+	}
+	tracker := sch.GetResponsesMetricsManager().ModelCircuit()
+	if !tracker.IsAvailable("compact-transient", metrics.ModelCircuitKeyHash("sk-transient"), "gpt-5") {
+		t.Fatal("same-request native and local failures counted as two independent requests")
 	}
 }
 
@@ -171,11 +184,7 @@ func TestCompactHandler_V2UsesExecutionRouteMetricsGate(t *testing.T) {
 	cm := setupResponsesTestConfigManager(t, []config.UpstreamConfig{up})
 	routeManager := metrics.NewMetricsManager()
 	defer routeManager.Stop()
-	lease, ok := routeManager.ModelCircuit().AcquireAttempt(up.ChannelUID, metrics.ModelCircuitKeyHash("sk-route"), "gpt-5")
-	if !ok {
-		t.Fatal("initial lease denied")
-	}
-	routeManager.ModelCircuit().RecordTransientFailure(lease, "failed")
+	isolateCompactModel(t, routeManager.ModelCircuit(), up.ChannelUID, "sk-route", "gpt-5")
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	_, _, _ = tryLocalCompactV2WithAllKeys(c, &up, 0, "gpt-5", cm, sch, sch.GetChannelLogStore(scheduler.ChannelKindResponses), []byte(`{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`), &config.EnvConfig{}, nil, routeManager)
@@ -190,11 +199,7 @@ func TestCompactHandler_V2LocalRecoveryGateSkipsOutbound(t *testing.T) {
 	defer upstream.Close()
 	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "v2-gate", BaseURL: upstream.URL, APIKeys: []string{"sk-v2"}, ServiceType: "openai", Status: "active", ChannelUID: "compact-v2-gate"}})
 	tracker := sch.GetResponsesMetricsManager().ModelCircuit()
-	lease, ok := tracker.AcquireAttempt("compact-v2-gate", metrics.ModelCircuitKeyHash("sk-v2"), "gpt-5")
-	if !ok {
-		t.Fatal("initial lease denied")
-	}
-	tracker.RecordTransientFailure(lease, "upstream failure")
+	isolateCompactModel(t, tracker, "compact-v2-gate", "sk-v2", "gpt-5")
 	cm := setupResponsesTestConfigManager(t, []config.UpstreamConfig{{Name: "v2-gate", BaseURL: upstream.URL, APIKeys: []string{"sk-v2"}, ServiceType: "openai", Status: "active", ChannelUID: "compact-v2-gate"}})
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)

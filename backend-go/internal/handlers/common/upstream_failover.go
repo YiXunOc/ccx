@@ -1182,7 +1182,7 @@ func TryUpstreamWithAllKeys(
 			// failure accounting retains its separate base-model contract.
 			transientModel := actualAttemptModel
 			activeModelAttempt, modelAttemptAllowed = modelAttemptTracker.AcquireAttempt(
-				upstream.ChannelUID, metrics.ModelCircuitKeyHash(apiKey), transientModel)
+				upstream.ChannelUID, metrics.ModelCircuitKeyHash(apiKey), transientModel, EnsureRequestCorrelation(c))
 			if !modelAttemptAllowed {
 				failedKeys[apiKey] = true
 				continue
@@ -1196,7 +1196,7 @@ func TryUpstreamWithAllKeys(
 			}
 			// Acquire the key only after model admission; if key admission fails, return the model slot.
 			var keyAttemptAllowed bool
-			activeKeyLease, keyAttemptAllowed = metricsManager.AcquireKeyRecoveryLease(currentBaseURL, apiKey, metricsServiceType)
+			activeKeyLease, keyAttemptAllowed = metricsManager.AcquireKeyRecoveryLease(currentBaseURL, apiKey, metricsServiceType, EnsureRequestCorrelation(c), transientModel)
 			if !keyAttemptAllowed {
 				releaseModelAttempt()
 				failedKeys[apiKey] = true
