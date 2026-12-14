@@ -2028,6 +2028,12 @@ func handleCustomAutoAdd(c *gin.Context, deps *AutoManagedDeps, requestKind stri
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if req.CreateWithoutProbe && len(req.Routes) == 0 {
+		routes = make([]AutoAddRouteRequest, 0, len(discoverableProtocols))
+		for _, protocol := range discoverableProtocols {
+			routes = append(routes, AutoAddRouteRequest{ChannelKind: protocol})
+		}
+	}
 	baseURLs := uniqueNonEmptyStrings(req.BaseURLs)
 	if len(baseURLs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "baseUrls 不能为空"})

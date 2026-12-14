@@ -662,12 +662,27 @@ func TestUnprobedCustomAutoAddCreatesNewRouteWithoutUpstreamProbe(t *testing.T) 
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Channels) != 1 || response.Channels[0].ChannelKind != "chat" {
-		t.Fatalf("unexpected channels: %+v", response.Channels)
+	if len(response.Channels) != 4 {
+		t.Fatalf("unprobed response channels=%+v, want all four discoverable protocols", response.Channels)
+	}
+	wantKinds := []string{"messages", "chat", "responses", "gemini"}
+	for i, kind := range wantKinds {
+		route := response.Channels[i]
+		if route.ChannelKind != kind || route.AccountUID != response.AccountUID || route.ChannelUID == "" {
+			t.Fatalf("route[%d]=%+v, want kind=%s and shared account", i, route, kind)
+		}
 	}
 	cfg := manager.GetConfig()
-	if len(cfg.ChatUpstream) != 1 || len(cfg.Upstream) != 0 || cfg.ChatUpstream[0].ServiceType != "openai" {
-		t.Fatalf("unprobed route persisted under wrong kind: %+v", cfg.ChatUpstream)
+	if len(cfg.Upstream) != 1 || len(cfg.ChatUpstream) != 1 || len(cfg.ResponsesUpstream) != 1 || len(cfg.GeminiUpstream) != 1 {
+		t.Fatalf("unprobed routes were not persisted for all protocols: messages=%d chat=%d responses=%d gemini=%d", len(cfg.Upstream), len(cfg.ChatUpstream), len(cfg.ResponsesUpstream), len(cfg.GeminiUpstream))
+	}
+	for _, upstream := range []config.UpstreamConfig{cfg.Upstream[0], cfg.ChatUpstream[0], cfg.ResponsesUpstream[0], cfg.GeminiUpstream[0]} {
+		if upstream.Status != "active" || upstream.AccountUID != response.AccountUID || !slices.Equal(upstream.APIKeys, []string{"sk-new"}) || upstream.BaseURL == "" {
+			t.Fatalf("unprobed route defaults or shared inputs incorrect: %+v", upstream)
+		}
+	}
+	if cfg.Upstream[0].ServiceType != "claude" || cfg.ChatUpstream[0].ServiceType != "openai" || cfg.ResponsesUpstream[0].ServiceType != "responses" || cfg.GeminiUpstream[0].ServiceType != "gemini" {
+		t.Fatalf("unprobed routes have incorrect default service types: %+v", cfg)
 	}
 }
 
