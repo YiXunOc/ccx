@@ -25,6 +25,21 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestHandleAllChannelsFailed_RealUpstreamFailureOutranksCapacity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader("{}"))
+	failover := &common.FailoverError{Status: 503, Body: []byte(`{"error":{"type":"server_error","message":"upstream overloaded"}}`)}
+	common.HandleAllChannelsFailed(c, failover, &scheduler.ContextCapacityError{InputTokens: 600000, TotalBudget: 608000, MaxKnownWindow: 500000}, "Responses")
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d, want 503; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "context_length_exceeded") {
+		t.Fatalf("real upstream failure must not be rewritten as capacity error: %s", recorder.Body.String())
+	}
+}
+
 func TestHandleMultiChannelFailoverRecordsOneTerminalOutcome(t *testing.T) {
 	cfg := config.Config{Upstream: []config.UpstreamConfig{
 		{Name: "first", ChannelUID: "ch_first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-first"}, Status: "active"},

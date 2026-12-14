@@ -128,6 +128,9 @@ func TestSelectChannelWithOptionsOverflowInjection(t *testing.T) {
 			{
 				Name: "big-chat", Status: "active", ChannelUID: "ch_bigchat",
 				BaseURL: "https://bigchat.example.com", APIKeys: []string{"sk-test"},
+				ModelCapabilities: map[string]config.UpstreamModelCapability{
+					"chat-premium-big": {ContextWindowTokens: 1_000_000},
+				},
 			},
 		},
 	}
@@ -176,5 +179,32 @@ func TestSelectChannelWithOptionsOverflowInjection(t *testing.T) {
 	})
 	if _, ok := AsContextCapacityError(err); !ok {
 		t.Fatalf("无注入候选时应返回容量错误, got %v", err)
+	}
+
+	// 1.1M 输入超过注入目标模型 1M 窗口：必须保留容量错误，不能清成普通选路失败。
+	_, err = s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind:               ChannelKindResponses,
+		Model:              "gpt-5.6-sol",
+		ContextRequirement: &ContextRequirement{InputTokens: 1_100_000, RequiredTokens: 1_108_000},
+	})
+	if _, ok := AsContextCapacityError(err); !ok {
+		t.Fatalf("目标模型窗口不足应返回容量错误, got %v", err)
+	}
+
+	// 若候选满足容量，但被候选策略过滤，则返回策略错误而非容量错误。
+	filteredScheduler, filteredCleanup := createTestScheduler(t, cfg)
+	defer filteredCleanup()
+	filteredScheduler.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{{Route: ChannelRouteRef{Kind: string(ChannelKindChat), Index: 0, ChannelUID: "ch_bigchat"}, Index: 0, Name: "big-chat", Status: "active", ActualModel: "chat-premium-big", OverflowRedirect: true}}
+	})
+	_, err = filteredScheduler.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindResponses, Model: "gpt-5.6-sol",
+		ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000},
+		CandidateFilter: func([]ChannelInfo, func(ChannelInfo) *config.UpstreamConfig, func(ChannelInfo, *config.UpstreamConfig) bool) ([]ChannelInfo, error) {
+			return nil, nil
+		},
+	})
+	if _, ok := AsContextCapacityError(err); ok || err == nil {
+		t.Fatalf("候选策略过滤必须保留策略错误，不得伪装容量错误: %v", err)
 	}
 }

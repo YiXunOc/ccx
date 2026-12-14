@@ -433,9 +433,24 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 					for _, ch := range injected {
 						trace.skipChannel(ch, "overflow_redirect", "injected", fmt.Sprintf("actual=%s", ch.ActualModel))
 					}
-					trace.setStage("overflow_redirect", len(injected))
-					activeChannels = filterProtocolPreferences(&bindingSnapshot, injected, kind, model)
-					err = nil
+					// 注入候选必须按目标协议和 ActualModel 再做容量准入；
+					// 只有至少一个目标模型确实可承载请求，才能消费原始容量错误。
+					eligible, contextErr := s.filterChannelsByContext(injected, kind, model, opts.ContextRequirement, trace)
+					if contextErr == nil && len(eligible) > 0 {
+						activeChannels = filterProtocolPreferences(&bindingSnapshot, eligible, kind, model)
+						if len(activeChannels) == 0 {
+							trace.setStage("overflow_redirect_protocol_preference", 0)
+							return nil, traceErr(fmt.Errorf("protocolModelPreferences: no eligible overflow endpoint"))
+						}
+						trace.setStage("overflow_redirect", len(activeChannels))
+						err = nil
+					} else if contextErr != nil {
+						if _, capacity := AsContextCapacityError(contextErr); capacity {
+							err = contextErr
+						} else {
+							return nil, traceErr(contextErr)
+						}
+					}
 				}
 			}
 		}
