@@ -280,6 +280,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	}
 
 	var activeChannels []ChannelInfo
+	overflowRedirected := false
 	candidateCount := 0
 	finish := func(upstream *config.UpstreamConfig, channelIndex int, reason string) *SelectionResult {
 		// 执行 kind/模型必须来自候选自身的物理路由，否则联邦 sibling 会被误记为请求协议。
@@ -437,12 +438,33 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 					// 只有至少一个目标模型确实可承载请求，才能消费原始容量错误。
 					eligible, contextErr := s.filterChannelsByContext(injected, kind, model, opts.ContextRequirement, trace)
 					if contextErr == nil && len(eligible) > 0 {
+						// Gemini's handler currently builds requests from the ingress protocol
+						// and does not forward the selected execution route/model. Keep its
+						// overflow fallback on a Gemini physical route until that handler
+						// has a verified cross-protocol execution path.
+						if kind == ChannelKindGemini {
+							geminiOnly := make([]ChannelInfo, 0, len(eligible))
+							for _, ch := range eligible {
+								if normalizedChannelRoute(ch, kind).Kind == string(kind) {
+									geminiOnly = append(geminiOnly, ch)
+								} else {
+									trace.skipChannel(ch, "overflow_execution_protocol", "unsupported_execution_kind", "")
+								}
+							}
+							eligible = geminiOnly
+						}
+						for _, ch := range eligible {
+							if !protocolPreferenceAllows(&bindingSnapshot, normalizedChannelRoute(ch, kind), model, ch.ActualModel) {
+								trace.skipChannel(ch, "overflow_redirect_protocol_preference", "binding_conflict", "")
+							}
+						}
 						activeChannels = filterProtocolPreferences(&bindingSnapshot, eligible, kind, model)
 						if len(activeChannels) == 0 {
 							trace.setStage("overflow_redirect_protocol_preference", 0)
 							return nil, traceErr(fmt.Errorf("protocolModelPreferences: no eligible overflow endpoint"))
 						}
 						trace.setStage("overflow_redirect", len(activeChannels))
+						overflowRedirected = true
 						err = nil
 					} else if contextErr != nil {
 						if _, capacity := AsContextCapacityError(contextErr); capacity {
@@ -462,6 +484,23 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		trace.setOrder("context_filter", activeChannels)
 	}
 
+	// Suspended overflow profiles are not executable and must not occupy an
+	// attempt slot even when the profile itself has sufficient context.
+	if overflowRedirected {
+		activeOnly := make([]ChannelInfo, 0, len(activeChannels))
+		for _, ch := range activeChannels {
+			if ch.Status == "active" {
+				activeOnly = append(activeOnly, ch)
+			} else {
+				trace.skipChannel(ch, "overflow_status_filter", "inactive_status", ch.Status)
+			}
+		}
+		activeChannels = activeOnly
+		trace.setStage("overflow_status_filter", len(activeChannels))
+		if len(activeChannels) == 0 {
+			return nil, traceErr(fmt.Errorf("no active overflow route"))
+		}
+	}
 	// 在进入 SmartRouter、亲和与优先级排序前剔除没有可选 Key 的渠道。
 	// 这是基础可用性约束，不属于模型重定向或自动路由决策：
 	// 已持久禁用、enabled=false 或空 Key 渠道即使被选中，后续也只会立即 failover。
@@ -608,8 +647,11 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		return nil, traceErr(fmt.Errorf("protocolModelPreferences: no eligible endpoint"))
 	}
 
-	// 联邦后的去重物理候选数：failover 外壳用它作为 route-aware 的尝试上限。
-	candidateCount = len(activeChannels)
+	// Normal routing retains its existing attempt-count contract. Overflow
+	// candidates are counted by physical route after model-level filtering.
+	if !overflowRedirected {
+		candidateCount = len(activeChannels)
+	}
 
 	// 渠道-模型级运行时熔断：剔除该模型在全部 Key 上都处于隔离期的渠道。
 	// 与 SmartFilter 同属自动过滤，位置同样在显式控制（X-Channel / ManualOverride /
@@ -653,6 +695,24 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			return failureRates[left.Key()] < failureRates[right.Key()]
 		})
 		trace.setOrder("health_soft_order", activeChannels)
+	}
+
+	if overflowRedirected {
+		// One failover attempt per physical route, after model-level checks.
+		// A rejected higher-ranked model must not hide a usable sibling model.
+		seenRoutes := make(map[ChannelRouteKey]bool, len(activeChannels))
+		uniqueRoutes := make([]ChannelInfo, 0, len(activeChannels))
+		for _, ch := range activeChannels {
+			routeKey := normalizedChannelRoute(ch, kind).Key()
+			if seenRoutes[routeKey] {
+				trace.skipChannel(ch, "route_dedup", "same_physical_route", "")
+				continue
+			}
+			seenRoutes[routeKey] = true
+			uniqueRoutes = append(uniqueRoutes, ch)
+		}
+		activeChannels = uniqueRoutes
+		candidateCount = len(activeChannels)
 	}
 
 	// 1. 关闭智能路由时严格遵守渠道配置顺序，不让亲和性重排。

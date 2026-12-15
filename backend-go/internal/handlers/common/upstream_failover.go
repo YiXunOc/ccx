@@ -588,14 +588,16 @@ func TryUpstreamWithAllKeys(
 	// The source is always the original ingress model, even when federation
 	// has already selected the mapped physical execution model.
 	if tryOpts.executionModel != "" && tryOpts.executionModel != model && upstream.ManualModel(model) == "" {
-		rewritten, rewriteErr := sjson.SetBytes(requestBody, "model", tryOpts.executionModel)
-		if rewriteErr != nil {
-			// 改写失败不得静默更新运行时模型：请求体与能力判断必须使用同一模型，
-			// 否则会以上游不认识的模型构造请求。直接返回构建错误，交由上层处理。
-			RequestLogf(c, "[%s-Federation] 请求体模型改写失败: %v", apiType, rewriteErr)
-			return false, "", 0, nil, nil, fmt.Errorf("execution model rewrite failed: %w", rewriteErr)
+		// Gemini selects the model in its URL path, not in a request-body model
+		// field. Its handler passes ExecutionModel to the URL builder separately.
+		if kind != scheduler.ChannelKindGemini {
+			rewritten, rewriteErr := sjson.SetBytes(requestBody, "model", tryOpts.executionModel)
+			if rewriteErr != nil {
+				RequestLogf(c, "[%s-Federation] 请求体模型改写失败: %v", apiType, rewriteErr)
+				return false, "", 0, nil, nil, fmt.Errorf("execution model rewrite failed: %w", rewriteErr)
+			}
+			requestBody = rewritten
 		}
-		requestBody = rewritten
 		// 跨模型改写后，客户端按原模型窗口注入的上下文预算提醒必然失真，
 		// 按请求协议剥离（统一语义见 providers/client_budget_reminders.go）。
 		// 转换路径后续会再剔一次，幂等无害；此处兜住直通执行协议的缺口。
@@ -697,6 +699,14 @@ func TryUpstreamWithAllKeys(
 	}
 	if upstream.ManualModel(originalModel) != "" {
 		endpointPolicy = nil // manual target takes precedence over automatic model/endpoint choices
+	} else if tryOpts.overflowRedirect && endpointPolicy != nil {
+		// Preserve endpoint/Key filtering and ordering; only the per-Key model
+		// override is unsafe after overflow selected a capacity-checked model.
+		lockedPolicy := *endpointPolicy
+		lockedPolicy.ResolvedTargetForBinding = nil
+		lockedPolicy.ResolvedTargetByEndpointUID = nil
+		lockedPolicy.ResolvedModelByEndpointUID = nil
+		endpointPolicy = &lockedPolicy
 	}
 	// The auto target is per binding and unresolved until after selecting a key.
 	// Do not reject an ingress alias here; the final physical model is gated below.

@@ -111,6 +111,187 @@ func TestResolveContextWindowFallbackNilResolver(t *testing.T) {
 	}
 }
 
+func TestOverflowRedirectCountsDistinctExecutableRoutes(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "tiny", Status: "active", ChannelUID: "ch_tiny", BaseURL: "https://tiny.example.com", APIKeys: []string{"sk-test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{
+			"client-model": {ContextWindowTokens: 128_000}, "big-a": {ContextWindowTokens: 1_000_000}, "big-b": {ContextWindowTokens: 1_000_000},
+		}},
+		{Name: "fallback", Status: "active", ChannelUID: "ch_fallback", BaseURL: "https://fallback.example.com", APIKeys: []string{"sk-test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{
+			"client-model": {ContextWindowTokens: 128_000}, "big-c": {ContextWindowTokens: 1_000_000},
+		}},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_tiny"}, Index: 0, Name: "tiny", Status: "active", ActualModel: "big-a", OverflowRedirect: true},
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_tiny"}, Index: 0, Name: "tiny", Status: "active", ActualModel: "big-b", OverflowRedirect: true, Priority: 1},
+			{Route: ChannelRouteRef{Kind: "chat", Index: 1, ChannelUID: "ch_fallback"}, Index: 1, Name: "fallback", Status: "active", ActualModel: "big-c", OverflowRedirect: true, Priority: 2},
+		}
+	})
+	req := &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}
+	first, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "client-model", ContextRequirement: req})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.CandidateCount != 2 {
+		t.Fatalf("candidate routes = %d, want two distinct physical routes", first.CandidateCount)
+	}
+	if first.ExecutionModel != "big-a" || first.Route.ChannelUID != "ch_tiny" {
+		t.Fatalf("first selection = %+v, want best model on first route", first)
+	}
+	second, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindChat, Model: "client-model", ContextRequirement: req,
+		FailedRoutes: map[ChannelRouteKey]bool{first.Route.Key(): true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Route.ChannelUID != "ch_fallback" || second.ExecutionModel != "big-c" {
+		t.Fatalf("second selection = %+v, want independent fallback route/model", second)
+	}
+}
+
+func TestOverflowRedirectSkipsBoundAndSuspendedProfilesBeforeRouteSelection(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "suspended", ChannelUID: "ch_suspended", Status: "suspended", BaseURL: "https://suspended.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "suspended-big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "bound", ChannelUID: "ch_bound", LogicalChannelUID: "lc_bound", Status: "active", BaseURL: "https://bound.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "bound-big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "usable", ChannelUID: "ch_usable", Status: "active", BaseURL: "https://usable.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "usable-big": {ContextWindowTokens: 1_000_000}}},
+	}, LogicalChannels: []config.LogicalChannel{{LogicalChannelUID: "lc_bound", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"bound-big"}}}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_suspended"}, Index: 0, Name: "suspended", Status: "suspended", ActualModel: "suspended-big", OverflowRedirect: true},
+			{Route: ChannelRouteRef{Kind: "chat", Index: 1, ChannelUID: "ch_bound"}, Index: 1, Name: "bound", Status: "active", ActualModel: "bound-big", OverflowRedirect: true, Priority: 1},
+			{Route: ChannelRouteRef{Kind: "chat", Index: 2, ChannelUID: "ch_usable"}, Index: 2, Name: "usable", Status: "active", ActualModel: "usable-big", OverflowRedirect: true, Priority: 2},
+		}
+	})
+	selected, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.Route.ChannelUID != "ch_usable" || selected.CandidateCount != 1 || selected.ExecutionModel != "usable-big" {
+		t.Fatalf("selected %+v, want only usable route", selected)
+	}
+}
+
+func TestOverflowRedirectKeepsSecondModelWhenFirstViolatesBinding(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "route", ChannelUID: "ch_route", LogicalChannelUID: "lc_route", Status: "active", BaseURL: "https://route.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{
+			"request": {ContextWindowTokens: 128_000}, "forbidden": {ContextWindowTokens: 1_000_000}, "allowed": {ContextWindowTokens: 1_000_000},
+		}},
+	}, LogicalChannels: []config.LogicalChannel{{LogicalChannelUID: "lc_route", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"forbidden"}}}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_route"}, Index: 0, Name: "route", Status: "active", ActualModel: "forbidden", OverflowRedirect: true},
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_route"}, Index: 0, Name: "route", Status: "active", ActualModel: "allowed", OverflowRedirect: true, Priority: 1},
+		}
+	})
+	selected, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.ExecutionModel != "allowed" || selected.CandidateCount != 1 {
+		t.Fatalf("selected %+v, want allowed second model on sole route", selected)
+	}
+}
+
+func TestOverflowRedirectTraceIdentifiesProtocolBindingRejection(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "bound", ChannelUID: "ch_bound", LogicalChannelUID: "lc_bound", Status: "active", BaseURL: "https://bound.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "other": {ContextWindowTokens: 1_000_000}}},
+	}, LogicalChannels: []config.LogicalChannel{{LogicalChannelUID: "lc_bound", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"other"}}}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_bound"}, Index: 0, Name: "bound", Status: "active", ActualModel: "other", OverflowRedirect: true}}
+	})
+	_, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err == nil {
+		t.Fatal("expected protocol policy error")
+	}
+	if _, capacity := AsContextCapacityError(err); capacity {
+		t.Fatalf("protocol binding must not be disguised as capacity: %v", err)
+	}
+	trace, ok := SelectionTraceFromError(err)
+	if !ok {
+		t.Fatalf("missing selection trace: %v", err)
+	}
+	for _, skipped := range trace.Candidates {
+		if skipped.Route.ChannelUID == "ch_bound" && skipped.Stage == "overflow_redirect_protocol_preference" && skipped.Reason == "binding_conflict" {
+			return
+		}
+	}
+	t.Fatalf("missing protocol-binding rejection in trace: %+v", trace.Candidates)
+}
+
+func TestOverflowRedirectReachesFifthProtocolEligibleRoute(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "suspended", ChannelUID: "ch_susp", Status: "suspended", BaseURL: "https://susp.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "bound-a", ChannelUID: "ch_a", LogicalChannelUID: "lc_a", Status: "active", BaseURL: "https://a.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "bound-b", ChannelUID: "ch_b", LogicalChannelUID: "lc_b", Status: "active", BaseURL: "https://b.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "bound-c", ChannelUID: "ch_c", LogicalChannelUID: "lc_c", Status: "active", BaseURL: "https://c.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
+		{Name: "fifth", ChannelUID: "ch_fifth", Status: "active", BaseURL: "https://fifth.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
+	}, LogicalChannels: []config.LogicalChannel{
+		{LogicalChannelUID: "lc_a", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"big"}}},
+		{LogicalChannelUID: "lc_b", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"big"}}},
+		{LogicalChannelUID: "lc_c", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"big"}}},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		result := make([]ChannelInfo, 0, 5)
+		for i, upstream := range cfg.ChatUpstream {
+			result = append(result, ChannelInfo{Route: ChannelRouteRef{Kind: "chat", Index: i, ChannelUID: upstream.ChannelUID}, Index: i, Name: upstream.Name, Status: upstream.Status, ActualModel: "big", OverflowRedirect: true, Priority: i})
+		}
+		return result
+	})
+	selected, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.Route.ChannelUID != "ch_fifth" || selected.CandidateCount != 1 {
+		t.Fatalf("selection = %+v, want fifth route as sole executable candidate", selected)
+	}
+}
+
+func TestGeminiOverflowDoesNotSelectOtherPhysicalProtocol(t *testing.T) {
+	cfg := config.Config{GeminiUpstream: []config.UpstreamConfig{{Name: "small", ChannelUID: "ch_gemini", Status: "active", BaseURL: "https://gemini.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}}, {Name: "large", ChannelUID: "ch_large", Status: "active", BaseURL: "https://large.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large": {ContextWindowTokens: 1_000_000}}}}, ChatUpstream: []config.UpstreamConfig{{Name: "chat", ChannelUID: "ch_chat", Status: "active", BaseURL: "https://chat.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large": {ContextWindowTokens: 1_000_000}}}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{
+			{Route: ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_chat"}, Index: 0, Status: "active", ActualModel: "large", OverflowRedirect: true},
+			{Route: ChannelRouteRef{Kind: "gemini", Index: 1, ChannelUID: "ch_large"}, Index: 1, Status: "active", ActualModel: "large", OverflowRedirect: true, Priority: 1},
+		}
+	})
+	selected, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindGemini, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.Route.Kind != "gemini" || selected.Route.ChannelUID != "ch_large" {
+		t.Fatalf("Gemini handler cannot execute cross-kind route: %+v", selected)
+	}
+}
+
+func TestOverflowRedirectGeminiUsesSelectedPhysicalModel(t *testing.T) {
+	cfg := config.Config{GeminiUpstream: []config.UpstreamConfig{{Name: "small", ChannelUID: "ch_small", Status: "active", BaseURL: "https://small.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}}, {Name: "large", ChannelUID: "ch_large", Status: "active", BaseURL: "https://large.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large-model": {ContextWindowTokens: 1_000_000}}}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetOverflowCandidateProvider(func(context.Context, ChannelKind, string, int) []ChannelInfo {
+		return []ChannelInfo{{Route: ChannelRouteRef{Kind: "gemini", Index: 1, ChannelUID: "ch_large"}, Index: 1, Status: "active", ActualModel: "large-model", OverflowRedirect: true}}
+	})
+	selected, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindGemini, Model: "request", ContextRequirement: &ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.ExecutionModel != "large-model" || selected.Route.Kind != "gemini" {
+		t.Fatalf("selected %+v, want executable same-protocol model", selected)
+	}
+}
+
 // TestSelectChannelWithOptionsOverflowInjection 验证容量错误分支的跨协议注入：
 // 请求协议候选全灭（无试探档）时，注入候选被选中并携带执行模型与标记。
 func TestSelectChannelWithOptionsOverflowInjection(t *testing.T) {

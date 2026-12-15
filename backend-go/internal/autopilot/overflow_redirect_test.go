@@ -252,6 +252,7 @@ func TestOverflowRedirectCandidatesDeterministicOrder(t *testing.T) {
 			{ChannelUID: "ch_b", Name: "same-name", BaseURL: "https://b.example.com", APIKeys: []string{"sk-b"}, Status: "active"},
 			{ChannelUID: "ch_c", Name: "same-name", BaseURL: "https://c.example.com", APIKeys: []string{"sk-c"}, Status: "active"},
 			{ChannelUID: "ch_d", Name: "same-name", BaseURL: "https://d.example.com", APIKeys: []string{"sk-d"}, Status: "active"},
+			{ChannelUID: "ch_e", Name: "same-name", BaseURL: "https://e.example.com", APIKeys: []string{"sk-e"}, Status: "active"},
 		},
 	})
 	t.Cleanup(cleanup)
@@ -265,11 +266,12 @@ func TestOverflowRedirectCandidatesDeterministicOrder(t *testing.T) {
 		modelProfileBindingKey("ch_b", "responses", "mk"): {},
 		modelProfileBindingKey("ch_c", "responses", "mk"): {},
 		modelProfileBindingKey("ch_d", "responses", "mk"): {},
+		modelProfileBindingKey("ch_e", "responses", "mk"): {},
 	}
 	mgr.modelProfileStore.ReplaceActiveBindings(bindings)
 
 	now := time.Now()
-	for _, uid := range []string{"ch_a", "ch_b", "ch_c", "ch_d"} {
+	for _, uid := range []string{"ch_a", "ch_b", "ch_c", "ch_d", "ch_e"} {
 		if err := mgr.modelProfileStore.Upsert(&ModelProfile{
 			ChannelUID: uid, ChannelID: 0, ChannelKind: "responses", ServiceType: "responses", MetricsKey: "mk",
 			ModelID: "model-" + uid, ContextTokens: 900_000, QualityTier: QualityTierHigh, ProbeSuccess: true, UpdatedAt: now,
@@ -281,8 +283,11 @@ func TestOverflowRedirectCandidatesDeterministicOrder(t *testing.T) {
 	var first []scheduler.ChannelInfo
 	for run := 0; run < 10; run++ {
 		candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, "gpt-5.6-sol", 600_000)
-		if len(candidates) != 4 {
-			t.Fatalf("run %d: candidates = %d, want 4", run, len(candidates))
+		if len(candidates) != 5 {
+			t.Fatalf("run %d: candidates = %d, want all 5 ranked routes", run, len(candidates))
+		}
+		if candidates[4].Route.ChannelUID != "ch_e" {
+			t.Fatalf("run %d: fifth route lost behind ranking: %+v", run, candidates)
 		}
 		if run == 0 {
 			first = candidates

@@ -116,6 +116,157 @@ func TestHandleMultiChannelFailoverRecordsFailedRouteWithoutLegacyIndexPollution
 	}
 }
 
+func TestOverflowRedirectChatFailoverReachesNonNativeRoute(t *testing.T) {
+	cfg := config.Config{
+		ChatUpstream: []config.UpstreamConfig{{
+			Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"sk-native"},
+			ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "native-large": {ContextWindowTokens: 1_000_000}},
+		}},
+		ResponsesUpstream: []config.UpstreamConfig{{
+			Name: "cross", ChannelUID: "ch_cross", Status: "active", BaseURL: "https://cross.example.com", APIKeys: []string{"sk-cross"},
+			ModelCapabilities: map[string]config.UpstreamModelCapability{"cross-large": {ContextWindowTokens: 1_000_000}},
+		}},
+	}
+	env := newAffinityTestEnv(t, cfg)
+	defer env.cleanup()
+	env.scheduler.SetOverflowCandidateProvider(func(context.Context, scheduler.ChannelKind, string, int) []scheduler.ChannelInfo {
+		return []scheduler.ChannelInfo{
+			{Route: scheduler.ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_native"}, Index: 0, Name: "native", Status: "active", ActualModel: "native-large", OverflowRedirect: true},
+			{Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 0, ChannelUID: "ch_cross"}, Index: 0, Name: "cross", Status: "active", ActualModel: "cross-large", OverflowRedirect: true, Priority: 1},
+		}
+	})
+	var routes []scheduler.ChannelRouteRef
+	w := httptest.NewRecorder()
+	c := newTestGinContext(w)
+	common.HandleMultiChannelFailoverWithContextRequirement(c, config.NewEnvConfig(), env.scheduler,
+		scheduler.ChannelKindChat, "Chat", "", "request",
+		&scheduler.ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}, false, "",
+		func(_ *gin.Context, selected *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+			routes = append(routes, selected.Route)
+			if selected.Route.Kind == "chat" {
+				return common.MultiChannelAttemptResult{Route: selected.Route, Attempted: true, LastError: errors.New("native failed")}
+			}
+			return common.MultiChannelAttemptResult{Route: selected.Route, Attempted: true, Handled: true, SuccessKey: "sk-cross"}
+		}, nil, nil)
+	if len(routes) != 2 || routes[0].Kind != "chat" || routes[1].Kind != "responses" {
+		t.Fatalf("routes = %+v, want native then cross-protocol fallback (status=%d)", routes, w.Code)
+	}
+}
+
+func TestOverflowRedirectCanExpandFailoverAfterEarlierNativeSelection(t *testing.T) {
+	cfg := config.Config{
+		ChatUpstream:      []config.UpstreamConfig{{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}}},
+		ResponsesUpstream: []config.UpstreamConfig{{Name: "cross", ChannelUID: "ch_cross", Status: "active", BaseURL: "https://cross.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"cross-big": {ContextWindowTokens: 1_000_000}}}},
+	}
+	env := newAffinityTestEnv(t, cfg)
+	defer env.cleanup()
+	capacityTightened := false
+	env.scheduler.SetContextWindowResolverProvider(func(uid string, _ scheduler.ChannelKind, _ string, registry int) (int, int) {
+		if uid == "ch_native" && capacityTightened {
+			return 128_000, 128_000
+		}
+		return registry, 0
+	})
+	env.scheduler.SetOverflowCandidateProvider(func(context.Context, scheduler.ChannelKind, string, int) []scheduler.ChannelInfo {
+		return []scheduler.ChannelInfo{{Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 0, ChannelUID: "ch_cross"}, Index: 0, Name: "cross", Status: "active", ActualModel: "cross-big", OverflowRedirect: true}}
+	})
+	var routes []scheduler.ChannelRouteRef
+	common.HandleMultiChannelFailoverWithContextRequirement(newTestGinContext(httptest.NewRecorder()), config.NewEnvConfig(), env.scheduler,
+		scheduler.ChannelKindChat, "Chat", "", "request", &scheduler.ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}, false, "",
+		func(_ *gin.Context, sel *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+			routes = append(routes, sel.Route)
+			if sel.Route.Kind == "chat" {
+				capacityTightened = true
+				return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, LastError: errors.New("native failed")}
+			}
+			return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, Handled: true, SuccessKey: "ok"}
+		}, nil, nil)
+	if len(routes) != 2 || routes[0].Kind != "chat" || routes[1].Kind != "responses" {
+		t.Fatalf("routes = %+v, want native then newly eligible cross-protocol route", routes)
+	}
+}
+
+func TestOverflowRedirectAfterEarlierUpstreamFailureNeedsMoreThanFirstCandidateCount(t *testing.T) {
+	cfg := config.Config{
+		ChatUpstream: []config.UpstreamConfig{
+			{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}},
+			{Name: "small", ChannelUID: "ch_small", Status: "active", BaseURL: "https://small.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}},
+		},
+		ResponsesUpstream: []config.UpstreamConfig{{Name: "cross", ChannelUID: "ch_cross", Status: "active", BaseURL: "https://cross.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"cross-big": {ContextWindowTokens: 1_000_000}}}},
+	}
+	env := newAffinityTestEnv(t, cfg)
+	defer env.cleanup()
+	capacityTightened := false
+	env.scheduler.SetContextWindowResolverProvider(func(uid string, _ scheduler.ChannelKind, _ string, registry int) (int, int) {
+		if uid == "ch_native" && capacityTightened {
+			return 128_000, 128_000
+		}
+		return registry, 0
+	})
+	env.scheduler.SetOverflowCandidateProvider(func(context.Context, scheduler.ChannelKind, string, int) []scheduler.ChannelInfo {
+		return []scheduler.ChannelInfo{{Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 0, ChannelUID: "ch_cross"}, Index: 0, Name: "cross", Status: "active", ActualModel: "cross-big", OverflowRedirect: true}}
+	})
+	var routes []scheduler.ChannelRouteRef
+	common.HandleMultiChannelFailoverWithContextRequirement(newTestGinContext(httptest.NewRecorder()), config.NewEnvConfig(), env.scheduler,
+		scheduler.ChannelKindChat, "Chat", "", "request", &scheduler.ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}, false, "",
+		func(_ *gin.Context, sel *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+			routes = append(routes, sel.Route)
+			if sel.Route.Kind == "chat" {
+				capacityTightened = true
+				return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, FailoverError: &common.FailoverError{Status: 503, Body: []byte(`{"error":"upstream failure"}`)}}
+			}
+			return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, Handled: true, SuccessKey: "ok"}
+		}, nil, nil)
+	if len(routes) != 2 || routes[1].Kind != "responses" {
+		t.Fatalf("routes = %+v, want cross-protocol fallback after actual upstream error", routes)
+	}
+}
+
+func TestOverflowRedirectFindsRouteAddedDuringRequest(t *testing.T) {
+	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
+		{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}},
+		{Name: "small", ChannelUID: "ch_small", Status: "active", BaseURL: "https://small.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}},
+	}}
+	env := newAffinityTestEnv(t, cfg)
+	defer env.cleanup()
+	capacityTightened := false
+	env.scheduler.SetContextWindowResolverProvider(func(uid string, _ scheduler.ChannelKind, _ string, registry int) (int, int) {
+		if uid == "ch_native" && capacityTightened {
+			return 128_000, 128_000
+		}
+		return registry, 0
+	})
+	env.scheduler.SetOverflowCandidateProvider(func(context.Context, scheduler.ChannelKind, string, int) []scheduler.ChannelInfo {
+		return []scheduler.ChannelInfo{{Route: scheduler.ChannelRouteRef{Kind: "chat", Index: 0, ChannelUID: "ch_new"}, Index: 0, Name: "new", Status: "active", ActualModel: "new-big", OverflowRedirect: true}}
+	})
+	var routes []scheduler.ChannelRouteRef
+	common.HandleMultiChannelFailoverWithContextRequirement(newTestGinContext(httptest.NewRecorder()), config.NewEnvConfig(), env.scheduler,
+		scheduler.ChannelKindChat, "Chat", "", "request", &scheduler.ContextRequirement{InputTokens: 600_000, RequiredTokens: 608_000}, false, "",
+		func(_ *gin.Context, sel *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+			routes = append(routes, sel.Route)
+			if sel.Route.ChannelUID == "ch_native" {
+				if err := env.scheduler.GetConfigManager().AddChatUpstream(config.UpstreamConfig{
+					Name: "new", ChannelUID: "ch_new", Status: "active", BaseURL: "https://new.example.com", APIKeys: []string{"test"},
+					ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "new-big": {ContextWindowTokens: 1_000_000}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if got := env.scheduler.GetOverflowRouteCount(); got != 3 {
+					t.Fatalf("updated route count = %d, want 3", got)
+				}
+				if actual := env.scheduler.GetConfigManager().GetConfig().ChatUpstream[0].ChannelUID; actual != "ch_new" {
+					t.Fatalf("new channel uid=%q, want ch_new", actual)
+				}
+				capacityTightened = true
+				return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, LastError: errors.New("native failed")}
+			}
+			return common.MultiChannelAttemptResult{Route: sel.Route, Attempted: true, Handled: true, SuccessKey: "ok"}
+		}, nil, nil)
+	if len(routes) != 2 || routes[1].ChannelUID != "ch_new" {
+		t.Fatalf("routes = %+v, want newly configured route", routes)
+	}
+}
+
 type affinityTestEnv struct {
 	scheduler *scheduler.ChannelScheduler
 	cleanup   func()

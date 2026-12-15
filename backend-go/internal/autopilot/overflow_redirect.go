@@ -21,8 +21,8 @@ import (
 // 其后质量档降序。跨协议候选经发送层做协议转换，responses 直连的跨模型组合
 // 由发送层统一剥离历史 encrypted_content。
 
-// overflowRedirectFanout 注入候选数上限：够 failover 兜底即可，避免 trace 膨胀。
-const overflowRedirectFanout = 4
+// OverflowRedirectCandidates enumerates all ranked route/model candidates. The
+// scheduler applies execution-policy gates before choosing a physical route.
 
 // OverflowRedirectCandidates 返回可承载 inputTokens 的跨协议/跨模型重定向候选。
 // 返回空切片表示无合适替代（调用方沿用容量错误语义）。
@@ -86,14 +86,13 @@ func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind sc
 		tier   QualityTier
 		native bool
 	}
-	// 候选唯一键 = 物理路由 + 模型：同一物理渠道的同一画像只保留一条，
-	// 同一模型在不同物理渠道上各保留一条（物理渠道间可用性/Key 独立，
-	// 按协议+模型去重会丢掉可用渠道，最终可用性由 fanout 上限裁剪）。
+	// Candidate identity stays route + model: another model on the same route
+	// may survive execution-policy checks after a higher-ranked model fails.
 	type candidateKey struct {
 		route scheduler.ChannelRouteKey
 		model string
 	}
-	best := make([]redirectCandidate, 0, overflowRedirectFanout)
+	best := make([]redirectCandidate, 0)
 	seen := make(map[candidateKey]bool)
 	for _, pool := range pools {
 		for _, p := range m.modelProfileStore.ListActiveByChannel(pool.upstream.ChannelUID) {
@@ -163,9 +162,6 @@ func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind sc
 		}
 		return best[i].info.ActualModel < best[j].info.ActualModel
 	})
-	if len(best) > overflowRedirectFanout {
-		best = best[:overflowRedirectFanout]
-	}
 	candidates := make([]scheduler.ChannelInfo, 0, len(best))
 	for rank, c := range best {
 		c.info.Priority = rank // 注入候选按选型名次排优先级

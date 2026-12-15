@@ -450,6 +450,14 @@ func (s *ChannelScheduler) GetFederatedCandidateCount(kind ChannelKind) int {
 	return len(seen)
 }
 
+// GetOverflowRouteCount bounds failover by configured physical LLM routes when
+// overflow redirection may add another execution protocol after an attempt.
+// This is a loop safety bound, not a ranked-candidate admission limit.
+func (s *ChannelScheduler) GetOverflowRouteCount() int {
+	cfg := s.configManager.GetConfig()
+	return len(cfg.Upstream) + len(cfg.ChatUpstream) + len(cfg.ResponsesUpstream) + len(cfg.GeminiUpstream)
+}
+
 // GetFirstActiveChannelIndex 返回当前类型下第一个活跃渠道索引；无活跃渠道时回退到 0；无渠道时返回 -1。
 func (s *ChannelScheduler) GetFirstActiveChannelIndex(kind ChannelKind) int {
 	channels := s.getActiveChannels(kind, "")

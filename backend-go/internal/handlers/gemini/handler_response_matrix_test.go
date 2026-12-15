@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -68,6 +69,45 @@ func performGeminiHandlerRequest(t *testing.T, router *gin.Engine, model string,
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	return w
+}
+
+func TestGeminiOverflowUsesSelectedModelOnWire(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var wirePath string
+	var wireBody map[string]json.RawMessage
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wirePath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&wireBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}]}`))
+	}))
+	defer upstream.Close()
+	cm := setupGeminiTestConfigManager(t, []config.UpstreamConfig{
+		{Name: "tiny", ChannelUID: "ch_tiny", ServiceType: "gemini", Status: "active", BaseURL: upstream.URL, APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1}}},
+		{Name: "large", ChannelUID: "ch_large", ServiceType: "gemini", Status: "active", BaseURL: upstream.URL, APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1}, "selected-big": {ContextWindowTokens: 1_000_000}}},
+	})
+	mm := metrics.NewMetricsManager()
+	rm := metrics.NewMetricsManager()
+	gm := metrics.NewMetricsManager()
+	chm := metrics.NewMetricsManager()
+	im := metrics.NewMetricsManager()
+	t.Cleanup(func() { mm.Stop(); rm.Stop(); gm.Stop(); chm.Stop(); im.Stop() })
+	sch := scheduler.NewChannelScheduler(cm, mm, rm, gm, chm, im, session.NewTraceAffinityManager(), nil)
+	sch.SetOverflowCandidateProvider(func(context.Context, scheduler.ChannelKind, string, int) []scheduler.ChannelInfo {
+		return []scheduler.ChannelInfo{{Route: scheduler.ChannelRouteRef{Kind: "gemini", Index: 1, ChannelUID: "ch_large"}, Index: 1, Name: "large", Status: "active", ActualModel: "selected-big", OverflowRedirect: true}}
+	})
+	router := gin.New()
+	router.POST("/v1beta/models/*modelAction", Handler(&config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1024 * 1024}, cm, sch))
+	got := performGeminiHandlerRequest(t, router, "request", `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+	if got.Code != http.StatusOK || wirePath != "/v1beta/models/selected-big:generateContent" {
+		t.Fatalf("status=%d path=%q body=%s", got.Code, wirePath, got.Body.String())
+	}
+	if _, hasModel := wireBody["model"]; hasModel {
+		t.Fatalf("Gemini model belongs in URL only; unexpected body model: %s", wireBody["model"])
+	}
+	if _, hasContents := wireBody["contents"]; !hasContents {
+		t.Fatalf("Gemini request lost contents: %+v", wireBody)
+	}
 }
 
 func TestGeminiHandler_NonStreamMatrix_AllFourUpstreams(t *testing.T) {

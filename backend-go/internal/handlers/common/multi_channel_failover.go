@@ -151,9 +151,27 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	if (kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindResponses) && c.Param("routePrefix") == "" && c.GetHeader("X-Channel") == "" {
 		maxChannelAttempts = channelScheduler.GetFederatedCandidateCount(kind)
 	}
+	// A later retry can discover overflow routes after capacity learning changes.
+	// Bound the loop by configured physical routes, not the first selection's
+	// (possibly smaller) candidate snapshot; failedRoutes prevents repeats.
+	if (kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindResponses || kind == scheduler.ChannelKindGemini) && c.Param("routePrefix") == "" && c.GetHeader("X-Channel") == "" {
+		if total := channelScheduler.GetOverflowRouteCount(); total > maxChannelAttempts {
+			maxChannelAttempts = total
+		}
+	}
 	var pendingOutcome *pendingRoutingAttempt
 
-	for channelAttempt := 0; channelAttempt < maxChannelAttempts; channelAttempt++ {
+	for channelAttempt := 0; ; channelAttempt++ {
+		// A configuration update may add routes after the request began. Expand
+		// only at the iteration boundary; failedRoutes still bounds repeated sends.
+		if (kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindResponses || kind == scheduler.ChannelKindGemini) && c.Param("routePrefix") == "" && c.GetHeader("X-Channel") == "" {
+			if total := channelScheduler.GetOverflowRouteCount(); total > maxChannelAttempts {
+				maxChannelAttempts = total
+			}
+		}
+		if channelAttempt >= maxChannelAttempts {
+			break
+		}
 		// 检查客户端是否已断开连接
 		select {
 		case <-c.Request.Context().Done():
@@ -200,7 +218,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}
 			break
 		}
-		if channelAttempt == 0 && selection.CandidateCount > 0 {
+		if channelAttempt == 0 && selection.CandidateCount > 0 && selection.CandidateCount > maxChannelAttempts {
 			maxChannelAttempts = selection.CandidateCount
 		}
 

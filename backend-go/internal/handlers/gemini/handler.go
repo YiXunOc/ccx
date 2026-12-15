@@ -190,6 +190,9 @@ func handleMultiChannel(
 					return cfgManager.GetNextGeminiAPIKey(upstream, failedKeys)
 				},
 				func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
+					if selection.OverflowRedirect && selection.ExecutionModel != "" {
+						return buildProviderRequest(c, upstreamCopy, upstreamCopy.BaseURL, apiKey, common.GetEffectiveRequestBody(c, bodyBytes), geminiReq, selection.ExecutionModel, isStream)
+					}
 					return buildProviderRequest(c, upstreamCopy, upstreamCopy.BaseURL, apiKey, bodyBytes, geminiReq, model, isStream)
 				},
 				func(apiKey string) {
@@ -209,6 +212,8 @@ func handleMultiChannel(
 				selection.ChannelIndex,
 				channelScheduler.GetChannelLogStore(scheduler.ChannelKindGemini),
 				common.WithSelectionTrace(selection),
+				common.WithExecutionRoute(selection.Route),
+				common.WithExecutionModel(selection.ExecutionModel),
 			)
 
 			return common.MultiChannelAttemptResult{
