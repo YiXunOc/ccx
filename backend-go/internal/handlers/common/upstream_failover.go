@@ -1149,6 +1149,23 @@ func TryUpstreamWithAllKeys(
 			if resolvedAttemptTarget != nil {
 				applyResolvedEffortToProviderRequest(req, resolvedAttemptTarget, upstreamCopy, executionKind)
 			}
+			// Messages thinking 兼容属于独立扩展；核心仅在最终请求边界调用一次。
+			compatModel, _ := extractActualRequestLogDetails(req)
+			if compatModel == "" {
+				compatModel = attemptModel
+			}
+			compatResult, compatErr := applyMessagesThinkingCompatibility(
+				req, executionKind, compatModel, upstreamCopy,
+				cfgManager.UpstreamModelCapabilitiesSnapshot(), resolvedAttemptTarget,
+			)
+			if compatErr != nil {
+				RequestLogf(c, "[%s-MessagesCompat] 请求与实际模型能力不兼容: code=%s message=%s", apiType, compatErr.Code, compatErr.Message)
+				return false, "", 0, nil, nil, compatErr
+			}
+			if compatResult != nil && compatResult.Changed {
+				*req = *observability.WithConvertedBytes(req, compatResult.Body)
+				RequestLogf(c, "[%s-MessagesCompat] 应用 thinking 适配: model=%s reason=%s", apiType, compatModel, compatResult.Reason)
+			}
 			originalReasoningEffort := extractReasoningEffortForLog(requestBody)
 			actualAttemptModel, actualReasoningEffort := extractActualRequestLogDetails(req)
 			if actualAttemptModel == "" {

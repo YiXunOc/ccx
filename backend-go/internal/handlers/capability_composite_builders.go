@@ -43,15 +43,25 @@ func buildMessagesProbeBody(probeModel string, global map[string]config.Upstream
 		"metadata":   metadata,
 		"max_tokens": capabilityProbeMaxTokens,
 		"stream":     true,
-		"thinking": map[string]interface{}{
-			"type": "disabled",
-		},
 	}
-
-	if effort := capabilityProbeRequiredThinkingEffort(probeModel, firstCapabilityProbeChannel(channel), global); effort != "" {
-		body["thinking"] = map[string]interface{}{"type": "enabled", "effort": effort}
+	// The probe must use the same Messages thinking adapter as production traffic.
+	bodyBytes, _ := json.Marshal(body)
+	resolved := config.ResolveUpstreamCapability(probeModel, firstCapabilityProbeChannel(channel), global)
+	if firstCapabilityProbeChannel(channel) == nil {
+		if effort := capabilityProbeRequiredThinkingEffort(probeModel, nil, global); effort != "" {
+			body["thinking"] = map[string]interface{}{"type": "enabled", "effort": effort}
+		}
+	} else if resolved.Capability.ThinkingMode == "thinking" {
+		body["thinking"] = map[string]interface{}{"type": "enabled", "effort": capabilityProbeRequiredThinkingEffort(probeModel, firstCapabilityProbeChannel(channel), global)}
+	} else if resolved.Capability.ThinkingMode == "extended" {
+		body["thinking"] = map[string]interface{}{"type": "enabled", "budget_tokens": capabilityProbeMaxTokens}
+	} else if resolved.Capability.ThinkingMode == "adaptive" || resolved.Capability.ThinkingMode == "adaptive_only" || resolved.Capability.ThinkingMode == "adaptive_always_on" {
+		body["thinking"] = map[string]interface{}{"type": "adaptive"}
+		if effort := capabilityProbeReasoningEffort(probeModel, firstCapabilityProbeChannel(channel), global); effort != "" {
+			body["output_config"] = map[string]interface{}{"effort": effort}
+		}
 	}
-
+	bodyBytes, _ = json.Marshal(body)
 	if probeModel == capabilityProbeModelClaudeOpus48 || probeModel == capabilityProbeModelClaudeFable5 {
 		body["messages"] = []map[string]string{
 			{"role": "user", "content": "Confirm you are ready."},
@@ -59,9 +69,8 @@ func buildMessagesProbeBody(probeModel string, global map[string]config.Upstream
 			{"role": "system", "content": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
 			{"role": "user", "content": "What are you best at: code generation, creative writing, or math problem solving?"},
 		}
+		bodyBytes, _ = json.Marshal(body)
 	}
-
-	bodyBytes, _ := json.Marshal(body)
 	return bodyBytes
 }
 

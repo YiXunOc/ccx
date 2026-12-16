@@ -3,9 +3,12 @@ package common
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
+	"github.com/BenedictKing/ccx/internal/messagescompat"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/types"
 	"github.com/BenedictKing/ccx/internal/utils"
@@ -847,11 +850,28 @@ func handleModelRoutingError(c *gin.Context, lastFailoverError *FailoverError) b
 	return true
 }
 
-// HandleAllChannelsFailed 处理所有渠道都失败的情况
-// lastFailoverError: 最后一个故障转移错误
+func handleMessagesCompatError(c *gin.Context, err error) bool {
+	var compatErr *messagescompat.Error
+	if !errors.As(err, &compatErr) {
+		return false
+	}
+	c.JSON(http.StatusBadRequest, gin.H{
+		"type": "error",
+		"error": gin.H{
+			"type":    "invalid_request_error",
+			"code":    compatErr.Code,
+			"message": compatErr.Message,
+		},
+	})
+	return true
+}
+
 // lastError: 最后一个错误
 // apiType: API 类型（用于错误消息）
 func HandleAllChannelsFailed(c *gin.Context, lastFailoverError *FailoverError, lastError error, apiType string) {
+	if strings.EqualFold(apiType, "Messages") && handleMessagesCompatError(c, lastError) {
+		return
+	}
 	// 保留明确的模型路由错误语义，其余情况默认返回通用错误
 	if handleModelRoutingError(c, lastFailoverError) {
 		return
@@ -917,6 +937,9 @@ func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCap
 
 // HandleAllKeysFailed 处理所有密钥都失败的情况（单渠道模式）
 func HandleAllKeysFailed(c *gin.Context, lastFailoverError *FailoverError, lastError error, apiType string) {
+	if strings.EqualFold(apiType, "Messages") && handleMessagesCompatError(c, lastError) {
+		return
+	}
 	// 保留明确的模型路由错误语义，其余情况默认返回通用错误
 	if handleModelRoutingError(c, lastFailoverError) {
 		return
