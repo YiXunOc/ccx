@@ -182,6 +182,18 @@ describe('buildStagedManagedKeyConfigs', () => {
     })).toBeNull()
   })
 
+  it('repairs an unrestricted sibling route even when the merged value is unchanged', () => {
+    const divergent = {
+      ...original,
+      protocolRoutes: [
+        { kind: 'messages', index: 0, apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid-1', availableModels: ['alpha'] }] },
+        { kind: 'chat', index: 1, apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid-1', availableModels: [] }] },
+      ],
+    } as unknown as Channel
+    expect(buildStagedManagedKeyConfigs(divergent, {
+      apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid-1', availableModels: ['alpha'] }],
+    })).toEqual([{ key: 'sk-1', keyUid: 'uid-1', credentialUid: undefined, availableModels: ['alpha'] }])
+  })
   it('sends changed multiplier and allow-list on different keys without unrelated fields', () => {
     expect(buildStagedManagedKeyConfigs(original, { apiKeyConfigs: [
       { key: 'sk-1', keyUid: 'uid-1', credentialUid: 'cred-1', groupMultiplier: 2, consumptionPolicy: 'normal' },

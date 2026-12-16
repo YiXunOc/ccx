@@ -127,8 +127,16 @@ export function buildStagedManagedKeyConfigs(
       && !looselyEqual(before?.groupMultiplier ?? null, nextCfg.groupMultiplier ?? null)
     const policyChanged = 'consumptionPolicy' in nextCfg
       && (before?.consumptionPolicy ?? null) !== (nextCfg.consumptionPolicy ?? null)
+    const siblingAllowlistDiverged = original.protocolRoutes?.some(route => {
+      const routeConfig = route.apiKeyConfigs?.find(cfg =>
+        (nextCfg.keyUid && cfg.keyUid === nextCfg.keyUid)
+        || (nextCfg.credentialUid && cfg.credentialUid === nextCfg.credentialUid)
+        || (nextCfg.key && cfg.key === nextCfg.key),
+      )
+      return !stringListsEqual(routeConfig?.availableModels ?? [], nextCfg.availableModels)
+    }) ?? false
     const availableModelsChanged = Array.isArray(nextCfg.availableModels)
-      && !stringListsEqual(before?.availableModels ?? [], nextCfg.availableModels)
+      && (!stringListsEqual(before?.availableModels ?? [], nextCfg.availableModels) || siblingAllowlistDiverged)
     if (!multiplierChanged && !policyChanged && !availableModelsChanged) continue
     staged.push({
       key: nextCfg.key,

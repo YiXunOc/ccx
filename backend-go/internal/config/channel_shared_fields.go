@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+type logicalRouteRef struct {
+	route *UpstreamConfig
+}
+
 // sharedChannelUpdate 返回本次更新中属于逻辑渠道的共享字段。
 // 协议级字段（serviceType/baseURL/model 能力/routePrefix/status/priority 等）不进入这里，
 // 避免把不同协议的适配配置强行覆盖到兄弟路由。新增渠道字段时必须先在这里归类。
@@ -95,16 +99,13 @@ func convergeSharedChannelFields(cfg *Config) bool {
 	if cfg == nil {
 		return false
 	}
-	type routeRef struct {
-		route *UpstreamConfig
-	}
-	groups := make(map[string][]routeRef)
+	groups := make(map[string][]logicalRouteRef)
 	for _, kind := range orderedChannelKinds() {
 		slice := ChannelKindRegistry[kind].SliceRef(cfg)
 		for i := range *slice {
 			uid := strings.TrimSpace((*slice)[i].LogicalChannelUID)
 			if uid != "" {
-				groups[uid] = append(groups[uid], routeRef{route: &(*slice)[i]})
+				groups[uid] = append(groups[uid], logicalRouteRef{route: &(*slice)[i]})
 			}
 		}
 	}
@@ -148,11 +149,48 @@ func convergeSharedChannelFields(cfg *Config) bool {
 				changed = true
 			}
 		}
+		if convergeLogicalKeyAvailableModels(routes) {
+			changed = true
+		}
 	}
 	return changed
 }
 
-// clearNilSharedChannelFields 把加载期共享设置中的 nil 投影为物理路由的清除操作。
+func convergeLogicalKeyAvailableModels(routes []logicalRouteRef) bool {
+	if len(routes) < 2 {
+		return false
+	}
+	primary := routes[0].route
+	if primary == nil {
+		return false
+	}
+	changed := false
+	for _, sourceCfg := range NormalizeAPIKeyConfigsForView(*primary) {
+		if sourceCfg.AvailableModels == nil || strings.TrimSpace(sourceCfg.Key) == "" {
+			continue
+		}
+		for _, sibling := range routes[1:] {
+			if !containsAPIKey(sibling.route.APIKeys, sourceCfg.Key) {
+				continue
+			}
+			target := findExistingAPIKeyConfig(sibling.route.APIKeyConfigs, sourceCfg)
+			if target == nil {
+				sibling.route.APIKeyConfigs = append(sibling.route.APIKeyConfigs, APIKeyConfig{
+					Key: sourceCfg.Key, KeyUID: sourceCfg.KeyUID, CredentialUID: sourceCfg.CredentialUID,
+					AvailableModels: append([]string(nil), sourceCfg.AvailableModels...),
+				})
+				changed = true
+				continue
+			}
+			if !reflect.DeepEqual(target.AvailableModels, sourceCfg.AvailableModels) {
+				target.AvailableModels = append([]string(nil), sourceCfg.AvailableModels...)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 // UpstreamUpdate 的 nil 通常表示“保持不变”，因此不能直接依赖 applyUpstreamUpdateFields
 // 清除可选字段；这里仅由加载期收敛/Settings 投影调用，不改变普通部分更新的语义。
 func clearNilSharedChannelFields(route *UpstreamConfig, update UpstreamUpdate) {

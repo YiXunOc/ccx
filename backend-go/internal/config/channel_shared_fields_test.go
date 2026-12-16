@@ -16,6 +16,18 @@ func TestConvergeMappingDoesNotCrossStaleLogicalUIDAcrossSites(t *testing.T) {
 	}
 }
 
+func TestLegacySiblingAvailableModelsSurviveEmptySiblingOnLoad(t *testing.T) {
+	cfg := Config{
+		Upstream:     []UpstreamConfig{{ChannelUID: "m", LogicalChannelUID: "lc", APIKeys: []string{"key"}, APIKeyConfigs: []APIKeyConfig{{Key: "key", AvailableModels: []string{"gpt-a"}}}}},
+		ChatUpstream: []UpstreamConfig{{ChannelUID: "c", LogicalChannelUID: "lc", APIKeys: []string{"key"}, APIKeyConfigs: []APIKeyConfig{{Key: "key"}}}},
+	}
+	if !convergeSharedChannelFields(&cfg) {
+		t.Fatal("expected available models to converge")
+	}
+	if got := cfg.ChatUpstream[0].APIKeyConfigs[0].AvailableModels; len(got) != 1 || got[0] != "gpt-a" {
+		t.Fatalf("available models lost on sibling route: %+v", got)
+	}
+}
 func TestModelMappingUpdateDoesNotTouchOtherLogicalGroup(t *testing.T) {
 	cm := &ConfigManager{configFile: filepath.Join(t.TempDir(), "config.json"), config: Config{
 		Upstream: []UpstreamConfig{{ChannelUID: "m", LogicalChannelUID: "lc", BaseURL: "https://one.example.com", ServiceType: "claude"}},

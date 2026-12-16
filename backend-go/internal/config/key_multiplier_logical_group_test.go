@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -102,6 +103,48 @@ func TestKeyMultiplierUpdateSyncsAcrossLogicalGroupRoutes(t *testing.T) {
 	}
 	if siblingSk2.GroupMultiplier == nil || *siblingSk2.GroupMultiplier != 0.5 {
 		t.Fatalf("expected sibling route multiplier synced to 0.5, got %+v", siblingSk2)
+	}
+}
+
+// Key 白名单更新必须同步到同一逻辑渠道的兄弟路由，但不能覆盖兄弟路由的其他 Key 配置。
+func TestKeyAvailableModelsUpdateSyncsAcrossLogicalGroupRoutes(t *testing.T) {
+	cm := &ConfigManager{config: Config{
+		ChatUpstream: []UpstreamConfig{{
+			ChannelUID: "ch_chat", LogicalChannelUID: "lc_site", APIKeys: []string{"sk-1", "sk-2"},
+			APIKeyConfigs: []APIKeyConfig{
+				{Key: "sk-1", KeyUID: "kid-1", AvailableModels: []string{"gpt-a", "gpt-b"}},
+				{Key: "sk-2", KeyUID: "kid-2", AvailableModels: []string{"other"}},
+			},
+		}},
+		ResponsesUpstream: []UpstreamConfig{{
+			ChannelUID: "ch_resp", LogicalChannelUID: "lc_site", APIKeys: []string{"sk-1", "sk-2"},
+			APIKeyConfigs: []APIKeyConfig{
+				{Key: "sk-1", KeyUID: "kid-1"},
+				{Key: "sk-2", KeyUID: "kid-2", AvailableModels: []string{"other"}},
+			},
+		}},
+	}}
+
+	upstream := &cm.config.ChatUpstream[0]
+	cm.syncKeyMultiplierAcrossLogicalGroupLocked(upstream, []APIKeyConfig{
+		{Key: "sk-1", KeyUID: "kid-1", AvailableModels: []string{"gpt-a", "gpt-b"}},
+	})
+
+	got := cm.config.ResponsesUpstream[0].APIKeyConfigs
+	var siblingSk1, siblingSk2 *APIKeyConfig
+	for i := range got {
+		switch got[i].Key {
+		case "sk-1":
+			siblingSk1 = &got[i]
+		case "sk-2":
+			siblingSk2 = &got[i]
+		}
+	}
+	if siblingSk1 == nil || !reflect.DeepEqual(siblingSk1.AvailableModels, []string{"gpt-a", "gpt-b"}) {
+		t.Fatalf("expected sibling sk-1 allowlist synced, got %+v", siblingSk1)
+	}
+	if siblingSk2 == nil || !reflect.DeepEqual(siblingSk2.AvailableModels, []string{"other"}) {
+		t.Fatalf("sibling sk-2 config must remain unchanged, got %+v", siblingSk2)
 	}
 }
 

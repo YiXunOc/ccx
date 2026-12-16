@@ -852,9 +852,8 @@ func (cm *ConfigManager) syncKeyMultiplierAcrossLogicalGroupLocked(upstream *Ups
 		if source == nil {
 			continue
 		}
-		// new_api 倍率由订阅同步服务逐路由写入（连同 SourceSubscriptionUID/TokenID 身份字段），
-		// 渠道编辑不做跨协议扩散，避免制造「source=new_api 但缺订阅身份」的失联态。
-		if strings.EqualFold(strings.TrimSpace(source.MultiplierSource), "new_api") {
+		// new_api 倍率由订阅同步服务逐路由写入；但本地 Key 白名单仍需跨协议同步。
+		if strings.EqualFold(strings.TrimSpace(source.MultiplierSource), "new_api") && source.AvailableModels == nil {
 			continue
 		}
 		patches = append(patches, *source)
@@ -871,6 +870,15 @@ func (cm *ConfigManager) syncKeyMultiplierAcrossLogicalGroupLocked(upstream *Ups
 			for _, patch := range patches {
 				target := findExistingAPIKeyConfig(sibling.APIKeyConfigs, patch)
 				if target == nil {
+					if patch.AvailableModels == nil || !containsAPIKey(sibling.APIKeys, patch.Key) {
+						continue
+					}
+					sibling.APIKeyConfigs = append(sibling.APIKeyConfigs, APIKeyConfig{
+						Key:             patch.Key,
+						KeyUID:          patch.KeyUID,
+						CredentialUID:   patch.CredentialUID,
+						AvailableModels: append([]string(nil), patch.AvailableModels...),
+					})
 					continue
 				}
 				copyKeyMultiplierFields(target, patch)
@@ -885,6 +893,16 @@ func (cm *ConfigManager) syncKeyMultiplierAcrossLogicalGroupLocked(upstream *Ups
 	sync(cm.config.VectorsUpstream)
 }
 
+func containsAPIKey(keys []string, target string) bool {
+	target = strings.TrimSpace(target)
+	for _, key := range keys {
+		if strings.TrimSpace(key) == target {
+			return true
+		}
+	}
+	return false
+}
+
 // copyKeyMultiplierFields 复制 Key 级倍率语义字段（值拷贝，指针字段重新分配）。
 func copyKeyMultiplierFields(dst *APIKeyConfig, src APIKeyConfig) {
 	dst.GroupMultiplier = cloneFloat64Value(src.GroupMultiplier)
@@ -894,6 +912,11 @@ func copyKeyMultiplierFields(dst *APIKeyConfig, src APIKeyConfig) {
 	dst.MultiplierSyncError = src.MultiplierSyncError
 	dst.MultiplierUpdatedAt = cloneTimeValue(src.MultiplierUpdatedAt)
 	dst.MultiplierExpiresAt = cloneTimeValue(src.MultiplierExpiresAt)
+	if src.AvailableModels != nil {
+		dst.AvailableModels = append([]string(nil), src.AvailableModels...)
+	} else {
+		dst.AvailableModels = nil
+	}
 }
 
 func cloneFloat64Value(v *float64) *float64 {
