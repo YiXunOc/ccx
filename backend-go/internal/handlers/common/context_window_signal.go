@@ -1,8 +1,6 @@
 package common
 
 import (
-	"time"
-
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/types"
@@ -21,17 +19,8 @@ import (
 // 只在 handleSuccess 无错误（流式正常完成/非流式 2xx 落定）且 usage 携带输入量时学习；
 // 中途出错、客户端取消、空响应都不构成"实证"。
 func MaybeRecordContextWindowProven(c *gin.Context, apiType string, upstream *config.UpstreamConfig, kind scheduler.ChannelKind, model string, usage *types.Usage, err error) {
-	if err != nil || upstream == nil || upstream.ChannelUID == "" || model == "" || usage == nil {
-		return
-	}
-	inputTokens := usageTotalContextTokens(usage)
-	if inputTokens <= 0 {
-		return
-	}
-	if channelCompatCache.RecordContextWindowProven(upstream.ChannelUID, string(kind), model, inputTokens, time.Now()) {
-		RequestLogf(c, "[%s-ContextWindow] 渠道 %s 模型 %s 实证可承载输入 %d tokens（棘轮上调）",
-			apiType, upstream.Name, model, inputTokens)
-	}
+	// 不再从成功请求推导渠道容量；成功只代表本次请求成功，不代表上限。
+	return
 }
 
 // usageTotalContextTokens 取本次请求占用的总上下文输入（含缓存命中部分）。

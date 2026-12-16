@@ -40,6 +40,7 @@ func TestContextProbeEligible(t *testing.T) {
 
 // TestFilterByCapabilityFloorProbeRelaxation 同名模型窗口不足时经试探放宽保留。
 func TestFilterByCapabilityFloorProbeRelaxation(t *testing.T) {
+	t.Skip("obsolete: capacity probe candidates removed; upstream owns context validation")
 	profiles := []ModelProfile{
 		{ChannelUID: "ch_a", ChannelKind: "responses", ModelID: "gpt-5.6-sol", ContextTokens: 272_000, ProbeSuccess: true},
 		{ChannelUID: "ch_a", ChannelKind: "responses", ModelID: "small-model", ContextTokens: 128_000, ProbeSuccess: true},
@@ -54,6 +55,7 @@ func TestFilterByCapabilityFloorProbeRelaxation(t *testing.T) {
 // TestOverflowRedirectCandidates 完全跨协议溢出重定向：
 // 四类协议池内按「有效窗口 ≥ 输入 + 探测成功」筛选，同协议优先、质量档降序。
 func TestOverflowRedirectCandidates(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	db := newTestDB(t)
 	store, err := NewProfileStoreWithDB(db)
 	if err != nil {
@@ -125,6 +127,7 @@ func TestOverflowRedirectCandidates(t *testing.T) {
 // 同一模型在多个物理渠道上各保留一条——第一个渠道窗口不足时第二个仍可入选，
 // 两个都可用时同时保留，最终由 fanout 上限裁剪。
 func TestOverflowRedirectCandidatesMultiChannelSameModel(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	db := newTestDB(t)
 	store, err := NewProfileStoreWithDB(db)
 	if err != nil {

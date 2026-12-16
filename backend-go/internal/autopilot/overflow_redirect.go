@@ -109,10 +109,7 @@ func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind sc
 			if p.ChannelKind != string(pool.kind) {
 				continue
 			}
-			window := effectiveContextWindow(p.ChannelUID, p.ChannelKind, p.ModelID, p.ContextTokens)
-			if window < inputTokens {
-				continue
-			}
+			// 容量由真实上游请求判断；溢出重定向候选不使用本地窗口画像过滤。
 			route := scheduler.ChannelRouteRef{Kind: string(pool.kind), Index: pool.index, ChannelUID: pool.upstream.ChannelUID}
 			key := candidateKey{route: route.Key(), model: p.ModelID}
 			if seen[key] {

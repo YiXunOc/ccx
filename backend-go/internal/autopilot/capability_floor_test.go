@@ -49,35 +49,10 @@ func TestCapabilityFloorReasons(t *testing.T) {
 			wantLen:  1,
 			wantMsgs: []string{"推理能力不满足"},
 		},
-		// -- 上下文窗口 --
+		// -- 上下文窗口不参与候选硬过滤 --
 		{
-			name:    "ContextNeed=0 -> 跳过上下文检查",
-			caps:    CandidateCapabilities{ContextWindowTokens: 1000},
-			profile: &RequestProfile{ContextNeed: 0},
-			wantLen: 0,
-		},
-		{
-			name:    "caps.ContextWindowTokens=0(未知) -> 跳过上下文检查",
-			caps:    CandidateCapabilities{ContextWindowTokens: 0},
-			profile: &RequestProfile{ContextNeed: 100000},
-			wantLen: 0,
-		},
-		{
-			name:    "上下文窗口刚好满足(相等) -> 通过",
-			caps:    CandidateCapabilities{ContextWindowTokens: 100000},
-			profile: &RequestProfile{ContextNeed: 100000},
-			wantLen: 0,
-		},
-		{
-			name:     "上下文窗口不足 -> 不满足",
-			caps:     CandidateCapabilities{ContextWindowTokens: 50000},
-			profile:  &RequestProfile{ContextNeed: 100000},
-			wantLen:  1,
-			wantMsgs: []string{"上下文窗口不满足"},
-		},
-		{
-			name:    "上下文窗口充足 -> 通过",
-			caps:    CandidateCapabilities{ContextWindowTokens: 200000},
+			name:    "上下文窗口不足仍通过（由上游判断）",
+			caps:    CandidateCapabilities{ContextWindowTokens: 50000},
 			profile: &RequestProfile{ContextNeed: 100000},
 			wantLen: 0,
 		},
@@ -94,8 +69,8 @@ func TestCapabilityFloorReasons(t *testing.T) {
 				ReasoningNeed: true,
 				ContextNeed:   128000,
 			},
-			wantLen:  3,
-			wantMsgs: []string{"工具调用能力不满足", "推理能力不满足", "上下文窗口不满足"},
+			wantLen:  2,
+			wantMsgs: []string{"工具调用能力不满足", "推理能力不满足"},
 		},
 		{
 			name: "工具+推理两项不满足",
@@ -113,7 +88,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 			wantMsgs: []string{"工具调用能力不满足", "推理能力不满足"},
 		},
 		{
-			name: "部分满足(推理通过,工具+上下文不满足) -> 两条 reason",
+			name: "工具+推理两项不满足",
 			caps: CandidateCapabilities{
 				SupportsToolCalls:   false,
 				SupportsReasoning:   true,
@@ -124,8 +99,8 @@ func TestCapabilityFloorReasons(t *testing.T) {
 				ReasoningNeed: true,
 				ContextNeed:   100000,
 			},
-			wantLen:  2,
-			wantMsgs: []string{"工具调用能力不满足", "上下文窗口不满足"},
+			wantLen:  1,
+			wantMsgs: []string{"工具调用能力不满足"},
 		},
 	}
 

@@ -1389,154 +1389,15 @@ func (s *ChannelScheduler) resolveContextWindow(channelUID string, kind ChannelK
 }
 
 func (s *ChannelScheduler) filterChannelsByContext(activeChannels []ChannelInfo, kind ChannelKind, model string, requirement *ContextRequirement, trace *SelectionTrace) ([]ChannelInfo, error) {
-	if requirement == nil {
-		return activeChannels, nil
-	}
-	cfg := s.configManager.GetConfig()
-	if !cfg.ContextRouting.IsContextRoutingEnabled() {
-		return activeChannels, nil
-	}
-	channelRequiredWindow := requirement.effectiveWindowTokens()
-	if channelRequiredWindow <= 0 && !requirement.needsOutputValidation() {
-		return activeChannels, nil
-	}
-
-	unknownSafeWindow := cfg.ContextRouting.EffectiveUnknownSafeWindowTokens()
-	filtered := make([]ChannelInfo, 0, len(activeChannels))
-	outputFallback := make([]ChannelInfo, 0)
-	// probeFallback 是窗口不足但仍可试探的同模型候选（最低优先级）：
-	// 注册表/学习窗口可能滞后于渠道渐进扩容（200K→272K→372K→1M），
-	// 发一次要么成功实证棘轮上调、渠道回归正常档，要么 400 学习收紧 + failover。
-	// 仿 outputFallback 先例。准入条件：无实测收紧矛盾（declared）且输入在
-	// 注册表分段阶梯覆盖范围内（含试探档上限）。
-	probeFallback := make([]ChannelInfo, 0)
-	skipped := make([]string, 0)
-	maxKnownWindow := 0
-	appendCandidate := func(ch ChannelInfo, outputOverflow bool) {
-		if outputOverflow {
-			outputFallback = append(outputFallback, ch)
-			return
-		}
-		filtered = append(filtered, ch)
-	}
-
-	for _, ch := range activeChannels {
-		route := normalizedChannelRoute(ch, kind)
-		executionKind := ChannelKind(route.Kind)
-		upstream := s.getUpstreamByRoute(route)
-		prefix := kindSchedulerLogPrefix(executionKind)
-		if upstream == nil {
-			trace.skipChannel(ch, "context_filter", "missing_upstream", "")
-			continue
-		}
-		actualModel := model
-		if ch.ActualModel != "" {
-			actualModel = ch.ActualModel
-		}
-		resolved := config.ResolveUpstreamCapability(actualModel, upstream, cfg.UpstreamModelCapabilities)
-		capability := resolved.Capability
-		// 有效窗口 = 注册表声明 × 学习证据合成（成功实证放宽棘轮 / models API 声明 /
-		// 实测 400 收紧）。注入点为 nil 或无证据时等于注册表声明（原行为）。
-		window, declaredWindow := s.resolveContextWindow(upstream.ChannelUID, executionKind, resolved.ActualModel, capability.ContextWindowTokens)
-		if window > maxKnownWindow {
-			maxKnownWindow = window
-		}
-		outputOverflow := requirement.ExplicitOutputMax && capability.MaxOutputTokens > 0 && requirement.OutputTokens > capability.MaxOutputTokens
-		if outputOverflow {
-			log.Printf("[%s-ContextFilter] 渠道 [%d] %s: 显式输出上限 %d 超过实际模型 %q 最大输出 %d，将作为可 clamp 的低优先级候选",
-				prefix, ch.Index, ch.Name, requirement.OutputTokens, resolved.ActualModel, capability.MaxOutputTokens)
-		}
-		if requirement.SkipWindowValidation {
-			appendCandidate(ch, outputOverflow)
-			continue
-		}
-		if window > 0 {
-			if channelRequiredWindow > 0 && channelRequiredWindow > window {
-				// 试探准入：无实测收紧矛盾 + 注册表分段阶梯（含试探档）覆盖请求。
-				// ceiling 取 max(阶梯末位, 有效窗口)：学习实证已超过注册表声明时，
-				// 允许在其之上再探一步。
-				ceiling := capability.MaxKnownWindowTokens()
-				if window > ceiling {
-					ceiling = window
-				}
-				if declaredWindow <= 0 && channelRequiredWindow <= ceiling {
-					trace.skipChannel(ch, "context_filter", "context_probe_candidate", fmt.Sprintf("actual=%s input=%d window=%d ceiling=%d", resolved.ActualModel, channelRequiredWindow, window, ceiling))
-					probeFallback = append(probeFallback, ch)
-					continue
-				}
-				reason := fmt.Sprintf("[%s:%d]%s actual=%s input=%d>%d totalBudget=%d", route.Kind, ch.Index, ch.Name, resolved.ActualModel, channelRequiredWindow, window, requirement.RequiredTokens)
-				skipped = append(skipped, reason)
-				trace.skipChannel(ch, "context_filter", "context_window_exceeded", fmt.Sprintf("actual=%s input=%d window=%d totalBudget=%d", resolved.ActualModel, channelRequiredWindow, window, requirement.RequiredTokens))
-				continue
-			}
-			appendCandidate(ch, outputOverflow)
-			continue
-		}
-		if channelRequiredWindow <= 0 || upstream.AllowUnknownContext || channelRequiredWindow <= unknownSafeWindow {
-			appendCandidate(ch, outputOverflow)
-			continue
-		}
-		skipped = append(skipped, fmt.Sprintf("[%s:%d]%s actual=%s unknown input=%d totalBudget=%d", route.Kind, ch.Index, ch.Name, resolved.ActualModel, channelRequiredWindow, requirement.RequiredTokens))
-		trace.skipChannel(ch, "context_filter", "unknown_context_window", fmt.Sprintf("actual=%s input=%d safeWindow=%d totalBudget=%d", resolved.ActualModel, channelRequiredWindow, unknownSafeWindow, requirement.RequiredTokens))
-	}
-	if len(filtered) == 0 && len(outputFallback) > 0 {
-		return outputFallback, nil
-	}
-	filtered = append(filtered, outputFallback...)
-	if len(filtered) == 0 && len(probeFallback) > 0 {
-		log.Printf("[ContextFilter] 无窗口充分候选，保留 %d 个试探候选（注册表/学习窗口可能滞后于渠道扩容）", len(probeFallback))
-		return probeFallback, nil
-	}
-	if len(filtered) == 0 {
-		// 上下文容量不足是请求属性而非渠道故障：用类型化错误承载，
-		// 让响应层能返回 400 context_length_exceeded 而非 503，
-		// 客户端（Codex）才能识别并触发压缩而不是无限重试。
-		return nil, &ContextCapacityError{
-			InputTokens:    channelRequiredWindow,
-			TotalBudget:    requirement.RequiredTokens,
-			MaxKnownWindow: maxKnownWindow,
-			Detail:         strings.Join(skipped, "; "),
-		}
-	}
-	return filtered, nil
+	// 上下文容量由真实上游请求判断；调度层不使用本地窗口画像提前排除渠道。
+	// requirement 仍由调用方构建并记录，用于观测与上游错误关联。
+	return activeChannels, nil
 }
 
 // ValidateUpstreamContext 校验单个渠道是否满足当前上下文需求。
 func (s *ChannelScheduler) ValidateUpstreamContext(kind ChannelKind, model string, upstream *config.UpstreamConfig, requirement *ContextRequirement) error {
-	if upstream == nil || requirement == nil {
-		return nil
-	}
-	cfg := s.configManager.GetConfig()
-	if !cfg.ContextRouting.IsContextRoutingEnabled() {
-		return nil
-	}
-
-	resolved := config.ResolveUpstreamCapability(model, upstream, cfg.UpstreamModelCapabilities)
-	capability := resolved.Capability
-	if requirement.ExplicitOutputMax && capability.MaxOutputTokens > 0 && requirement.OutputTokens > capability.MaxOutputTokens {
-		log.Printf("[%s-ContextFilter] 渠道 %q 的实际模型 %q 最大输出为 %d tokens，低于请求的 %d tokens，后续发送前将下调到模型上限",
-			kindSchedulerLogPrefix(kind), upstream.Name, resolved.ActualModel, capability.MaxOutputTokens, requirement.OutputTokens)
-	}
-	if requirement.SkipWindowValidation {
-		return nil
-	}
-	channelRequiredWindow := requirement.effectiveWindowTokens()
-	if channelRequiredWindow <= 0 {
-		return nil
-	}
-	window, _ := s.resolveContextWindow(upstream.ChannelUID, kind, resolved.ActualModel, capability.ContextWindowTokens)
-	if window > 0 {
-		if channelRequiredWindow > window {
-			return fmt.Errorf("渠道 %q 的实际模型 %q 上下文窗口为 %d tokens，低于当前请求输入估算 %d tokens",
-				upstream.Name, resolved.ActualModel, window, channelRequiredWindow)
-		}
-		return nil
-	}
-	if upstream.AllowUnknownContext || channelRequiredWindow <= cfg.ContextRouting.EffectiveUnknownSafeWindowTokens() {
-		return nil
-	}
-	return fmt.Errorf("渠道 %q 的实际模型 %q 上下文能力未知，当前请求输入估算 %d tokens 超过未知安全窗口 %d tokens",
-		upstream.Name, resolved.ActualModel, channelRequiredWindow, cfg.ContextRouting.EffectiveUnknownSafeWindowTokens())
+	// 上下文容量由真实上游请求判断；单渠道路径也不在发送前本地拒绝。
+	return nil
 }
 
 func applyManualOverrideOrder(activeChannels []ChannelInfo, sequence []conversation.ChannelEntry, kind ChannelKind) []ChannelInfo {

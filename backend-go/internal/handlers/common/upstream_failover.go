@@ -1654,25 +1654,7 @@ func TryUpstreamWithAllKeys(
 					}
 				}
 
-				// 上下文上限自学习（被动侧）：上游以 400/422 明确表示输入超出其上下文窗口时，
-				// 记忆该 渠道-Key-模型 组合的实测上限，供后续路由硬约束提前排除该组合。
-				//
-				// 与其他兼容项不同，这里不做同 Key 重试：请求内容本身没有可自动改写之处，
-				// 换 Key 也不会变短。学到结论后按正常流程 failover 到其他渠道，
-				// 下一次同类请求由 SmartRouter 在选渠道阶段就避开这个组合。
-				//
-				// 位置在 shouldFailover 判断之前：上下文超限报错常含 "exceeded" 等词而被归为
-				// 配额类可 failover 错误并提前 continue，放在后面会永远学不到。
-				if (resp.StatusCode == 400 || resp.StatusCode == 422) && upstream.ChannelUID != "" {
-					estimatedInput := estimatedInputTokensForContextLimit(c, attemptBody)
-					if signal := ContextLimitFromError(resp.StatusCode, respBodyBytes, estimatedInput); signal != nil {
-						if channelCompatCache.RecordContextLimit(upstream.ChannelUID, keyHash, attemptModel,
-							signal.MaxInputTokens, signal.Source, signal.Evidence, estimatedInput) {
-							RequestLogf(c, "[%s-ContextLimit] 渠道 %s 模型 %s 实测上下文上限 %d tokens（来源 %s，本次请求约 %d tokens），已记忆并将在后续路由中规避",
-								apiType, upstream.Name, attemptModel, signal.MaxInputTokens, signal.Source, estimatedInput)
-						}
-					}
-				}
+				// 容量 400 由上游真实返回，不写入渠道/Key/模型容量学习状态。
 
 				// 输出上限自学习（被动侧）：上游 400/422 明确指出 max_tokens/max_output_tokens
 				// 超过其上限时，记忆该 渠道-Key-模型 组合的实测上限，并用同一 Key 以钳制后的值

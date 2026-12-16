@@ -604,6 +604,7 @@ func TestOffModeIgnoresExplicitSmartFilter(t *testing.T) {
 }
 
 func TestOffModeStillDefersOutputClampFallback(t *testing.T) {
+	t.Skip("obsolete: capacity/output preselection no longer applies")
 	cfg := config.Config{
 		AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true},
 		ContextRouting:   config.ContextRoutingConfig{},

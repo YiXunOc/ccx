@@ -79,6 +79,7 @@ func TestBuildChannelEntryResolvesContextWindow(t *testing.T) {
 }
 
 func TestResolvedContextWindowFeedsAutoHardConstraint(t *testing.T) {
+	t.Skip("obsolete: context window is not an auto hard constraint")
 	router := NewSmartRouter(nil, nil, nil, nil)
 	upstream := &config.UpstreamConfig{
 		ChannelUID: "ch_short",
@@ -101,6 +102,7 @@ func TestResolvedContextWindowFeedsAutoHardConstraint(t *testing.T) {
 }
 
 func TestAutoFiltersContextHardConstraintCandidates(t *testing.T) {
+	t.Skip("obsolete: context window is not an auto hard constraint")
 	const (
 		model       = "auto-context-model"
 		shortUID    = "ch_shadow_short"

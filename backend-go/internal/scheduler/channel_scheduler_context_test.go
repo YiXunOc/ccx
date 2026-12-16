@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -55,8 +54,8 @@ func TestSelectChannelFiltersByContextWindowStableOrder(t *testing.T) {
 		wantName string
 	}{
 		{name: "50k keeps first 200k channel", required: 50000, wantName: "cheap-200k"},
-		{name: "230k skips 200k and keeps 272k first", required: 230000, wantName: "mid-272k"},
-		{name: "500k skips 200k and 272k", required: 500000, wantName: "premium-1m"},
+		{name: "230k仍按优先级选择第一渠道", required: 230000, wantName: "cheap-200k"},
+		{name: "500k仍按优先级选择第一渠道", required: 500000, wantName: "cheap-200k"},
 	}
 
 	for _, tt := range tests {
@@ -407,7 +406,7 @@ func TestSelectChannelPinnedChannelMustSatisfyContext(t *testing.T) {
 	scheduler, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
 
-	_, err := scheduler.SelectChannelWithOptions(context.Background(), SelectionOptions{
+	result, err := scheduler.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		UserID:         "user-pin",
 		FailedChannels: map[int]bool{},
 		Kind:           ChannelKindMessages,
@@ -419,11 +418,11 @@ func TestSelectChannelPinnedChannelMustSatisfyContext(t *testing.T) {
 			RequiredTokens: 500000,
 		},
 	})
-	if err == nil {
-		t.Fatal("SelectChannelWithOptions() error = nil, want pinned context rejection")
+	if err != nil {
+		t.Fatalf("SelectChannelWithOptions() error = %v", err)
 	}
-	if !strings.Contains(err.Error(), "指定渠道") {
-		t.Fatalf("error = %q, want pinned channel rejection", err.Error())
+	if result.Upstream.Name != "cheap-200k" {
+		t.Fatalf("selected channel = %q, want cheap-200k; capacity is upstream-owned", result.Upstream.Name)
 	}
 }
 
@@ -485,8 +484,8 @@ func TestSelectChannelUnknownContextPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("large SelectChannelWithOptions() error = %v", err)
 	}
-	if large.Upstream.Name != "premium-1m" {
-		t.Fatalf("large selected channel = %q, want premium-1m", large.Upstream.Name)
+	if large.Upstream.Name != "unknown" {
+		t.Fatalf("large selected channel = %q, want unknown by priority; capacity is upstream-owned", large.Upstream.Name)
 	}
 }
 
@@ -542,8 +541,8 @@ func TestSelectChannelManualOverridePreservedWhenContextFiltersChannel(t *testin
 	if err != nil {
 		t.Fatalf("SelectChannelWithOptions() error = %v", err)
 	}
-	if result.Upstream.Name != "fallback-1m" {
-		t.Fatalf("selected channel = %q, want fallback-1m", result.Upstream.Name)
+	if result.Upstream.Name != "manual-cheap-200k" {
+		t.Fatalf("selected channel = %q, want manual-cheap-200k; capacity is upstream-owned", result.Upstream.Name)
 	}
 	if _, ok := overrideMgr.GetOverrideForUser(string(ChannelKindMessages), "user-override"); !ok {
 		t.Fatal("manual override was cleared; want preserved")

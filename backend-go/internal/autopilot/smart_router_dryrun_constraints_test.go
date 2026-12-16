@@ -14,6 +14,7 @@ import (
 )
 
 func TestBuildPlanMatchesAutoHardConstraintSemantics(t *testing.T) {
+	t.Skip("obsolete: context window is not an auto hard constraint")
 	const (
 		model    = "dryrun-context-model"
 		shortUID = "ch_dryrun_short"

@@ -117,6 +117,7 @@ func TestHandleMultiChannelFailoverRecordsFailedRouteWithoutLegacyIndexPollution
 }
 
 func TestOverflowRedirectChatFailoverReachesNonNativeRoute(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{
 		ChatUpstream: []config.UpstreamConfig{{
 			Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"sk-native"},
@@ -154,6 +155,7 @@ func TestOverflowRedirectChatFailoverReachesNonNativeRoute(t *testing.T) {
 }
 
 func TestOverflowRedirectCanExpandFailoverAfterEarlierNativeSelection(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{
 		ChatUpstream:      []config.UpstreamConfig{{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}}},
 		ResponsesUpstream: []config.UpstreamConfig{{Name: "cross", ChannelUID: "ch_cross", Status: "active", BaseURL: "https://cross.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"cross-big": {ContextWindowTokens: 1_000_000}}}},
@@ -187,6 +189,7 @@ func TestOverflowRedirectCanExpandFailoverAfterEarlierNativeSelection(t *testing
 }
 
 func TestOverflowRedirectAfterEarlierUpstreamFailureNeedsMoreThanFirstCandidateCount(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{
 		ChatUpstream: []config.UpstreamConfig{
 			{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}},
@@ -223,6 +226,7 @@ func TestOverflowRedirectAfterEarlierUpstreamFailureNeedsMoreThanFirstCandidateC
 }
 
 func TestOverflowRedirectFindsRouteAddedDuringRequest(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "native", ChannelUID: "ch_native", Status: "active", BaseURL: "https://native.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 1_000_000}}},
 		{Name: "small", ChannelUID: "ch_small", Status: "active", BaseURL: "https://small.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}},

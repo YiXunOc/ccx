@@ -11,6 +11,7 @@ import (
 // 窗口不足但注册表分段阶梯可覆盖的同模型候选保留为试探候选，
 // 已被实测收紧上限判死的组合不得试探，超出试探档上限的组合直接判死。
 func TestFilterChannelsByContextProbeFallback(t *testing.T) {
+	t.Skip("obsolete: capacity probe candidates removed; upstream owns context validation")
 	cfg := config.Config{
 		ResponsesUpstream: []config.UpstreamConfig{
 			{
@@ -112,6 +113,7 @@ func TestResolveContextWindowFallbackNilResolver(t *testing.T) {
 }
 
 func TestOverflowRedirectCountsDistinctExecutableRoutes(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "tiny", Status: "active", ChannelUID: "ch_tiny", BaseURL: "https://tiny.example.com", APIKeys: []string{"sk-test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{
 			"client-model": {ContextWindowTokens: 128_000}, "big-a": {ContextWindowTokens: 1_000_000}, "big-b": {ContextWindowTokens: 1_000_000},
@@ -153,6 +155,7 @@ func TestOverflowRedirectCountsDistinctExecutableRoutes(t *testing.T) {
 }
 
 func TestOverflowRedirectSkipsBoundAndSuspendedProfilesBeforeRouteSelection(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "suspended", ChannelUID: "ch_suspended", Status: "suspended", BaseURL: "https://suspended.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "suspended-big": {ContextWindowTokens: 1_000_000}}},
 		{Name: "bound", ChannelUID: "ch_bound", LogicalChannelUID: "lc_bound", Status: "active", BaseURL: "https://bound.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "bound-big": {ContextWindowTokens: 1_000_000}}},
@@ -177,6 +180,7 @@ func TestOverflowRedirectSkipsBoundAndSuspendedProfilesBeforeRouteSelection(t *t
 }
 
 func TestOverflowRedirectKeepsSecondModelWhenFirstViolatesBinding(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "route", ChannelUID: "ch_route", LogicalChannelUID: "lc_route", Status: "active", BaseURL: "https://route.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{
 			"request": {ContextWindowTokens: 128_000}, "forbidden": {ContextWindowTokens: 1_000_000}, "allowed": {ContextWindowTokens: 1_000_000},
@@ -200,6 +204,7 @@ func TestOverflowRedirectKeepsSecondModelWhenFirstViolatesBinding(t *testing.T) 
 }
 
 func TestOverflowRedirectTraceIdentifiesProtocolBindingRejection(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "bound", ChannelUID: "ch_bound", LogicalChannelUID: "lc_bound", Status: "active", BaseURL: "https://bound.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "other": {ContextWindowTokens: 1_000_000}}},
 	}, LogicalChannels: []config.LogicalChannel{{LogicalChannelUID: "lc_bound", ProtocolModelPreferences: config.ProtocolModelPreferences{"responses": {"other"}}}}}
@@ -228,6 +233,7 @@ func TestOverflowRedirectTraceIdentifiesProtocolBindingRejection(t *testing.T) {
 }
 
 func TestOverflowRedirectReachesFifthProtocolEligibleRoute(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{ChatUpstream: []config.UpstreamConfig{
 		{Name: "suspended", ChannelUID: "ch_susp", Status: "suspended", BaseURL: "https://susp.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
 		{Name: "bound-a", ChannelUID: "ch_a", LogicalChannelUID: "lc_a", Status: "active", BaseURL: "https://a.example.com", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}, "big": {ContextWindowTokens: 1_000_000}}},
@@ -258,6 +264,7 @@ func TestOverflowRedirectReachesFifthProtocolEligibleRoute(t *testing.T) {
 }
 
 func TestGeminiOverflowDoesNotSelectOtherPhysicalProtocol(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{GeminiUpstream: []config.UpstreamConfig{{Name: "small", ChannelUID: "ch_gemini", Status: "active", BaseURL: "https://gemini.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}}, {Name: "large", ChannelUID: "ch_large", Status: "active", BaseURL: "https://large.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large": {ContextWindowTokens: 1_000_000}}}}, ChatUpstream: []config.UpstreamConfig{{Name: "chat", ChannelUID: "ch_chat", Status: "active", BaseURL: "https://chat.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large": {ContextWindowTokens: 1_000_000}}}}}
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
@@ -277,6 +284,7 @@ func TestGeminiOverflowDoesNotSelectOtherPhysicalProtocol(t *testing.T) {
 }
 
 func TestOverflowRedirectGeminiUsesSelectedPhysicalModel(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{GeminiUpstream: []config.UpstreamConfig{{Name: "small", ChannelUID: "ch_small", Status: "active", BaseURL: "https://small.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"request": {ContextWindowTokens: 128_000}}}, {Name: "large", ChannelUID: "ch_large", Status: "active", BaseURL: "https://large.example", APIKeys: []string{"test"}, ModelCapabilities: map[string]config.UpstreamModelCapability{"large-model": {ContextWindowTokens: 1_000_000}}}}}
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
@@ -295,6 +303,7 @@ func TestOverflowRedirectGeminiUsesSelectedPhysicalModel(t *testing.T) {
 // TestSelectChannelWithOptionsOverflowInjection 验证容量错误分支的跨协议注入：
 // 请求协议候选全灭（无试探档）时，注入候选被选中并携带执行模型与标记。
 func TestSelectChannelWithOptionsOverflowInjection(t *testing.T) {
+	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{
 		ResponsesUpstream: []config.UpstreamConfig{
 			{

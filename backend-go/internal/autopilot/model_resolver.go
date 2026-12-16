@@ -826,14 +826,7 @@ func filterByCapabilityFloorInternal(profiles []ModelProfile, floor CapabilityFl
 		if !p.ProbeSuccess {
 			continue
 		}
-		// 上下文下界用有效窗口（注册表×学习证据合成）判定：渠道渐进扩容后
-		// 画像里的注册表镜像可能滞后，实证窗口应放行更大的请求。
-		// 同名模型窗口不足但分段阶梯可覆盖时保留为试探候选（发送层 400 后
-		// 学习收紧 + failover 兜底），避免 ModelFilter 在调度最前端把试探路堵死。
-		window := effectiveContextWindow(p.ChannelUID, p.ChannelKind, p.ModelID, p.ContextTokens)
-		if window < floor.MinContextTokens && !contextProbeEligible(&p, floor.MinContextTokens, requestModel, window) {
-			continue
-		}
+		// 上下文容量由真实上游请求判断，不在模型候选硬过滤阶段使用本地窗口画像。
 		if floor.NeedsReasoning && !p.SupportsReasoning {
 			continue
 		}
