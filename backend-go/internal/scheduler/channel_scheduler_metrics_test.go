@@ -451,7 +451,7 @@ func TestFallbackKeepsChannelWithHealthyKeyDespiteAggregateFailures(t *testing.T
 	}
 }
 
-func TestSmartFilterSamePriorityUsesAggregateHealthAsSoftOrder(t *testing.T) {
+func TestSmartFilterSamePriorityKeepsSmartOrderDespiteAggregateHealth(t *testing.T) {
 	s, cleanup := createTestScheduler(t, config.Config{Upstream: []config.UpstreamConfig{
 		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a", "sk-b", "sk-good"}, Status: "active", Priority: 1},
 		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 1},
@@ -471,12 +471,12 @@ func TestSmartFilterSamePriorityUsesAggregateHealthAsSoftOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ChannelIndex != 1 {
-		t.Fatalf("same-priority healthy channel should rank first: got %d", got.ChannelIndex)
+	if got.ChannelIndex != 0 {
+		t.Fatalf("scheduler changed SmartFilter order using aggregate health: got %d", got.ChannelIndex)
 	}
 }
 
-func TestSmartFilterCannotCrossConfiguredChannelPriority(t *testing.T) {
+func TestSmartFilterOrderCanCrossConfiguredChannelPriority(t *testing.T) {
 	s, cleanup := createTestScheduler(t, config.Config{Upstream: []config.UpstreamConfig{
 		{Name: "first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
 		{Name: "second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 2},
@@ -490,8 +490,144 @@ func TestSmartFilterCannotCrossConfiguredChannelPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got.ChannelIndex != 1 {
+		t.Fatalf("smart candidate order was overridden by configured priority: got %d, want 1", got.ChannelIndex)
+	}
+}
+
+func TestSmartFallbackKeepsRankedOrderAcrossPriorities(t *testing.T) {
+	cfg := config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "priority-first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-first"}, Status: "active", Priority: 1},
+		{Name: "smart-first", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 9},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	// Final degraded selector receives the already ranked smart list.
+	channels := []ChannelInfo{{Index: 1, Priority: 9, Status: "active"}, {Index: 0, Priority: 1, Status: "active"}}
+	got, err := s.selectFallbackChannel(channels, map[int]bool{}, ChannelKindMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 1 {
+		t.Fatalf("smart fallback replaced ranked first route with priority route: got %d", got.ChannelIndex)
+	}
+}
+
+func TestSmartFallbackPreservesSelectedExecutionPins(t *testing.T) {
+	cfg := config.Config{Upstream: []config.UpstreamConfig{{Name: "a", ChannelUID: "a", BaseURL: "https://a.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1}}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	channels := []ChannelInfo{{Route: ChannelRouteRef{Kind: string(ChannelKindMessages), Index: 0, ChannelUID: "a"}, Index: 0, Priority: 1, Status: "active", ActualModel: "mapped", PinnedKeyIdentity: "key-id", PinnedEffort: "high", OverflowRedirect: true}}
+	got, err := s.selectFallbackChannel(channels, map[int]bool{}, ChannelKindMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExecutionModel != "mapped" || got.ExecutionKeyIdentity != "key-id" || got.ExecutionEffort != "high" || !got.OverflowRedirect {
+		t.Fatalf("fallback lost selected execution pins: model=%q key=%q effort=%q redirect=%v", got.ExecutionModel, got.ExecutionKeyIdentity, got.ExecutionEffort, got.OverflowRedirect)
+	}
+}
+
+func TestOffModeFallbackKeepsPriorityAcrossInputOrder(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "primary", BaseURL: "https://first.example.com", APIKeys: []string{"sk-first"}, Status: "active", Priority: 1},
+		{Name: "secondary", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active", Priority: 9},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	channels := []ChannelInfo{{Index: 1, Priority: 9, Status: "active"}, {Index: 0, Priority: 1, Status: "active"}}
+	got, err := s.selectFallbackChannel(channels, map[int]bool{}, ChannelKindMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.ChannelIndex != 0 {
-		t.Fatalf("smart score crossed manual priority: got %d", got.ChannelIndex)
+		t.Fatalf("off mode fallback lost configured primary: got %d", got.ChannelIndex)
+	}
+}
+
+func TestAffinityPriorityToggleAppliesToNextSelection(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true}, Upstream: []config.UpstreamConfig{
+		{Name: "primary", BaseURL: "https://primary.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "affinity", BaseURL: "https://affinity.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 9},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":user", 1)
+	selectRoute := func(want int) {
+		t.Helper()
+		got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "user"})
+		if err != nil || got.ChannelIndex != want {
+			t.Fatalf("route=%v err=%v want=%d", got, err, want)
+		}
+	}
+	selectRoute(0)
+	if err := s.configManager.SetAffinityPriorityEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	selectRoute(1)
+	if err := s.configManager.SetAffinityPriorityEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	selectRoute(0)
+}
+
+func TestAffinityPrioritySkipsUnusableAffinityBeforeReordering(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true, AffinityPriorityEnabled: true}, Upstream: []config.UpstreamConfig{
+		{Name: "primary", BaseURL: "https://primary.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "affinity", BaseURL: "https://affinity.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 9},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":user", 1)
+	s.MarkChannelCooldown(ChannelKindMessages, 1, time.Minute)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range got.Trace.Orders {
+		if order.Name == "affinity_priority" {
+			t.Fatalf("unusable affinity was promoted: %+v", order.Candidates)
+		}
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("route=%d want primary", got.ChannelIndex)
+	}
+}
+
+func TestAffinityPriorityDoesNotRetryFailedRoute(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{KillSwitch: true, AffinityPriorityEnabled: true}, Upstream: []config.UpstreamConfig{
+		{Name: "primary", BaseURL: "https://primary.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "affinity", BaseURL: "https://affinity.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 9},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":user", 1)
+	first, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "user"})
+	if err != nil || first.ChannelIndex != 1 {
+		t.Fatalf("first=%v err=%v", first, err)
+	}
+	second, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "user", FailedRoutes: map[ChannelRouteKey]bool{first.Route.Key(): true}})
+	if err != nil || second.ChannelIndex != 0 {
+		t.Fatalf("second=%v err=%v", second, err)
+	}
+}
+
+func TestSmartModeDefaultAffinityDoesNotOverrideRankedPeer(t *testing.T) {
+	cfg := config.Config{Upstream: []config.UpstreamConfig{
+		{Name: "ranked", BaseURL: "https://ranked.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1},
+		{Name: "sticky", BaseURL: "https://sticky.example.com", APIKeys: []string{"sk-b"}, Status: "active", Priority: 1},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":user", 1)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindMessages, UserID: "user",
+		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo { return channels },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 {
+		t.Fatalf("default smart ranking overridden by affinity: %d", got.ChannelIndex)
 	}
 }
 
@@ -644,6 +780,88 @@ func TestAffinityDoesNotPromoteOutputClampFallback(t *testing.T) {
 	}
 	if got.ChannelIndex != 1 {
 		t.Fatalf("affinity promoted output clamp candidate over exact-capacity route: got %d", got.ChannelIndex)
+	}
+}
+
+func TestAffinityPriorityDoesNotPromoteRateLimitedSoftCandidate(t *testing.T) {
+	cfg := config.Config{
+		AutopilotRouting: config.AutopilotRoutingConfig{AffinityPriorityEnabled: true},
+		Upstream: []config.UpstreamConfig{
+			{Name: "soft-affinity", BaseURL: "https://soft.example.com", APIKeys: []string{"sk-soft"}, Status: "active", Priority: 1, RateLimitRPM: 4, RateLimitWindowMinutes: 1},
+			{Name: "normal", BaseURL: "https://normal.example.com", APIKeys: []string{"sk-normal"}, Status: "active", Priority: 2},
+		},
+	}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	limiter := s.GetRateLimitManager().GetOrCreate("Messages", 0, ratelimit.Config{RPM: 4, WindowSeconds: 60})
+	for i := 0; i < 2; i++ {
+		release, err := limiter.Acquire(context.Background(), time.Millisecond, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+	}
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":affinity-user", 0)
+
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "affinity-user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 1 || got.Reason != "priority_order" {
+		t.Fatalf("soft-skipped affinity bypassed normal candidate: got route=%d reason=%s", got.ChannelIndex, got.Reason)
+	}
+}
+
+func TestAffinityPriorityEnabledFallsBackNormallyWhenAffinityIsSoftCandidate(t *testing.T) {
+	cfg := config.Config{
+		AutopilotRouting: config.AutopilotRoutingConfig{AffinityPriorityEnabled: true},
+		Upstream: []config.UpstreamConfig{
+			{Name: "soft-affinity", BaseURL: "https://soft.example.com", APIKeys: []string{"sk-soft"}, Status: "active", Priority: 1, RateLimitRPM: 4, RateLimitWindowMinutes: 1},
+		},
+	}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	limiter := s.GetRateLimitManager().GetOrCreate("Messages", 0, ratelimit.Config{RPM: 4, WindowSeconds: 60})
+	for i := 0; i < 2; i++ {
+		release, err := limiter.Acquire(context.Background(), time.Millisecond, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+	}
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":affinity-user", 0)
+
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "affinity-user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 || got.Reason != "rate_limit_pressure" {
+		t.Fatalf("sole soft affinity fallback changed: got route=%d reason=%s", got.ChannelIndex, got.Reason)
+	}
+}
+
+func TestAffinityPriorityDoesNotBypassVisionReservation(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{AffinityPriorityEnabled: true}, Upstream: []config.UpstreamConfig{
+		{Name: "text", BaseURL: "https://text.example.com", APIKeys: []string{"sk-text"}, Status: "active", Priority: 1, NoVision: true, RateLimitRPM: 4, RateLimitWindowMinutes: 1},
+		{Name: "vision", BaseURL: "https://vision.example.com", APIKeys: []string{"sk-vision"}, Status: "active", Priority: 2},
+	}}
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	limiter := s.GetRateLimitManager().GetOrCreate("Messages", 0, ratelimit.Config{RPM: 4, WindowSeconds: 60})
+	for i := 0; i < 2; i++ {
+		release, err := limiter.Acquire(context.Background(), time.Millisecond, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+	}
+	s.traceAffinity.SetPreferredChannel(string(ChannelKindMessages)+":user", 1)
+	got, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, UserID: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChannelIndex != 0 || got.Reason != "rate_limit_pressure" {
+		t.Fatalf("vision affinity bypassed reservation: route=%d reason=%s", got.ChannelIndex, got.Reason)
 	}
 }
 

@@ -111,6 +111,72 @@ func TestPutRoutingConfigKeyAutoWeightCreatesMissingScheduler(t *testing.T) {
 	}
 }
 
+func TestAffinityPriorityConfigDefaultsOffAndCanBePersisted(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false)
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	get := performRoutingConfigRequest(router, http.MethodGet, "")
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET status=%d body=%s", get.Code, get.Body.String())
+	}
+	if got := decodeRoutingConfigResponse(t, get).AffinityPriorityEnabled; got {
+		t.Fatal("affinity priority default must be false")
+	}
+
+	updated := performRoutingConfigRequest(router, http.MethodPut, `{"affinityPriorityEnabled":true}`)
+	if updated.Code != http.StatusOK || !decodeRoutingConfigResponse(t, updated).AffinityPriorityEnabled {
+		t.Fatalf("PUT did not enable affinity priority: status=%d body=%s", updated.Code, updated.Body.String())
+	}
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved config.Config
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if !saved.AutopilotRouting.AffinityPriorityEnabled {
+		t.Fatalf("affinityPriorityEnabled not persisted: %s", data)
+	}
+}
+
+func TestAffinityPriorityExplicitFalsePersistsAcrossReload(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false)
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	for _, value := range []bool{true, false} {
+		body := `{"affinityPriorityEnabled":true}`
+		if !value {
+			body = `{"affinityPriorityEnabled":false}`
+		}
+		response := performRoutingConfigRequest(router, http.MethodPut, body)
+		if response.Code != http.StatusOK || decodeRoutingConfigResponse(t, response).AffinityPriorityEnabled != value {
+			t.Fatalf("PUT=%s response=%d body=%s", body, response.Code, response.Body.String())
+		}
+	}
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	auto, ok := root["autopilot"].(map[string]any)
+	if !ok || auto["affinityPriorityEnabled"] != false {
+		t.Fatalf("explicit false not persisted: value=%v present=%v", auto["affinityPriorityEnabled"], ok)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.NewConfigManager(configFile, filepath.Join(filepath.Dir(configFile), "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if reloaded.GetAutopilotRouting().AffinityPriorityEnabled {
+		t.Fatal("explicit false changed after reload")
+	}
+}
+
 func TestPutRoutingConfigUnrelatedUpdatePreservesDisabledKeyAutoWeight(t *testing.T) {
 	manager, configFile := newRoutingConfigTestManager(t, false, &config.SchedulerConfig{KeyAutoWeight: routingBool(false)})
 	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})

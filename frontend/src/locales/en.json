@@ -1394,6 +1394,8 @@
   "autopilot.modePanel.rateLimitDiscoveryHint": "Apply automatically discovered RPM and concurrency limits to requests. Manual limits and upstream 429 failover remain active.",
   "autopilot.modePanel.keyAutoWeight": "Enable automatic key weighting",
   "autopilot.modePanel.keyAutoWeightHint": "Demote keys based on recent success rate and consecutive failures, on top of manual weights. Enabled by default; independent of Kill Switch and rate limiting, without disabling circuits or model restrictions.",
+  "autopilot.modePanel.affinityPriority": "Enable affinity priority",
+  "autopilot.modePanel.affinityPriorityHint": "Off by default so the current smart or primary/backup routing order wins. When enabled, a usable affinity channel is preferred only if it remains in the current mode's candidate set; model, protocol, key, circuit, cooldown, and rate-limit rules still apply. Takes effect for new requests after saving.",
   "autopilot.modePanel.killSwitchActive": "Kill switch is active. Smart routing is forced off. Disable the kill switch first to use other modes.",
   "autopilot.modePanel.killSwitchForced": "The AUTOPILOT_KILL_SWITCH environment variable is forcing an emergency stop; it cannot be disabled in the Web console.",
   "autopilot.modePanel.costPreference": "Cost Preference",

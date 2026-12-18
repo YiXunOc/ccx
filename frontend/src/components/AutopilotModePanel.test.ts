@@ -27,7 +27,9 @@ const VSwitchStub = defineComponent({
         ? 'kill-switch-control'
         : props.label.includes('channelPreference')
           ? 'channel-preference-control'
-          : props.label.includes('rateLimitDiscovery')
+          : props.label.includes('affinityPriority')
+            ? 'affinity-priority-control'
+            : props.label.includes('rateLimitDiscovery')
             ? 'rate-limit-control'
             : props.label.includes('keyAutoWeight')
               ? 'auto-weight-control'
@@ -83,6 +85,7 @@ function config(overrides: Partial<SmartRoutingConfig> = {}): SmartRoutingConfig
     scenario: 'auto',
     racingEnabled: true,
     channelPreferenceEnabled: true,
+    affinityPriorityEnabled: false,
     rateLimitDiscoveryEnabled: true,
     ...overrides,
   }
@@ -219,6 +222,25 @@ describe('AutopilotModePanel KillSwitch', () => {
     expect(wrapper.get('.channel-preference-control').attributes('data-model')).toBe('false')
   })
 
+  it('亲和优先开关缺省关闭，开启后随整卡保存并能回显和重置', async () => {
+    const wrapper = mountPanel(config({ affinityPriorityEnabled: undefined }))
+    const toggle = wrapper.get('.affinity-priority-control')
+    expect(toggle.attributes('data-model')).toBe('false')
+    expect(wrapper.get('.save-button').attributes('disabled')).toBeDefined()
+
+    await toggle.trigger('click')
+    expect(wrapper.emitted('update:config')).toBeUndefined()
+    expect(wrapper.get('.save-button').attributes('disabled')).toBeUndefined()
+    await wrapper.get('.reset-button').trigger('click')
+    expect(toggle.attributes('data-model')).toBe('false')
+
+    await toggle.trigger('click')
+    await wrapper.get('.save-button').trigger('click')
+    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0].affinityPriorityEnabled).toBe(true)
+    await wrapper.setProps({ config: config({ affinityPriorityEnabled: true }) })
+    expect(toggle.attributes('data-model')).toBe('true')
+  })
+
   it('限流开关读取 false，切换后随保存提交且重置可恢复', async () => {
     const wrapper = mountPanel(config({ rateLimitDiscoveryEnabled: false }))
     const toggle = wrapper.get('.rate-limit-control')
@@ -250,8 +272,8 @@ describe('AutopilotModePanel KillSwitch', () => {
     expect(toggle.attributes('disabled')).toBeUndefined()
     const switches = wrapper.findAllComponents(VSwitchStub)
     expect(switches.map(control => control.props('label')).slice(-2)).toEqual([
-      'autopilot.modePanel.rateLimitDiscovery',
       'autopilot.modePanel.keyAutoWeight',
+      'autopilot.modePanel.affinityPriority',
     ])
     await toggle.trigger('click')
     expect(wrapper.emitted('update:config')).toBeUndefined()
@@ -286,6 +308,13 @@ describe('AutopilotModePanel KillSwitch', () => {
     for (const messages of [zhCN, en, id]) {
       expect(messages).toHaveProperty(['autopilot.modePanel.keyAutoWeight'])
       expect(messages).toHaveProperty(['autopilot.modePanel.keyAutoWeightHint'])
+    }
+  })
+
+  it('三种语言均提供亲和优先开关文案', () => {
+    for (const messages of [zhCN, en, id]) {
+      expect(messages['autopilot.modePanel.affinityPriority']).toBeTruthy()
+      expect(messages['autopilot.modePanel.affinityPriorityHint']).toBeTruthy()
     }
   })
 

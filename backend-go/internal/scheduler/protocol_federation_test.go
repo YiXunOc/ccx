@@ -137,7 +137,7 @@ func pinKindFilter(kind ChannelKind) func(context.Context, []ChannelInfo) []Chan
 	}
 }
 
-func TestProtocolFederationPreservesManualPriorityAcrossKinds(t *testing.T) {
+func TestProtocolFederationSmartOrderCanCrossConfiguredPriority(t *testing.T) {
 	cfg := federationTestConfig()
 	cfg.Upstream[0].Priority = 1
 	cfg.ChatUpstream[0].Priority = 2
@@ -164,12 +164,12 @@ func TestProtocolFederationPreservesManualPriorityAcrossKinds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Route.Kind != string(ChannelKindMessages) {
-		t.Fatalf("converted sibling crossed manual priority: selected %#v", result.Route)
+	if result.Route.Kind != string(ChannelKindChat) {
+		t.Fatalf("smart-ranked converted sibling did not cross configured priority: selected %#v", result.Route)
 	}
 }
 
-func TestProtocolFederationHigherPrioritySiblingCanWin(t *testing.T) {
+func TestProtocolFederationPreservesPreSmartPriorityOrderWhenFilterDoesNotReorder(t *testing.T) {
 	cfg := federationTestConfig()
 	cfg.Upstream[0].Priority = 2
 	cfg.ChatUpstream[0].Priority = 1
@@ -183,8 +183,8 @@ func TestProtocolFederationHigherPrioritySiblingCanWin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Route.Kind != string(ChannelKindChat) || result.Upstream.ChannelUID != "chat-k3" {
-		t.Fatalf("higher priority sibling not selected: %#v", result.Route)
+	if result.Route.Kind != string(ChannelKindMessages) || result.Upstream.ChannelUID != "msg" {
+		t.Fatalf("filter that kept pre-smart order did not preserve its first route: %#v", result.Route)
 	}
 }
 

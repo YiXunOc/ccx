@@ -33,6 +33,7 @@ type RoutingConfigResponse struct {
 	L2ProbeEnabled            bool                 `json:"l2ProbeEnabled,omitempty"`
 	RacingEnabled             bool                 `json:"racingEnabled,omitempty"`
 	ChannelPreferenceEnabled  bool                 `json:"channelPreferenceEnabled"`
+	AffinityPriorityEnabled   bool                 `json:"affinityPriorityEnabled"`
 	RateLimitDiscoveryEnabled bool                 `json:"rateLimitDiscoveryEnabled"`
 	KeyAutoWeightEnabled      bool                 `json:"keyAutoWeightEnabled"`
 }
@@ -46,6 +47,7 @@ type RoutingConfigUpdateRequest struct {
 	Scenario                  string `json:"scenario,omitempty"`
 	RacingEnabled             *bool  `json:"racingEnabled,omitempty"`
 	ChannelPreferenceEnabled  *bool  `json:"channelPreferenceEnabled,omitempty"`
+	AffinityPriorityEnabled   *bool  `json:"affinityPriorityEnabled,omitempty"`
 	RateLimitDiscoveryEnabled *bool  `json:"rateLimitDiscoveryEnabled,omitempty"`
 	KeyAutoWeightEnabled      *bool  `json:"keyAutoWeightEnabled,omitempty"`
 }
@@ -130,6 +132,12 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 				return
 			}
 		}
+		if req.AffinityPriorityEnabled != nil {
+			if err := deps.CfgManager.SetAffinityPriorityEnabled(*req.AffinityPriorityEnabled); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存亲和优先配置失败"})
+				return
+			}
+		}
 		if req.RateLimitDiscoveryEnabled != nil {
 			if err := deps.CfgManager.SetRateLimitDiscoveryEnabled(*req.RateLimitDiscoveryEnabled); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存自动限流配置失败"})
@@ -144,7 +152,7 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 		}
 
-		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.ChannelPreferenceEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
+		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.ChannelPreferenceEnabled == nil && req.AffinityPriorityEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "至少需要提供一项可修改的智能路由配置"})
 			return
 		}
@@ -215,6 +223,7 @@ func routingConfigResponse(cfg config.AutopilotRoutingConfig, killSwitchConfigur
 		L2ProbeEnabled:            cfg.HealthCheck.L2ProbeEnabled,
 		RacingEnabled:             racingEnabled,
 		ChannelPreferenceEnabled:  cfg.IsChannelPreferenceEnabled(),
+		AffinityPriorityEnabled:   cfg.AffinityPriorityEnabled,
 		RateLimitDiscoveryEnabled: cfg.RateLimitDiscovery.Enabled,
 	}
 }

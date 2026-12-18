@@ -631,10 +631,6 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		filtered := opts.SmartFilter(ctx, activeChannels)
 		if len(filtered) > 0 {
 			activeChannels = filtered
-			// 用户配置的主备层级优先；同层保留 SmartRouter 的评分顺序。
-			sort.SliceStable(activeChannels, func(i, j int) bool {
-				return activeChannels[i].Priority < activeChannels[j].Priority
-			})
 		} else {
 			trace.setStage("smart_filter_empty_fallback", len(activeChannels))
 		}
@@ -678,22 +674,16 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 				outputFallback[route.Key()] = capability.MaxOutputTokens > 0 && requirement.OutputTokens > capability.MaxOutputTokens
 			}
 		}
-		failureRates := make(map[ChannelRouteKey]float64, len(activeChannels))
+		normalOrder := make([]ChannelInfo, 0, len(activeChannels))
+		outputFallbackOrder := make([]ChannelInfo, 0, len(activeChannels))
 		for _, ch := range activeChannels {
-			route := normalizedChannelRoute(ch, kind)
-			failureRates[route.Key()] = s.channelFailureRate(s.getUpstreamByRoute(route), ChannelKind(route.Kind), "")
+			if outputFallback[normalizedChannelRoute(ch, kind).Key()] {
+				outputFallbackOrder = append(outputFallbackOrder, ch)
+			} else {
+				normalOrder = append(normalOrder, ch)
+			}
 		}
-		sort.SliceStable(activeChannels, func(i, j int) bool {
-			left := normalizedChannelRoute(activeChannels[i], kind)
-			right := normalizedChannelRoute(activeChannels[j], kind)
-			if outputFallback[left.Key()] != outputFallback[right.Key()] {
-				return !outputFallback[left.Key()]
-			}
-			if activeChannels[i].Priority != activeChannels[j].Priority {
-				return activeChannels[i].Priority < activeChannels[j].Priority
-			}
-			return failureRates[left.Key()] < failureRates[right.Key()]
-		})
+		activeChannels = append(normalOrder, outputFallbackOrder...)
 		trace.setOrder("health_soft_order", activeChannels)
 	}
 
@@ -715,68 +705,126 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		candidateCount = len(activeChannels)
 	}
 
-	// 1. 关闭智能路由时严格遵守渠道配置顺序，不让亲和性重排。
-	if userID != "" && s.configManager.GetEffectiveRoutingMode() != "off" {
+	// 1. 亲和优先开关开启时，仅在当前模式已生成的候选顺序中提升亲和路由。
+	// 不提前返回：后续 Key、冷却、限流、配额、视觉保护和 failover 仍由原循环处理。
+	if userID != "" {
 		compositeKey := traceAffinityKey(kind, affinityUserID, opts.ContextRequirement)
 		if preferredRoute, ok := s.traceAffinity.GetPreferredRoute(compositeKey, string(kind)); ok {
-			preferredIdx := preferredRoute.Index
-			bestPriority := s.findBestAvailableChannelPriorityWithRoutes(activeChannels, failedChannels, failedRoutes, kind, model)
-			for _, ch := range activeChannels {
-				if ch.Route.Matches(preferredRoute) && !channelInfoFailed(ch, failedChannels, failedRoutes) {
-					deferAffinity := false
-					if outputFallback[normalizedChannelRoute(ch, kind).Key()] {
-						for _, alternative := range activeChannels {
-							if alternative.Priority <= ch.Priority && !outputFallback[normalizedChannelRoute(alternative, kind).Key()] &&
-								!channelInfoFailed(alternative, failedChannels, failedRoutes) && alternative.Status == "active" {
-								candidateRoute := normalizedChannelRoute(alternative, kind)
-								candidateUpstream := s.getUpstreamByRoute(candidateRoute)
-								if candidateUpstream != nil && s.channelIsRuntimeAvailable(candidateUpstream, ChannelKind(candidateRoute.Kind), candidateRoute.Index, "") {
-									trace.skipChannel(ch, "trace_affinity", "output_fallback_deferred", "")
-									deferAffinity = true
-									break
+			if bindingSnapshot.AutopilotRouting.AffinityPriorityEnabled {
+				for i, ch := range activeChannels {
+					route := normalizedChannelRoute(ch, kind)
+					if !route.Matches(preferredRoute) || channelInfoFailed(ch, failedChannels, failedRoutes) || outputFallback[route.Key()] {
+						continue
+					}
+					upstream := s.getUpstreamByRoute(route)
+					if !s.channelAvailableForCandidateFilter(ch, upstream, kind, model) ||
+						s.channelModelCircuitOpenByRoute(upstream, route, s.candidateCircuitModel(upstream, ch, model)) {
+						continue
+					}
+					attemptModel := model
+					if ch.ActualModel != "" {
+						attemptModel = ch.ActualModel
+					}
+					if !bindingSnapshot.AutopilotRouting.KillSwitch {
+						if deferred, _, _, _ := s.channelRateLimitSoftDeferred(upstream, ChannelKind(route.Kind), route.Index, attemptModel, time.Now()); deferred {
+							continue
+						}
+						s.mu.RLock()
+						quotaManager := s.quotaManager
+						s.mu.RUnlock()
+						if quotaManager != nil && upstream.ChannelUID != "" && quotaManager.IsChannelSaturated(upstream.ChannelUID, time.Now().UnixMilli()) {
+							continue
+						}
+					}
+					if !opts.HasImageContent && !upstream.NoVision {
+						reserved := false
+						for _, prior := range activeChannels[:i] {
+							priorRoute := normalizedChannelRoute(prior, kind)
+							priorUpstream := s.getUpstreamByRoute(priorRoute)
+							if channelInfoFailed(prior, failedChannels, failedRoutes) || !s.channelAvailableForCandidateFilter(prior, priorUpstream, kind, model) || priorUpstream == nil || !priorUpstream.NoVision {
+								continue
+							}
+							priorModel := model
+							if prior.ActualModel != "" {
+								priorModel = prior.ActualModel
+							}
+							if deferred, ratio, _, _ := s.channelRateLimitSoftDeferred(priorUpstream, ChannelKind(priorRoute.Kind), priorRoute.Index, priorModel, time.Now()); deferred && ratio < rateLimitVisionReserveWatermark {
+								reserved = true
+								break
+							}
+						}
+						if reserved {
+							continue
+						}
+					}
+					if i > 0 {
+						preferred := activeChannels[i]
+						copy(activeChannels[1:i+1], activeChannels[:i])
+						activeChannels[0] = preferred
+					}
+					trace.setOrder("affinity_priority", activeChannels)
+					break
+				}
+			} else if opts.SmartFilter == nil && bindingSnapshot.AutopilotRouting.EffectiveRoutingMode() != "off" {
+				preferredIdx := preferredRoute.Index
+				bestPriority := s.findBestAvailableChannelPriorityWithRoutes(activeChannels, failedChannels, failedRoutes, kind, model)
+				for _, ch := range activeChannels {
+					if ch.Route.Matches(preferredRoute) && !channelInfoFailed(ch, failedChannels, failedRoutes) {
+						deferAffinity := false
+						if outputFallback[normalizedChannelRoute(ch, kind).Key()] {
+							for _, alternative := range activeChannels {
+								if alternative.Priority <= ch.Priority && !outputFallback[normalizedChannelRoute(alternative, kind).Key()] &&
+									!channelInfoFailed(alternative, failedChannels, failedRoutes) && alternative.Status == "active" {
+									candidateRoute := normalizedChannelRoute(alternative, kind)
+									candidateUpstream := s.getUpstreamByRoute(candidateRoute)
+									if candidateUpstream != nil && s.channelIsRuntimeAvailable(candidateUpstream, ChannelKind(candidateRoute.Kind), candidateRoute.Index, "") {
+										trace.skipChannel(ch, "trace_affinity", "output_fallback_deferred", "")
+										deferAffinity = true
+										break
+									}
 								}
 							}
 						}
-					}
-					if deferAffinity {
-						continue
-					}
-					// 检查渠道状态：只有 active 状态才使用亲和性
-					if ch.Status != "active" {
-						prefix := kindSchedulerLogPrefix(kind)
-						log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 状态为 %s (user: %s)", prefix, preferredIdx, ch.Name, ch.Status, maskUserID(userID))
-						trace.skipChannel(ch, "trace_affinity", "inactive_status", ch.Status)
-						continue
-					}
-					// 如果存在更高优先级且健康的候选渠道，允许优先级覆盖亲和性
-					if bestPriority >= 0 && ch.Priority > bestPriority {
-						prefix := kindSchedulerLogPrefix(kind)
-						log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 存在更高优先级可用渠道 (亲和优先级: %d, 最优优先级: %d, user: %s)", prefix, preferredIdx, ch.Name, ch.Priority, bestPriority, maskUserID(userID))
-						trace.skipChannel(ch, "trace_affinity", "better_priority_available", fmt.Sprintf("affinity=%d best=%d", ch.Priority, bestPriority))
-						continue
-					}
-					// 检查渠道是否健康且未处于运行态冷却
-					upstream := s.getUpstreamByRoute(ch.Route)
-					// 模型级熔断的亲和性防线：正常情况下熔断渠道已被
-					// filterChannelsByModelCircuit 从 activeChannels 剔除、走不到这里；
-					// 但该过滤 fail-open，全渠道熔断时会保留原列表。此时长会话的亲和性
-					// 会持续粘在故障组合上（本机制要解决的正是这种放大），故显式再判一次。
-					if s.channelModelCircuitOpenByRoute(upstream, ch.Route, s.candidateCircuitModel(upstream, ch, model)) {
-						prefix := kindSchedulerLogPrefix(kind)
-						log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 模型 %q 处于熔断隔离期 (user: %s)",
-							prefix, preferredIdx, ch.Name, model, maskUserID(userID))
-						trace.skipChannel(ch, "trace_affinity", "model_circuit_open", model)
-						continue
-					}
-					if upstream != nil && s.channelIsRuntimeAvailable(upstream, ChannelKind(ch.Route.Kind), ch.Route.Index, "") {
-						prefix := kindSchedulerLogPrefix(kind)
-						log.Printf("[%s-Affinity] Trace亲和选择渠道: [%d] %s (user: %s)", prefix, preferredIdx, upstream.Name, maskUserID(userID))
-						return finish(upstream, preferredIdx, "trace_affinity"), nil
-					}
-					if upstream == nil {
-						trace.skipChannel(ch, "trace_affinity", "missing_upstream", "")
-					} else {
-						trace.skipChannel(ch, "trace_affinity", "runtime_unavailable", "")
+						if deferAffinity {
+							continue
+						}
+						// 检查渠道状态：只有 active 状态才使用亲和性
+						if ch.Status != "active" {
+							prefix := kindSchedulerLogPrefix(kind)
+							log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 状态为 %s (user: %s)", prefix, preferredIdx, ch.Name, ch.Status, maskUserID(userID))
+							trace.skipChannel(ch, "trace_affinity", "inactive_status", ch.Status)
+							continue
+						}
+						// 如果存在更高优先级且健康的候选渠道，允许优先级覆盖亲和性
+						if bestPriority >= 0 && ch.Priority > bestPriority {
+							prefix := kindSchedulerLogPrefix(kind)
+							log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 存在更高优先级可用渠道 (亲和优先级: %d, 最优优先级: %d, user: %s)", prefix, preferredIdx, ch.Name, ch.Priority, bestPriority, maskUserID(userID))
+							trace.skipChannel(ch, "trace_affinity", "better_priority_available", fmt.Sprintf("affinity=%d best=%d", ch.Priority, bestPriority))
+							continue
+						}
+						// 检查渠道是否健康且未处于运行态冷却
+						upstream := s.getUpstreamByRoute(ch.Route)
+						// 模型级熔断的亲和性防线：正常情况下熔断渠道已被
+						// filterChannelsByModelCircuit 从 activeChannels 剔除、走不到这里；
+						// 但该过滤 fail-open，全渠道熔断时会保留原列表。此时长会话的亲和性
+						// 会持续粘在故障组合上（本机制要解决的正是这种放大），故显式再判一次。
+						if s.channelModelCircuitOpenByRoute(upstream, ch.Route, s.candidateCircuitModel(upstream, ch, model)) {
+							prefix := kindSchedulerLogPrefix(kind)
+							log.Printf("[%s-Affinity] 跳过亲和渠道 [%d] %s: 模型 %q 处于熔断隔离期 (user: %s)",
+								prefix, preferredIdx, ch.Name, model, maskUserID(userID))
+							trace.skipChannel(ch, "trace_affinity", "model_circuit_open", model)
+							continue
+						}
+						if upstream != nil && s.channelIsRuntimeAvailable(upstream, ChannelKind(ch.Route.Kind), ch.Route.Index, "") {
+							prefix := kindSchedulerLogPrefix(kind)
+							log.Printf("[%s-Affinity] Trace亲和选择渠道: [%d] %s (user: %s)", prefix, preferredIdx, upstream.Name, maskUserID(userID))
+							return finish(upstream, preferredIdx, "trace_affinity"), nil
+						}
+						if upstream == nil {
+							trace.skipChannel(ch, "trace_affinity", "missing_upstream", "")
+						} else {
+							trace.skipChannel(ch, "trace_affinity", "runtime_unavailable", "")
+						}
 					}
 				}
 			}
@@ -1566,19 +1614,15 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 			continue
 		}
 
-		if !intelligent {
-			if ch.Priority < bestPriority {
-				bestPriority = ch.Priority
-				bestChannel, bestUpstream = ch, upstream
-			}
-			continue
+		if intelligent {
+			// 智能模式的最后兜底也按已生成的候选顺序，不重新按主备级别排序。
+			bestChannel, bestUpstream = ch, upstream
+			bestFailureRate = s.channelFailureRate(upstream, ChannelKind(route.Kind), "")
+			break
 		}
-		failureRate := s.channelFailureRate(upstream, ChannelKind(route.Kind), "")
-		if ch.Priority < bestPriority || (ch.Priority == bestPriority && failureRate < bestFailureRate) {
+		if ch.Priority < bestPriority {
 			bestPriority = ch.Priority
-			bestFailureRate = failureRate
-			bestChannel = ch
-			bestUpstream = upstream
+			bestChannel, bestUpstream = ch, upstream
 		}
 	}
 
@@ -1586,7 +1630,12 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 		prefix := kindSchedulerLogPrefix(kind)
 		log.Printf("[%s-Fallback] 警告: 降级选择渠道: [%d] %s (失败率: %.1f%%)",
 			prefix, bestChannel.Index, bestUpstream.Name, bestFailureRate*100)
-		return s.selectionResultWithRecord(ChannelKind(bestChannel.Route.Kind), bestUpstream, bestChannel.Index, "fallback", record), nil
+		selected := s.selectionResultWithRecord(ChannelKind(bestChannel.Route.Kind), bestUpstream, bestChannel.Index, "fallback", record)
+		selected.ExecutionModel = bestChannel.ActualModel
+		selected.ExecutionKeyIdentity = bestChannel.PinnedKeyIdentity
+		selected.ExecutionEffort = bestChannel.PinnedEffort
+		selected.OverflowRedirect = bestChannel.OverflowRedirect
+		return selected, nil
 	}
 
 	return nil, fmt.Errorf("所有渠道都不可用")

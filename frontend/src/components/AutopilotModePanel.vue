@@ -145,6 +145,17 @@
           <div class="text-caption text-medium-emphasis mt-1">
             {{ t('autopilot.modePanel.keyAutoWeightHint') }}
           </div>
+          <v-switch
+            v-model="localConfig.affinityPriorityEnabled"
+            :label="t('autopilot.modePanel.affinityPriority')"
+            color="primary"
+            density="compact"
+            hide-details
+            class="mt-3"
+          />
+          <div class="text-caption text-medium-emphasis mt-1">
+            {{ t('autopilot.modePanel.affinityPriorityHint') }}
+          </div>
         </div>
 
         <!-- 保存按钮 -->
@@ -201,6 +212,7 @@ watch(() => props.config, (newCfg) => {
   localConfig.l2ProbeEnabled = newCfg.l2ProbeEnabled
   localConfig.racingEnabled = newCfg.racingEnabled ?? false
   localConfig.channelPreferenceEnabled = newCfg.channelPreferenceEnabled ?? true
+  localConfig.affinityPriorityEnabled = newCfg.affinityPriorityEnabled ?? false
   localConfig.rateLimitDiscoveryEnabled = newCfg.rateLimitDiscoveryEnabled
   localConfig.keyAutoWeightEnabled = newCfg.keyAutoWeightEnabled ?? true
 }, { deep: true })
@@ -265,6 +277,7 @@ const hasChanges = computed(() => {
     || (localConfig.scenario ?? 'auto') !== (props.config.scenario ?? 'auto')
     || (localConfig.racingEnabled ?? false) !== (props.config.racingEnabled ?? false)
     || (localConfig.channelPreferenceEnabled ?? true) !== (props.config.channelPreferenceEnabled ?? true)
+    || (localConfig.affinityPriorityEnabled ?? false) !== (props.config.affinityPriorityEnabled ?? false)
     || localConfig.rateLimitDiscoveryEnabled !== props.config.rateLimitDiscoveryEnabled
     || (localConfig.keyAutoWeightEnabled ?? true) !== (props.config.keyAutoWeightEnabled ?? true)
 })
@@ -283,6 +296,7 @@ function resetConfig() {
   localConfig.scenario = props.config.scenario ?? 'auto'
   localConfig.racingEnabled = props.config.racingEnabled ?? false
   localConfig.channelPreferenceEnabled = props.config.channelPreferenceEnabled ?? true
+  localConfig.affinityPriorityEnabled = props.config.affinityPriorityEnabled ?? false
   localConfig.rateLimitDiscoveryEnabled = props.config.rateLimitDiscoveryEnabled
   localConfig.keyAutoWeightEnabled = props.config.keyAutoWeightEnabled ?? true
 }
@@ -299,6 +313,7 @@ function cloneConfig(src: SmartRoutingConfig): SmartRoutingConfig {
     l2ProbeEnabled: src.l2ProbeEnabled,
     racingEnabled: src.racingEnabled,
     channelPreferenceEnabled: src.channelPreferenceEnabled ?? true,
+    affinityPriorityEnabled: src.affinityPriorityEnabled ?? false,
     rateLimitDiscoveryEnabled: src.rateLimitDiscoveryEnabled,
     keyAutoWeightEnabled: src.keyAutoWeightEnabled ?? true,
   }

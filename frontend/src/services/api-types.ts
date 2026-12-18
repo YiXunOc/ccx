@@ -1749,6 +1749,7 @@ export interface SmartRoutingConfig {
   l2ProbeEnabled?: boolean
   racingEnabled?: boolean
   channelPreferenceEnabled?: boolean
+  affinityPriorityEnabled?: boolean
   rateLimitDiscoveryEnabled: boolean
   keyAutoWeightEnabled?: boolean
 }
@@ -1760,6 +1761,7 @@ export interface SmartRoutingConfigUpdate {
   scenario?: RoutingScenario
   racingEnabled?: boolean
   channelPreferenceEnabled?: boolean
+  affinityPriorityEnabled?: boolean
   rateLimitDiscoveryEnabled?: boolean
   keyAutoWeightEnabled?: boolean
 }

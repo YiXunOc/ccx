@@ -699,6 +699,7 @@ func (r *SmartRouter) applyCandidatePin(ch *scheduler.ChannelInfo, e channelScor
 	if ch == nil {
 		return
 	}
+	ch.ActualModel = e.ModelID
 	ch.PinnedKeyIdentity = e.KeyIdentity
 	ch.PinnedEffort = string(r.effectiveCandidateEffort(profile, e.Effort))
 }

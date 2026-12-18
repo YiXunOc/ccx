@@ -146,6 +146,10 @@ type AutopilotRoutingConfig struct {
 	// ChannelPreferenceEnabled 控制请求协议与目标渠道协议一致性评分。
 	// nil 表示默认开启，以兼容缺失该字段的旧配置；显式 false 仅取消协议扣分。
 	ChannelPreferenceEnabled *bool `json:"channelPreferenceEnabled,omitempty"`
+
+	// AffinityPriorityEnabled 控制会话亲和是否优先于当前模式排序。
+	// 默认 false：保持既有 Priority 覆盖亲和行为；true 时仅在当前模式生成的正常可尝试候选内优先亲和。
+	AffinityPriorityEnabled bool `json:"affinityPriorityEnabled"`
 }
 
 // IsLogicalChannelIdentityEnabled 返回 LogicalChannel 身份透传是否启用。
@@ -1057,6 +1061,21 @@ func (cm *ConfigManager) SetChannelPreferenceEnabled(enabled bool) error {
 		return err
 	}
 	log.Printf("[Config-Autopilot] ChannelPreferenceEnabled 已更新: enabled=%v", enabled)
+	cm.fireConfigChangeCallbacks()
+	return nil
+}
+
+// SetAffinityPriorityEnabled 更新亲和优先开关并持久化。
+func (cm *ConfigManager) SetAffinityPriorityEnabled(enabled bool) error {
+	cm.mu.Lock()
+	previous := cm.config.AutopilotRouting.deepCopy()
+	cm.config.AutopilotRouting.AffinityPriorityEnabled = enabled
+	if err := cm.saveConfigLocked(cm.config); err != nil {
+		cm.config.AutopilotRouting = previous
+		cm.mu.Unlock()
+		return err
+	}
+	log.Printf("[Config-Autopilot] AffinityPriorityEnabled 已更新: enabled=%v", enabled)
 	cm.fireConfigChangeCallbacks()
 	return nil
 }
