@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 )
@@ -144,6 +145,15 @@ func TestBuildChannelViewExposesKeyModelRestrictionRecords(t *testing.T) {
 		if string(decoded[field]) != string(wantJSON) {
 			t.Fatalf("JSON[%s] = %s, want %s", field, decoded[field], wantJSON)
 		}
+	}
+}
+
+func TestBuildChannelViewExposesRuntimeKeyCooldowns(t *testing.T) {
+	cooldowns := []config.FailedKeyCooldown{{Key: "sk-active", Model: "gpt-6.1-sol", Reason: "upstream_stream_error", FailedAt: time.Now(), RecoverAt: time.Now().Add(5 * time.Minute)}}
+	view := BuildChannelView(config.UpstreamConfig{}, 0, cooldowns)
+	got, ok := view["runtimeKeyCooldowns"].([]config.FailedKeyCooldown)
+	if !ok || !reflect.DeepEqual(got, cooldowns) {
+		t.Fatalf("runtimeKeyCooldowns = %#v, want %#v", view["runtimeKeyCooldowns"], cooldowns)
 	}
 }
 

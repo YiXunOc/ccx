@@ -1530,6 +1530,16 @@ type Config struct {
 type FailedKey struct {
 	Timestamp    time.Time
 	FailureCount int
+	Model        string
+	Reason       string
+}
+
+type FailedKeyCooldown struct {
+	Key       string    `json:"key"`
+	Model     string    `json:"model"`
+	Reason    string    `json:"reason"`
+	FailedAt  time.Time `json:"failedAt"`
+	RecoverAt time.Time `json:"recoverAt"`
 }
 
 // ConfigManager 配置管理器
@@ -1870,6 +1880,10 @@ func (cm *ConfigManager) GetAdminAPIKey(upstream *UpstreamConfig, failedKeys map
 // MarkKeyAsFailed 标记密钥失败
 // apiType: 接口类型（Messages/Responses/Gemini/Chat），用于日志标签前缀和缓存键隔离
 func (cm *ConfigManager) MarkKeyAsFailed(apiKey string, apiType string) {
+	cm.MarkKeyAsFailedWithDetails(apiKey, apiType, "", "")
+}
+
+func (cm *ConfigManager) MarkKeyAsFailedWithDetails(apiKey string, apiType, model, reason string) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
@@ -1877,10 +1891,14 @@ func (cm *ConfigManager) MarkKeyAsFailed(apiKey string, apiType string) {
 	if failure, exists := cm.failedKeysCache[cacheKey]; exists {
 		failure.FailureCount++
 		failure.Timestamp = time.Now()
+		failure.Model = model
+		failure.Reason = reason
 	} else {
 		cm.failedKeysCache[cacheKey] = &FailedKey{
 			Timestamp:    time.Now(),
 			FailureCount: 1,
+			Model:        model,
+			Reason:       reason,
 		}
 	}
 
@@ -1892,6 +1910,41 @@ func (cm *ConfigManager) MarkKeyAsFailed(apiKey string, apiType string) {
 
 	log.Printf("[%s-Key] 标记API密钥失败: %s (失败次数: %d, 恢复时间: %v)",
 		apiType, utils.MaskAPIKey(apiKey), failure.FailureCount, recoveryTime)
+}
+
+func (cm *ConfigManager) GetFailedKeyCooldowns(apiType string, apiKeys []string) []FailedKeyCooldown {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	now := time.Now()
+	keys := make(map[string]struct{}, len(apiKeys))
+	cooldowns := make([]FailedKeyCooldown, 0, len(apiKeys))
+	for _, key := range apiKeys {
+		if key == "" {
+			continue
+		}
+		if _, exists := keys[key]; exists {
+			continue
+		}
+		keys[key] = struct{}{}
+		failure := cm.failedKeysCache[failedKeyCacheKey(apiType, key)]
+		if failure == nil {
+			continue
+		}
+		duration := cm.keyRecoveryTime
+		if failure.FailureCount > cm.maxFailureCount {
+			duration *= 2
+		}
+		recoverAt := failure.Timestamp.Add(duration)
+		if !now.Before(recoverAt) {
+			continue
+		}
+		cooldowns = append(cooldowns, FailedKeyCooldown{
+			Key: key, Model: failure.Model, Reason: failure.Reason,
+			FailedAt: failure.Timestamp, RecoverAt: recoverAt,
+		})
+	}
+	return cooldowns
 }
 
 // isKeyFailed 检查密钥是否失败
@@ -2095,12 +2148,15 @@ func applyKeyBlacklistLocked(upstream *UpstreamConfig, apiKey, reason, message, 
 	disabledAt := now.Format(time.RFC3339)
 	resolvedRecoverAt := ""
 	if IsAutoRecoverableDisabledReason(reason) {
-		resolvedRecoverAt = now.Add(time.Hour).Format(time.RFC3339)
+		resolvedRecoverAt = now.Add(5 * time.Minute).Format(time.RFC3339)
 		if strings.TrimSpace(recoverAt) == "" {
 			recoverAt = utils.ExtractQuotaRecoverAt(message)
 		}
 		if explicit, err := time.Parse(time.RFC3339, strings.TrimSpace(recoverAt)); err == nil && explicit.After(now) {
-			resolvedRecoverAt = explicit.Format(time.RFC3339)
+			maxRecoverAt := now.Add(5 * time.Minute)
+			if explicit.Before(maxRecoverAt) {
+				resolvedRecoverAt = explicit.Format(time.RFC3339)
+			}
 		}
 	}
 	refreshed := DisabledKeyInfo{
@@ -2754,9 +2810,9 @@ func (cm *ConfigManager) RestoreDisabledKeys(apiType string, channelIndex int, k
 	return restored, nil
 }
 
-// DisableKeyModel 将 (apiKey, model) 组合加入限制列表（持久化，默认 1 小时后自动恢复）。
+// DisableKeyModel 将 (apiKey, model) 组合加入限制列表（持久化，默认 5 分钟后自动恢复）。
 // 仅限制该 Key 对该模型的路由，不影响该 Key 的其他模型，也不从 APIKeys 中移除。
-// recoverAt 为上游明确给出的恢复时间（RFC3339）；为空、无效或已过期时沿用 1 小时兜底，
+// recoverAt 为上游明确给出的恢复时间（RFC3339）；为空、无效或已过期时使用 5 分钟兜底，
 // 与 applyKeyBlacklistLocked 的 Key 级拉黑语义保持一致。
 func (cm *ConfigManager) DisableKeyModel(apiType string, channelIndex int, apiKey, model, reason, message, recoverAt string) error {
 	cm.mu.Lock()
@@ -2774,9 +2830,12 @@ func (cm *ConfigManager) DisableKeyModel(apiType string, channelIndex int, apiKe
 
 	upstream := &(*upstreams)[channelIndex]
 	now := time.Now()
-	resolvedRecoverAt := now.Add(time.Hour).Format(time.RFC3339)
+	resolvedRecoverAt := now.Add(5 * time.Minute).Format(time.RFC3339)
 	if explicit, err := time.Parse(time.RFC3339, strings.TrimSpace(recoverAt)); err == nil && explicit.After(now) {
-		resolvedRecoverAt = explicit.Format(time.RFC3339)
+		maxRecoverAt := now.Add(5 * time.Minute)
+		if explicit.Before(maxRecoverAt) {
+			resolvedRecoverAt = explicit.Format(time.RFC3339)
+		}
 	}
 	recoverAt = resolvedRecoverAt
 

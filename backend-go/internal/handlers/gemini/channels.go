@@ -28,7 +28,7 @@ func GetUpstreams(cfgManager *config.ConfigManager) gin.HandlerFunc {
 
 		upstreams := make([]gin.H, len(cfg.GeminiUpstream))
 		for i, up := range cfg.GeminiUpstream {
-			upstreams[i] = common.BuildChannelView(up, i)
+			upstreams[i] = common.BuildChannelView(up, i, cfgManager.GetFailedKeyCooldowns("Gemini", up.APIKeys))
 		}
 
 		c.JSON(200, gin.H{

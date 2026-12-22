@@ -7,7 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func BuildChannelView(up config.UpstreamConfig, index int) gin.H {
+func BuildChannelView(up config.UpstreamConfig, index int, runtimeKeyCooldowns ...[]config.FailedKeyCooldown) gin.H {
 	status := config.GetChannelStatus(&up)
 	priority := config.GetChannelPriority(&up, index)
 	view := gin.H{
@@ -52,6 +52,7 @@ func BuildChannelView(up config.UpstreamConfig, index int) gin.H {
 		"disabledApiKeys":               up.DisabledAPIKeys,
 		// Key/分组级模型限制记录：编辑对话框回读展示（"保存后记录消失"即漏登记所致），缺一不可
 		"disabledKeyModels":             up.DisabledKeyModels,
+		"runtimeKeyCooldowns":            []config.FailedKeyCooldown{},
 		"disabledGroupModels":           up.DisabledGroupModels,
 		"autoManaged":                   up.AutoManaged,
 		"autoManagedAt":                 up.AutoManagedAt,
@@ -94,6 +95,9 @@ func BuildChannelView(up config.UpstreamConfig, index int) gin.H {
 		"channelCreditAmount":    up.ChannelCreditAmount,
 		// 渠道级上游余额探测配置：编辑表单从 view 回读
 		"balanceCheck": up.BalanceCheck,
+	}
+	if len(runtimeKeyCooldowns) > 0 {
+		view["runtimeKeyCooldowns"] = runtimeKeyCooldowns[0]
 	}
 	for _, keyConfig := range up.APIKeyConfigs {
 		if uid := strings.TrimSpace(keyConfig.SourceSubscriptionUID); uid != "" {

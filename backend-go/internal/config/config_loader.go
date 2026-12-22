@@ -520,8 +520,20 @@ func (cm *ConfigManager) migrateDisabledKeyRecoveryTimes(now time.Time) bool {
 				}
 				recoverAt := utils.ExtractQuotaRecoverAt(disabled.Message)
 				parsed, err := time.Parse(time.RFC3339, recoverAt)
-				if err == nil && parsed.After(now) && disabled.RecoverAt != recoverAt {
-					disabled.RecoverAt = recoverAt
+				if err == nil && parsed.After(now) {
+					maxRecoverAt := now.Add(5 * time.Minute)
+					if parsed.After(maxRecoverAt) {
+						parsed = maxRecoverAt
+						recoverAt = parsed.Format(time.RFC3339)
+					}
+					if disabled.RecoverAt != recoverAt {
+						disabled.RecoverAt = recoverAt
+						recordChanged = true
+					}
+				}
+				// 限制所有已有的可自动恢复 Key 记录，避免部署新版本后沿用超过 5 分钟的旧期限。
+				if existing, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(disabled.RecoverAt)); parseErr == nil && existing.After(now.Add(5*time.Minute)) {
+					disabled.RecoverAt = now.Add(5 * time.Minute).Format(time.RFC3339)
 					recordChanged = true
 				}
 				if !recordChanged {

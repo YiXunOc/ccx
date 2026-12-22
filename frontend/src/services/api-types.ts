@@ -99,7 +99,15 @@ export interface DisabledKeyModelInfo {
   recoverAt: string   // 自动恢复时间（ISO8601）
 }
 
-// 人工设置的配额分组模型禁用，与 disabledKeyModels 的自动临时限制相互独立。
+export interface RuntimeKeyCooldown {
+  key: string
+  model: string
+  reason: string
+  failedAt: string
+  recoverAt: string
+}
+
+
 export interface DisabledGroupModelInfo {
   quotaGroup: string
   key?: string
@@ -301,6 +309,7 @@ export interface Channel {
   apiKeyConfigs?: APIKeyConfig[]
   disabledApiKeys?: DisabledKeyInfo[]  // 被拉黑的 API Key
   disabledKeyModels?: DisabledKeyModelInfo[]  // 自动临时限制的 (Key, 模型) 组合
+  runtimeKeyCooldowns?: RuntimeKeyCooldown[]  // 运行时 Key 冷却（仅内存态）
   disabledGroupModels?: DisabledGroupModelInfo[]  // 人工禁用的 (配额分组, 模型) 组合
   historicalApiKeys?: string[]
   description?: string

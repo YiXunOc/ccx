@@ -22,11 +22,11 @@ func TestApplyUpstreamHints_RetryAfterCappedAtOneHour(t *testing.T) {
 	headers := http.Header{"Retry-After": []string{"86400"}} // 伪造/极端的一天
 
 	got := cooldownRemainingOf(t, headers, http.StatusTooManyRequests, now)
-	if got <= 0 || got > maxUpstreamResetDelay+time.Second {
-		t.Fatalf("Retry-After 应被截断到 1h，得到 %v", got)
+	if got <= 0 || got > maxUpstreamResetDelay {
+		t.Fatalf("Retry-After 应被截断到 5m，得到 %v", got)
 	}
-	if got < maxUpstreamResetDelay-time.Minute {
-		t.Fatalf("超上限指示应截断（而非丢弃），接近 1h，得到 %v", got)
+	if got < maxUpstreamResetDelay-time.Second {
+		t.Fatalf("超上限指示应截断到 5m（而非丢弃），得到 %v", got)
 	}
 }
 
@@ -40,7 +40,7 @@ func TestApplyUpstreamHints_AnthropicFamilyTakesLatest(t *testing.T) {
 
 	got := cooldownRemainingOf(t, headers, http.StatusTooManyRequests, now)
 	if got < 4*time.Minute {
-		t.Fatalf("应取族内最晚的 reset（约 5 分钟），得到 %v", got)
+		t.Fatalf("应取族内最晚 reset 并截断到最多 5 分钟，得到 %v", got)
 	}
 }
 
@@ -71,10 +71,11 @@ func TestApplyUpstreamHints_OpenAIFamily(t *testing.T) {
 	now := time.Now()
 	headers := http.Header{
 		"X-Ratelimit-Reset-Requests": []string{"6m0s"},
+		"X-Ratelimit-Reset":          []string{"6m0s"},
 	}
 	got := cooldownRemainingOf(t, headers, http.StatusTooManyRequests, now)
-	if got < 5*time.Minute {
-		t.Fatalf("x-ratelimit duration 应生效（约 6 分钟），得到 %v", got)
+	if got > 5*time.Minute || got < 5*time.Minute-time.Second {
+		t.Fatalf("未来 6 分钟 reset 应截断到 5 分钟，得到 %v", got)
 	}
 }
 
@@ -91,14 +92,14 @@ func TestApplyUpstreamHints_PastResetIgnored(t *testing.T) {
 
 func TestApplyUpstreamHints_SuccessPathRemainingExhausted(t *testing.T) {
 	now := time.Now()
-	// 200 响应但配额耗尽：remaining<=1 时仍按 reset 冷却（受 1h 截断）
+	// 配额耗尽仍按 reset 冷却，但超过 5 分钟时截断。
 	headers := http.Header{
 		"Anthropic-Ratelimit-Requests-Remaining": []string{"0"},
 		"Anthropic-Ratelimit-Requests-Reset":     []string{now.Add(30 * time.Minute).Format(time.RFC3339)},
 	}
 	got := cooldownRemainingOf(t, headers, http.StatusOK, now)
-	if got < 29*time.Minute {
-		t.Fatalf("配额耗尽的 200 响应应冷却到 reset，得到 %v", got)
+	if got > 5*time.Minute || got < 5*time.Minute-time.Second {
+		t.Fatalf("额度耗尽 reset 应截断到 5 分钟，得到 %v", got)
 	}
 
 	// remaining 充足时不冷却
@@ -122,8 +123,8 @@ func TestApplyUpstreamHints_NeverShortensExistingCooldown(t *testing.T) {
 	l.mu.Lock()
 	remaining := l.cooldownUntil.Sub(now)
 	l.mu.Unlock()
-	if remaining < 59*time.Minute {
-		t.Fatalf("短指示不应缩短冷却，剩余 %v", remaining)
+	if remaining > 5*time.Minute || remaining < 5*time.Minute-time.Second {
+		t.Fatalf("长 Retry-After 应被截断为 5 分钟，剩余 %v", remaining)
 	}
 }
 

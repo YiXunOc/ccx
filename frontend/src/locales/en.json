@@ -504,6 +504,8 @@
   "channelCard.resumeKey": "Resume",
   "channelCard.keyPaused": "Paused",
   "channelCard.disabledKeyModels": "Restricted key-model pairs (automatic)",
+  "channelCard.runtimeKeyCooldowns": "Keys in runtime cooldown (automatic)",
+  "channelCard.runtimeCooldown": "Runtime cooldown",
   "channelCard.modelNotFound": "Model unavailable",
   "channelCard.groupModelPolicy": "Exclude models by group",
   "channelCard.keyModelPolicy": "Exclude models for this key",

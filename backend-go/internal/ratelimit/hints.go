@@ -44,8 +44,8 @@ func NotifySignal(channelUID, endpointUID, metricsKey, serviceType, channelName 
 
 // maxUpstreamResetDelay 上游重置指示的冷却上限。
 // 异常值（如伪造的 Retry-After: 86400 或周窗口 reset 时间戳）不该冻结渠道一整天，
-// 超过上限的指示截断到上限；更长的硬隔离由持久限制/熔断层负责。
-const maxUpstreamResetDelay = time.Hour
+// 超过上限的指示截断到 5 分钟；更长的硬隔离由持久限制/熔断层负责。
+const maxUpstreamResetDelay = 5 * time.Minute
 
 // ApplyUpstreamHints 从上游响应头解析限流信息，动态调整 limiter 状态。
 //
@@ -55,9 +55,9 @@ const maxUpstreamResetDelay = time.Hour
 //	Anthropic: anthropic-ratelimit-*-reset（RFC3339 / duration / epoch）
 //	OpenAI:    x-ratelimit-reset / x-ratelimit-reset-*（duration / epoch / RFC3339）
 //
-// 所有冷却指示统一截断到 now+1h，只延长不缩短。
+// 所有冷却指示统一截断到 now+5m，只延长不缩短。
 // 非 429 响应上仍保留 remaining 耗尽的探测（anthropic requests remaining<=1、
-// openai remaining-requests<=1），同样受 1h 上限约束。
+// openai remaining-requests<=1），同样受 5m 上限约束。
 func (l *ChannelLimiter) ApplyUpstreamHints(headers http.Header, statusCode int, now time.Time) {
 	if l == nil || headers == nil {
 		return
@@ -152,7 +152,7 @@ func latestUpstreamReset(headers http.Header, now time.Time) (time.Time, bool) {
 
 // parseRetryAfterTime 解析 Retry-After 单值，返回冷却截止时刻。
 // 支持秒整数与 HTTP-date 两种格式。Retry-After 是上游显式退避指示，
-// 超长的合法值（如 86400）保留解析、由 extendCooldownUntil 截断到 1h，
+// 超长的合法值（如 86400）由 extendCooldownUntil 截断到 5m，
 // 而不是丢弃让渠道继续被打。
 func parseRetryAfterTime(value string, now time.Time) (time.Time, bool) {
 	trimmed := strings.TrimSpace(value)
@@ -173,7 +173,7 @@ func parseRetryAfterTime(value string, now time.Time) (time.Time, bool) {
 
 // parseResetValue 解析单个重置头值，兼容四种上游风格：
 // RFC3339 时间戳；Go duration（"1s"/"6m0s"）；epoch 秒/毫秒数值；相对秒数。
-// 过去时间与超上限的相对时长返回无效（超上限的绝对时间仍返回，由上层截断）。
+// 过去时间返回无效；超上限的相对时长和绝对时间均返回，由上层统一截断。
 func parseResetValue(value string, now time.Time) (time.Time, bool) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
@@ -183,7 +183,7 @@ func parseResetValue(value string, now time.Time) (time.Time, bool) {
 		return t, true
 	}
 	if d, err := time.ParseDuration(trimmed); err == nil {
-		if d <= 0 || d > maxUpstreamResetDelay {
+		if d <= 0 {
 			return time.Time{}, false
 		}
 		return now.Add(d), true

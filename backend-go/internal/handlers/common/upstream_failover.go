@@ -2097,7 +2097,7 @@ func TryUpstreamWithAllKeys(
 						continue
 					}
 					failedKeys[apiKey] = true
-					cfgManager.MarkKeyAsFailed(apiKey, executionAPIType)
+					cfgManager.MarkKeyAsFailedWithDetails(apiKey, executionAPIType, transientModel, err.Error())
 					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassRetryable)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 					// 空响应 / 无效响应体 / 首字超时 / 断流都是该渠道-模型确实不可用的表现。

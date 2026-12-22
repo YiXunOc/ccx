@@ -75,7 +75,7 @@ const (
 	defaultConsecutiveRetryableFailuresThreshold int64         = 5
 	defaultHalfOpenSuccessThreshold              int           = 1
 	defaultCircuitBackoffBase                    time.Duration = 30 * time.Second
-	defaultCircuitBackoffMax                     time.Duration = 10 * time.Minute
+	defaultCircuitBackoffMax                     time.Duration = 5 * time.Minute
 	defaultBreakerHealthWindow                   time.Duration = 15 * time.Minute
 	// 流式健康检测默认参数（匹配新均衡策略 = 原温和）
 	defaultStreamFirstContentTimeoutMs = 90000  // HTTP 200 后首个有效内容等待超时（90秒）

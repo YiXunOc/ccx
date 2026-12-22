@@ -1472,6 +1472,35 @@
             </v-list-item>
           </v-list>
         </div>
+
+        <!-- 运行时冷却，跟随自动 Key-模型限制展示；仅内存态，到期自动消失 -->
+        <div v-if="isEditing && visibleRuntimeKeyCooldowns.length" class="mt-4">
+          <div class="d-flex align-center ga-2 mb-2">
+            <v-icon size="small" color="warning">mdi-clock-alert-outline</v-icon>
+            <span class="text-body-2 font-weight-medium text-warning">{{ t('channelCard.runtimeKeyCooldowns') }}</span>
+            <v-chip size="x-small" color="warning" variant="tonal">{{ visibleRuntimeKeyCooldowns.length }}</v-chip>
+          </div>
+          <v-list density="compact" class="rounded-lg" style="max-height: 150px; overflow-y: auto;">
+            <v-list-item
+              v-for="(cooldown, cooldownIdx) in visibleRuntimeKeyCooldowns"
+              :key="'runtime-cooldown-' + cooldownIdx"
+              class="px-3"
+              style="background: rgba(var(--v-theme-warning), 0.04);"
+            >
+              <template #prepend>
+                <v-icon size="small" color="warning" class="mr-2">mdi-key-alert</v-icon>
+              </template>
+              <v-list-item-title class="text-caption font-weight-mono">
+                {{ maskApiKey(cooldown.key) }}
+                <v-chip v-if="cooldown.model" size="x-small" color="primary" variant="tonal" class="ml-1">{{ cooldown.model }}</v-chip>
+              </v-list-item-title>
+              <v-list-item-subtitle class="d-flex align-center ga-1">
+                <v-chip size="x-small" color="warning" variant="tonal">{{ cooldown.reason || t('channelCard.runtimeCooldown') }}</v-chip>
+                <span class="text-caption">{{ t('channelCard.recoverAt') }}: {{ new Date(cooldown.recoverAt).toLocaleString() }}</span>
+              </v-list-item-subtitle>
+            </v-list-item>
+          </v-list>
+        </div>
       </v-card-text>
     </v-card>
 
@@ -1488,6 +1517,7 @@ import type {
   DeepSeekCredentialBalance,
   DisabledKeyInfo,
   DisabledGroupModelInfo,
+  RuntimeKeyCooldown,
   EndpointDetailItem,
   KimiCodeMoney,
   ManagedAccountCredential,
@@ -1530,6 +1560,7 @@ interface Props {
   apiKeys: string[]
   disabledKeys: DisabledKeyInfo[]
   disabledKeyModels?: DisabledKeyModel[]
+  runtimeKeyCooldowns?: RuntimeKeyCooldown[]
   disabledGroupModels?: DisabledGroupModelInfo[]
   pendingGroupModelDisables?: Array<{ key: string; model: string; note?: string }>
   modelOptions?: Array<{ title: string; value: string }>
@@ -1812,6 +1843,7 @@ function stageAvailableModels(row: ChannelApiKeyRow, value: unknown) {
 }
 
 const visibleDisabledKeyModels = computed(() => props.disabledKeyModels || [])
+const visibleRuntimeKeyCooldowns = computed(() => props.runtimeKeyCooldowns || [])
 const visibleDisabledGroupModels = computed(() => props.disabledGroupModels || [])
 const modelOptions = computed(() => props.modelOptions || [])
 const editingQuotaGroup = computed(() => keyRows.value.find(row => row.key === expandedDetailKey.value)?.quotaGroup?.trim() || '')

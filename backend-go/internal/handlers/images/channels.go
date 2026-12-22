@@ -27,7 +27,7 @@ func GetUpstreams(cfgManager *config.ConfigManager) gin.HandlerFunc {
 
 		upstreams := make([]gin.H, len(cfg.ImagesUpstream))
 		for i, up := range cfg.ImagesUpstream {
-			upstreams[i] = common.BuildChannelView(up, i)
+			upstreams[i] = common.BuildChannelView(up, i, cfgManager.GetFailedKeyCooldowns("Images", up.APIKeys))
 		}
 
 		c.JSON(200, gin.H{

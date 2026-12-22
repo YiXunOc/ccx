@@ -95,6 +95,7 @@
                 :api-keys="form.apiKeys"
                 :disabled-keys="visibleDisabledKeys"
                 :disabled-key-models="visibleDisabledKeyModels"
+                :runtime-key-cooldowns="props.channel?.runtimeKeyCooldowns || []"
                 :disabled-group-models="visibleDisabledGroupModels"
                 :pending-group-model-disables="pendingGroupModelDisables"
                 :model-options="targetModelOptions"

@@ -258,8 +258,8 @@ func TestBlacklistKeyWithRecoverAtPrefersFutureUpstreamReset(t *testing.T) {
 	if len(disabled) != 1 {
 		t.Fatalf("len(DisabledAPIKeys) = %d, want 1", len(disabled))
 	}
-	if got := disabled[0].RecoverAt; got != wantRecoverAt {
-		t.Fatalf("RecoverAt = %q, want %q", got, wantRecoverAt)
+	if got, want := disabled[0].RecoverAt, time.Now().Add(5*time.Minute).Truncate(time.Second).Format(time.RFC3339); got != want {
+		t.Fatalf("RecoverAt = %q, want capped %q", got, want)
 	}
 }
 
@@ -281,8 +281,8 @@ func TestMigrateDisabledKeyRecoveryTimesUsesPersistedQuotaMessage(t *testing.T) 
 	if !cm.migrateDisabledKeyRecoveryTimes(now) {
 		t.Fatal("migrateDisabledKeyRecoveryTimes() = false, want true")
 	}
-	if got, want := cm.config.Upstream[0].DisabledAPIKeys[0].RecoverAt, "2026-07-17T23:59:59+08:00"; got != want {
-		t.Fatalf("RecoverAt = %q, want %q", got, want)
+	if got, want := cm.config.Upstream[0].DisabledAPIKeys[0].RecoverAt, now.Add(5*time.Minute).Format(time.RFC3339); got != want {
+		t.Fatalf("RecoverAt = %q, want capped %q", got, want)
 	}
 	if got := cm.config.Upstream[0].DisabledAPIKeys[0].Reason; got != "insufficient_quota" {
 		t.Fatalf("Reason = %q, want insufficient_quota", got)
@@ -482,6 +482,25 @@ func TestMarkKeyAsFailedCoolingWindowAndRecoveryLog(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "已从失败列表中恢复") {
 		t.Fatalf("expected recovery log, got %q", buf.String())
+	}
+}
+
+func TestFailedKeyCooldownSnapshotIncludesOnlyActiveChannelKeys(t *testing.T) {
+	cm := &ConfigManager{
+		failedKeysCache: make(map[string]*FailedKey),
+		keyRecoveryTime: 5 * time.Minute,
+		maxFailureCount: 3,
+	}
+	cm.MarkKeyAsFailedWithDetails("sk-active", "Responses", "gpt-6.1-sol", "upstream_stream_error")
+	cm.MarkKeyAsFailedWithDetails("sk-other", "Responses", "gpt-6.1-sol", "upstream_http_error")
+	cm.MarkKeyAsFailedWithDetails("sk-active", "Chat", "gpt-6.1-sol", "chat_error")
+
+	got := cm.GetFailedKeyCooldowns("Responses", []string{"sk-active"})
+	if len(got) != 1 || got[0].Key != "sk-active" || got[0].Model != "gpt-6.1-sol" || got[0].Reason != "upstream_stream_error" {
+		t.Fatalf("cooldowns = %#v, want only the matching Responses key/model failure", got)
+	}
+	if got[0].RecoverAt.IsZero() || time.Until(got[0].RecoverAt) <= 0 {
+		t.Fatalf("RecoverAt = %v, want future recovery time", got[0].RecoverAt)
 	}
 }
 
@@ -1257,8 +1276,18 @@ func TestDisableGroupModel_EmptyGroupTargetsSingleKey(t *testing.T) {
 func TestDisableKeyModelAndIsKeyModelDisabled(t *testing.T) {
 	cm := newKeyModelTestConfigManager(t)
 
+	before := time.Now()
 	if err := cm.DisableKeyModel("Messages", 0, "sk-a", "gpt-5.6-sol", "model_not_found", "no available channel", ""); err != nil {
 		t.Fatalf("DisableKeyModel() error = %v", err)
+	}
+
+	// 默认自动恢复时间应约为 5 分钟。
+	recoverAt, err := time.Parse(time.RFC3339, cm.GetConfig().Upstream[0].DisabledKeyModels[0].RecoverAt)
+	if err != nil {
+		t.Fatalf("RecoverAt 无效: %v", err)
+	}
+	if want := before.Add(5 * time.Minute); recoverAt.Before(want.Add(-time.Second)) || recoverAt.After(want.Add(time.Second)) {
+		t.Fatalf("默认 RecoverAt = %s, want 约 %s", recoverAt, want)
 	}
 
 	// 命中组合应受限

@@ -33,10 +33,10 @@ const (
 	// 失败序列容量：等于慢速阈值，多余的旧记录对判定无贡献。
 	modelCircuitMaxFailures = modelCircuitSlowFailures
 
-	// 退避参数独立于 Key 级熔断（后者 30s~10min）：模型级隔离范围更窄，
-	// 起步可以更短，但抖动组合要能被拉到更长的隔离期。
+	// 退避参数独立于 Key 级熔断（后者 30s~5min）：模型级隔离范围更窄，
+	// 起步可以更短，但抖动组合要能被拉到 5 分钟隔离期。
 	modelCircuitBackoffBase = 60 * time.Second
-	modelCircuitBackoffMax  = 30 * time.Minute
+	modelCircuitBackoffMax  = 5 * time.Minute
 
 	// 条目在无任何活动后的保留时长，超过则被后台清理回收。
 	modelCircuitStaleAfter = 6 * time.Hour

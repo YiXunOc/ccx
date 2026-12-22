@@ -504,6 +504,8 @@
   "channelCard.resumeKey": "恢复",
   "channelCard.keyPaused": "已暂停",
   "channelCard.disabledKeyModels": "受限的密钥-模型组合（自动）",
+  "channelCard.runtimeKeyCooldowns": "运行时冷却中的密钥（自动）",
+  "channelCard.runtimeCooldown": "运行时冷却",
   "channelCard.modelNotFound": "模型不可用",
   "channelCard.groupModelPolicy": "按组排除模型",
   "channelCard.keyModelPolicy": "排除当前 Key 的模型",

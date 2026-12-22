@@ -203,6 +203,18 @@ describe('ApiKeyManagementSection', () => {
     apiMocks.sha256KeyHash.mockResolvedValue('hash-stub')
   })
 
+  it('renders runtime key cooldowns below automatic key-model restrictions', async () => {
+    const wrapper = mountSection({
+      runtimeKeyCooldowns: [{ key: 'sk-runtime-key-123456', model: 'gpt-6.1-sol', reason: 'upstream_stream_error', failedAt: '2026-12-19T02:01:31Z', recoverAt: '2026-12-19T02:06:31Z' }],
+    })
+    const title = wrapper.text().indexOf('channelCard.runtimeKeyCooldowns')
+    expect(title).toBeGreaterThan(-1)
+    expect(wrapper.text()).toContain('gpt-6.1-sol')
+    expect(wrapper.text()).toContain('upstream_stream_error')
+    expect(wrapper.text()).not.toContain('sk-runtime-key-123456')
+    wrapper.unmount()
+  })
+
   it('renders opportunistic chip on key row', async () => {
     const wrapper = mountSection({
       apiKeys: ['sk-1'],
