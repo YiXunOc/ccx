@@ -504,6 +504,8 @@
   "channelCard.resumeKey": "Lanjutkan",
   "channelCard.keyPaused": "Dijeda",
   "channelCard.disabledKeyModels": "Pasangan key-model dibatasi (otomatis)",
+  "channelCard.runtimeKeyCooldowns": "Key dalam cooldown runtime (otomatis)",
+  "channelCard.runtimeCooldown": "Cooldown runtime",
   "channelCard.modelNotFound": "Model tidak tersedia",
   "channelCard.groupModelPolicy": "Kecualikan model per grup",
   "channelCard.keyModelPolicy": "Kecualikan model untuk key ini",

@@ -71,7 +71,7 @@ func performGeminiHandlerRequest(t *testing.T, router *gin.Engine, model string,
 	return w
 }
 
-func TestGeminiOverflowUsesSelectedModelOnWire(t *testing.T) {
+func TestGeminiOverflowKeepsOriginalModelOnWire(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var wirePath string
 	var wireBody map[string]json.RawMessage
@@ -99,7 +99,7 @@ func TestGeminiOverflowUsesSelectedModelOnWire(t *testing.T) {
 	router := gin.New()
 	router.POST("/v1beta/models/*modelAction", Handler(&config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1024 * 1024}, cm, sch))
 	got := performGeminiHandlerRequest(t, router, "request", `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
-	if got.Code != http.StatusOK || wirePath != "/v1beta/models/selected-big:generateContent" {
+	if got.Code != http.StatusOK || wirePath != "/v1beta/models/request:generateContent" {
 		t.Fatalf("status=%d path=%q body=%s", got.Code, wirePath, got.Body.String())
 	}
 	if _, hasModel := wireBody["model"]; hasModel {
