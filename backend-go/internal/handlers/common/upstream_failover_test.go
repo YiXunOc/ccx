@@ -923,16 +923,32 @@ func TestTryUpstreamWithAllKeysMappedModelSurvivesSystemNormalization(t *testing
 	}
 }
 
-// TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough 白名单终审放弃 override 后
-// target 已置 nil，后续 effort 决策记录不得再解引用它（64e366de 引入的 nil deref 回归：
-// 终审冲突路径此前从未被走到，messages 流量首次踩中即整进程 SIGSEGV）。
-func TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough(t *testing.T) {
+// 只有当前 key、执行协议和实际模型的负证据能阻止发送。
+func TestTryUpstreamWithAllKeysToolCallEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		negativeModels        []string
+		secondKey             bool
+		wantModel, wantReason string
+	}{
+		{"unknown_keeps_override", nil, false, "glm-5.2", ""},
+		{"negative_override_only", []string{"glm-5.2"}, false, "claude-opus-4-8", "tool_call_unsupported"},
+		{"negative_exhausts_single_key", []string{"glm-5.2", "claude-opus-4-8"}, false, "", "tool_call_unsupported"},
+		{"negative_skips_to_second_key", []string{"glm-5.2", "claude-opus-4-8"}, true, "glm-5.2", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testToolCallOverrideEvidence(t, tc.negativeModels, tc.secondKey, tc.wantModel, tc.wantReason)
+		})
+	}
+}
+
+func testToolCallOverrideEvidence(t *testing.T, negativeModels []string, secondKey bool, wantModel, wantReason string) {
 	restore := config.SwapSharedChannelCompatCacheForTest(config.NewChannelCompatCache())
 	defer restore()
 
 	gin.SetMode(gin.TestMode)
 
-	upstreamRequests := make(chan map[string]interface{}, 1)
+	upstreamRequests := make(chan map[string]interface{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -940,17 +956,22 @@ func TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough(t *testing.T) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
+		request["fixtureKey"] = r.Header.Get("X-Test-Key")
 		upstreamRequests <- request
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
 
+	keys := []string{"test-tool-evidence-first"}
+	if secondKey {
+		keys = append(keys, "test-tool-evidence-second")
+	}
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
 		Name:        "tool-whitelist-conflict-test",
 		ChannelUID:  "ch-tool-wl-conflict",
 		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-tool-wl-conflict"},
+		APIKeys:     keys,
 		Status:      "active",
 		ServiceType: "openai",
 		AutoManaged: true,
@@ -960,19 +981,19 @@ func TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough(t *testing.T) {
 	cfg := cfgManager.GetConfig()
 	upstream := &cfg.Upstream[0]
 
-	// 播种白名单：本路由存在运行期验证组合（kimi-k3），override 目标 glm-5.2 不在其中
-	// → 终审冲突，放弃 override 透传原始模型。executionKind 随渠道转换可能是
-	// messages 或 chat，两种身份都播（查询侧集合为空会 fail-open，模型断言会
-	// 立即暴露播种与实际查询 kind 不一致）。
+	// 正向验证只属于其他模型；负证据只注入第一把测试 key。
 	for _, kind := range []string{"messages", "chat"} {
 		routeIdentity := config.ToolRouteIdentity(upstream, kind)
 		if routeIdentity == "" {
 			t.Fatal("route identity should not be empty")
 		}
+		for _, model := range negativeModels {
+			config.SharedChannelCompatCache().Record(routeIdentity, autopilot.KeyHashFromAPIKey(upstream.APIKeys[0]), model,
+				config.TraitNoToolCallSupport, true, config.CompatSourceProbe, "forced tool probe produced no call")
+		}
 		config.SharedChannelCompatCache().Record(routeIdentity, "kh_test", "kimi-k3",
 			config.TraitVerifiedToolCalls, true, config.CompatSourceRuntimeSignal, "test seed")
-		// 两个独立验证路由后才进入协议级排他；第二个路由模拟已有其他渠道的
-		// 运行期成功证据，确保本测试覆盖 override 的白名单冲突分支。
+		// 两个已验证路由也不能否决未验证目标。
 		config.SharedChannelCompatCache().Record("lc-other#"+kind, "kh_other", "kimi-k3",
 			config.TraitVerifiedToolCalls, true, config.CompatSourceRuntimeSignal, "test seed")
 	}
@@ -1005,8 +1026,12 @@ func TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL,
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL,
 				bytes.NewReader(GetEffectiveRequestBody(c, nil)))
+			if err == nil {
+				req.Header.Set("X-Test-Key", apiKey)
+			}
+			return req, err
 		},
 		func(string) {},
 		nil,
@@ -1022,16 +1047,31 @@ func TestTryUpstreamWithAllKeysToolWhitelistConflictPassthrough(t *testing.T) {
 		WithEndpointAttemptPolicy(policy),
 	)
 
-	if !handled || successKey != "sk-tool-wl-conflict" || failoverErr != nil || lastErr != nil {
-		t.Fatalf("unexpected failover result: handled=%v key=%q failoverErr=%v lastErr=%v", handled, successKey, failoverErr, lastErr)
+	if reason, _ := c.Get("mappingFailReason"); reason != wantReason {
+		t.Fatalf("mappingFailReason = %v, want %q", reason, wantReason)
 	}
-
-	gotRequest := <-upstreamRequests
-	if gotRequest["model"] != "claude-opus-4-8" {
-		t.Fatalf("upstream request model = %v, want claude-opus-4-8（白名单冲突应放弃 override 透传）", gotRequest["model"])
+	if wantModel == "" {
+		if handled || successKey != "" {
+			t.Fatalf("known-negative key succeeded: handled=%v err=%v", handled, lastErr)
+		}
+	} else {
+		wantKey := keys[len(keys)-1]
+		if !handled || successKey != wantKey || failoverErr != nil || lastErr != nil {
+			t.Fatalf("unexpected result: handled=%v failoverErr=%v lastErr=%v", handled, failoverErr, lastErr)
+		}
+		select {
+		case got := <-upstreamRequests:
+			if got["model"] != wantModel || got["fixtureKey"] != wantKey {
+				t.Fatalf("unexpected wire model or fixture key: model=%v", got["model"])
+			}
+		default:
+			t.Fatal("expected one upstream request")
+		}
 	}
-	if reason, _ := c.Get("mappingFailReason"); reason != "tool_whitelist_conflict" {
-		t.Fatalf("mappingFailReason = %v, want tool_whitelist_conflict", reason)
+	select {
+	case got := <-upstreamRequests:
+		t.Fatalf("unexpected upstream request: model=%v", got["model"])
+	default:
 	}
 	if src, _ := c.Get("effortDecisionSource"); src != "passthrough" {
 		t.Fatalf("effortDecisionSource = %v, want passthrough", src)

@@ -879,24 +879,17 @@ func TryUpstreamWithAllKeys(
 					}
 				}
 				if target != nil && target.Model != "" {
-					// 白名单终审：override target 可能来自 policy 构建期的预解析缓存
-					// （targetByUID/ModelByUID 等 map，其构建时机与评分来源不经本次请求的
-					// ResolveModel 过滤）。带工具请求的 override 目标必须在路由白名单内
-					// （该路由存在运行期验证组合时），否则放弃 override 按原始模型透传——
-					// 后续 404/不支持走正常 failover，优于把流量交给未验证组合交付伪工具标记。
-					// 白名单按稳定路由身份（逻辑渠道×执行协议）查询。
+					// override 目标可能来自 policy 构建期预解析缓存，未经过本次请求
+					// 的模型过滤；只有同一路由×模型明确工具调用负向实测时才拒绝。
+					// 未进入正向白名单仅代表未知，不能据此否定其工具能力。
 					if BodyHasTools(requestBody) {
 						if wlCache := config.SharedChannelCompatCache(); wlCache != nil {
 							routeIdentity := config.ToolRouteIdentity(upstream, string(executionKind))
-							if routes := wlCache.VerifiedToolCallRoutesForExclusive(string(executionKind), true); len(routes) > 0 && routes[routeIdentity] {
-								if verified := wlCache.VerifiedToolCallModelsForChannel(routeIdentity, true); len(verified) > 0 && !verified[strings.ToLower(target.Model)] {
-									RequestLogf(c, "[%s-AutoModel] override %s -> %s 不在工具白名单内，放弃 override 按原始模型透传（渠道 %s 白名单 %d 组合）",
-										apiType, model, target.Model, upstream.Name, len(verified))
-									target = nil
-									// 外层 else-if 只在未进入本块时消费 mappingFailReason，
-									// 冲突原因须直接落 context 才不会静默丢失。
-									c.Set("mappingFailReason", "tool_whitelist_conflict")
-								}
+							if state, ok := wlCache.Trait(routeIdentity, keyHash, target.Model, config.TraitNoToolCallSupport); ok && state.Enabled {
+								RequestLogf(c, "[%s-AutoModel] override %s -> %s 有工具调用不支持实测记录，放弃 override 按原始模型透传（渠道 %s）",
+									apiType, model, target.Model, upstream.Name)
+								target = nil
+								c.Set("mappingFailReason", "tool_call_unsupported")
 							}
 						}
 					}
@@ -946,6 +939,20 @@ func TryUpstreamWithAllKeys(
 					c.Set("mappingFailReason", mappingFailReason)
 					RequestLogf(c, "[%s-AutoModel] endpoint=%s 自动映射未命中，按原始模型透传: model=%s reason=%s",
 						apiType, euid, model, mappingFailReason)
+				}
+			}
+
+			// 工具能力负面实测必须与本次真正发送的 key、协议、模型完全匹配。
+			// 映射目标被拒后可能回退原始模型；仅在回退模型也被实测拒绝时跳过 key。
+			if BodyHasTools(attemptBody) {
+				if cache := config.SharedChannelCompatCache(); cache != nil {
+					routeIdentity := config.ToolRouteIdentity(upstream, string(executionKind))
+					keyHash := autopilot.KeyHashFromAPIKey(apiKey)
+					if state, ok := cache.Trait(routeIdentity, keyHash, attemptModel, config.TraitNoToolCallSupport); ok && state.Enabled {
+						failedKeys[apiKey] = true
+						logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "tool_call_capability", "measured_unsupported")
+						continue
+					}
 				}
 			}
 

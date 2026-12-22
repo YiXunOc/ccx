@@ -25,6 +25,8 @@ type RoutingPlanCandidate struct {
 	ScoredCandidate
 	Selected           bool     `json:"selected"`
 	FilterReasons      []string `json:"filterReasons,omitempty"`
+	ToolCallSupport    string   `json:"toolCallSupport,omitempty"`
+	ToolCallEvidence   string   `json:"toolCallEvidence,omitempty"`
 	MappedModel        string   `json:"mappedModel,omitempty"`
 	MappingSource      string   `json:"mappingSource,omitempty"`
 	MappingReason      string   `json:"mappingReason,omitempty"`
@@ -369,6 +371,8 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 			ScoredCandidate:       se.scored,
 			Selected:              len(reasons) == 0,
 			FilterReasons:         reasons,
+			ToolCallSupport:       se.entry.ToolCallSupport.String(),
+			ToolCallEvidence:      se.entry.ToolCallEvidence,
 			MappedModel:           se.entry.MappedModel,
 			MappingSource:         se.entry.MappingSource,
 			MappingReason:         se.entry.MappingReason,
@@ -512,6 +516,8 @@ func (r *SmartRouter) recordDryRunTrace(plan *RoutingPlan, candidatesBefore, can
 	for _, candidate := range plan.Candidates {
 		traceCandidates = append(traceCandidates, RoutingCandidate{
 			ChannelUID:            candidate.ChannelUID,
+			ToolCallSupport:       candidate.ToolCallSupport,
+			ToolCallEvidence:      candidate.ToolCallEvidence,
 			ChannelName:           candidate.ChannelName,
 			KeyMask:               candidate.KeyMask,
 			MappedModel:           candidate.MappedModel,
@@ -1070,6 +1076,8 @@ func (r *SmartRouter) executeFilter(
 		sc := se.scored
 		candidate := RoutingCandidate{
 			ChannelUID:            e.ChannelUID,
+			ToolCallSupport:       e.ToolCallSupport.String(),
+			ToolCallEvidence:      e.ToolCallEvidence,
 			ChannelName:           e.ChannelName,
 			CandidateKey:          e.CandidateKey,
 			ExecutionKind:         e.ChannelKind,
@@ -1342,8 +1350,10 @@ type channelScoreEntry struct {
 	DomainProfiles    []ModelProfile
 	SupportsVision    bool // 渠道是否支持识图（模型注册表 + 画像聚合 + 手动配置覆盖）
 	SupportsDocument  bool // 渠道是否支持文档（PDF 等，模型注册表来源，无画像聚合来源）
-	SupportsToolCalls bool // 渠道是否支持工具调用（模型注册表 + 画像聚合）
-	SupportsReasoning bool // 渠道是否支持推理（模型注册表 + 画像聚合）
+	SupportsToolCalls bool // legacy positive capability hint
+	ToolCallSupport   CapabilitySupport
+	ToolCallEvidence  string // static_model_prior | key_negative_probe/error/runtime | unknown
+	SupportsReasoning bool   // 渠道是否支持推理（模型注册表 + 画像聚合）
 	// SupportsSeverityClass 能否完成格式约束型安全分类请求。注册表无此维度，
 	// 构造处必须显式置 true（零值 false 会把分类请求的全部候选杀光），
 	// 仅运行期实测负结论（TraitNoSeverityClass）收紧为 false。
@@ -2019,6 +2029,12 @@ func (r *SmartRouter) buildChannelEntryForKey(
 			entry.SupportsVision = capability.Capabilities["vision"]
 			entry.SupportsDocument = capability.Capabilities["document"]
 			entry.SupportsToolCalls = capability.Capabilities["toolCalls"]
+			// 模型级静态声明不是该渠道×执行协议的端到端负向实测。
+			// 只有正向声明可作为先验；缺失或 false 均保持 unknown。
+			if capability.Capabilities["toolCalls"] || capability.Capabilities["tool_calls"] || capability.Capabilities["tools"] {
+				entry.ToolCallSupport = CapabilitySupportSupported
+				entry.ToolCallEvidence = "static_model_prior"
+			}
 			entry.SupportsReasoning = upstreamCapabilitySupportsReasoning(capability)
 		}
 	}
@@ -2035,32 +2051,17 @@ func (r *SmartRouter) buildChannelEntryForKey(
 	if learnedDocumentUnsupported(channelUID, actualModel) {
 		entry.SupportsDocument = false
 	}
-	// 工具调用同款：能力测试探针/运行期负信号实测不能执行工具调用的渠道×模型，
-	// 带工具请求经工具硬约束自动规避（docs/specs/tool-call-capability.md）。
-	// 工具能力记忆按稳定路由身份存取（逻辑渠道×协议，物理 UID 重铸不失效）。
-	toolRoute := config.ToolRouteIdentity(upstream, channelKind)
-	if learnedToolCallUnsupported(toolRoute, actualModel) {
-		entry.SupportsToolCalls = false
+	// 负向实测只对本 key×执行协议×模型生效；无 key 行保持未知/静态先验。
+	if keyCand != nil {
+		if cache := config.SharedChannelCompatCache(); cache != nil {
+			if state, ok := cache.Trait(config.ToolRouteIdentity(upstream, channelKind), keyCand.KeyHash, actualModel, config.TraitNoToolCallSupport); ok && state.Enabled {
+				entry.SupportsToolCalls = false
+				entry.ToolCallSupport = CapabilitySupportUnsupported
+				entry.ToolCallEvidence = "key_negative_" + state.Source
+			}
+		}
 	}
-	// 工具调用正向白名单（两级收紧，经既有工具硬约束剔除）：
-	// 1) 渠道间排他——该协议上全局存在任一「运行期 auto 实测真实工具调用」路由时，
-	//    非白名单路由的候选行不再承接带工具请求。伪工具标记方言是开放长尾
-	//    （qwen/deepseek/glm/atc 各族 auto 下文本化），负向清单打地鼠，
-	//    白名单路由排他才是根治；该协议无任何白名单路由时 fail-open（冷启动不堵）。
-	//    按协议独立判定——messages 流量不被 responses 证据锁死，反之亦然。
-	// 2) 路由内白名单——白名单路由内只放行验证过的模型组合。
-	// 影子候选行直接携带模型（不经 resolver 过滤），必须在此收紧。
-	if routes := verifiedToolCallRoutes(channelKind); len(routes) > 0 && !routes[toolRoute] {
-		entry.SupportsToolCalls = false
-	} else if verified := verifiedToolCallModels(toolRoute); len(verified) > 0 && !verified[strings.ToLower(actualModel)] {
-		entry.SupportsToolCalls = false
-	}
-	// 协议端点学习同款收紧：已学到「渠道×模型×此执行协议端点不可用」的组合，
-	// 带工具请求同样规避——竞速影子候选行直接携带模型，不经 resolver 的
-	// probedModelsAnyEndpoint 过滤，须在候选行构建处同步收紧。
-	if learnedProtocolUnsupported(channelUID, channelKind, actualModel) {
-		entry.SupportsToolCalls = false
-	}
+	// 白名单外只表示尚未获得正向实测，不能据此硬拒绝。
 	// 安全分类同款：实测无法完成 </severity> 格式分类的渠道×模型，
 	// 分类形状请求经 CapabilityFloor 硬约束自动规避（docs/specs/severity-class-capability.md）。
 	if learnedSeverityClassUnsupported(channelUID, actualModel) {
@@ -2725,7 +2726,7 @@ func routingHardConstraintReasons(profile *RequestProfile, entry *channelScoreEn
 
 	// CapabilityFloor 四项硬约束（工具调用、推理、安全分类、上下文窗口）
 	reasons = append(reasons, CapabilityFloorReasons(CandidateCapabilities{
-		SupportsToolCalls:     entry.SupportsToolCalls,
+		ToolCallSupport:       entry.ToolCallSupport,
 		SupportsReasoning:     entry.SupportsReasoning,
 		SupportsSeverityClass: entry.SupportsSeverityClass,
 		ContextWindowTokens:   entry.ContextWindowTokens,

@@ -6,7 +6,40 @@ import (
 
 // ── CapabilityFloorReasons 测试 ──
 
+func TestMergeCapabilitySupport(t *testing.T) {
+	cases := []struct {
+		name                    string
+		current, evidence, want CapabilitySupport
+	}{
+		{"unknown stays unknown on unknown", CapabilitySupportUnknown, CapabilitySupportUnknown, CapabilitySupportUnknown},
+		{"unknown accepts supported evidence", CapabilitySupportUnknown, CapabilitySupportSupported, CapabilitySupportSupported},
+		{"unknown accepts explicit negative evidence", CapabilitySupportUnknown, CapabilitySupportUnsupported, CapabilitySupportUnsupported},
+		{"explicit negative cannot be overwritten by positive", CapabilitySupportUnsupported, CapabilitySupportSupported, CapabilitySupportUnsupported},
+		{"supported accepts explicit negative evidence", CapabilitySupportSupported, CapabilitySupportUnsupported, CapabilitySupportUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeCapabilitySupport(tc.current, tc.evidence); got != tc.want {
+				t.Fatalf("mergeCapabilitySupport() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCapabilityFloorReasons(t *testing.T) {
+	unknown := CapabilitySupportUnknown
+	unsupported := CapabilitySupportUnsupported
+	supported := CapabilitySupportSupported
+	if got := CapabilityFloorReasons(CandidateCapabilities{ToolCallSupport: unknown}, &RequestProfile{ToolUseNeed: true}); len(got) != 0 {
+		t.Fatalf("unknown tool capability must not filter candidate, got %v", got)
+	}
+	if got := CapabilityFloorReasons(CandidateCapabilities{ToolCallSupport: unsupported}, &RequestProfile{ToolUseNeed: true}); len(got) != 1 || got[0] != "工具调用能力不满足" {
+		t.Fatalf("explicit unsupported capability must filter candidate, got %v", got)
+	}
+	if got := CapabilityFloorReasons(CandidateCapabilities{ToolCallSupport: supported}, &RequestProfile{ToolUseNeed: true}); len(got) != 0 {
+		t.Fatalf("supported tool capability must pass, got %v", got)
+	}
+
 	tests := []struct {
 		name     string
 		caps     CandidateCapabilities
@@ -24,13 +57,13 @@ func TestCapabilityFloorReasons(t *testing.T) {
 		// -- 工具调用 --
 		{
 			name:    "需要工具调用且候选支持 -> 通过",
-			caps:    CandidateCapabilities{SupportsToolCalls: true},
+			caps:    CandidateCapabilities{ToolCallSupport: CapabilitySupportSupported},
 			profile: &RequestProfile{ToolUseNeed: true},
 			wantLen: 0,
 		},
 		{
 			name:     "需要工具调用但候选不支持 -> 不满足",
-			caps:     CandidateCapabilities{SupportsToolCalls: false},
+			caps:     CandidateCapabilities{ToolCallSupport: CapabilitySupportUnsupported},
 			profile:  &RequestProfile{ToolUseNeed: true},
 			wantLen:  1,
 			wantMsgs: []string{"工具调用能力不满足"},
@@ -60,7 +93,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 		{
 			name: "工具+推理+上下文三项全不满足 -> 三条 reason",
 			caps: CandidateCapabilities{
-				SupportsToolCalls:   false,
+				ToolCallSupport:     CapabilitySupportUnsupported,
 				SupportsReasoning:   false,
 				ContextWindowTokens: 32000,
 			},
@@ -75,7 +108,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 		{
 			name: "工具+推理两项不满足",
 			caps: CandidateCapabilities{
-				SupportsToolCalls:   false,
+				ToolCallSupport:     CapabilitySupportUnsupported,
 				SupportsReasoning:   false,
 				ContextWindowTokens: 200000,
 			},
@@ -90,7 +123,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 		{
 			name: "工具+推理两项不满足",
 			caps: CandidateCapabilities{
-				SupportsToolCalls:   false,
+				ToolCallSupport:     CapabilitySupportUnsupported,
 				SupportsReasoning:   true,
 				ContextWindowTokens: 50000,
 			},

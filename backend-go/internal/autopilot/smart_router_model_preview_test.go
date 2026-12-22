@@ -147,6 +147,7 @@ func TestBuildPlanAutoResolvePreviewRespectsCapabilityFloor(t *testing.T) {
 	defer cleanup()
 	profile := glmPreviewProfile()
 	profile.SupportsToolCalls = false
+	profile.ToolCallSupport = CapabilitySupportUnsupported
 	store := newModelPreviewStore(t, profile)
 	router := NewSmartRouter(nil, nil, nil, cfgManager)
 	router.SetModelResolver(NewModelResolver(store, cfgManager))
@@ -344,6 +345,7 @@ func TestResolveModelSupportWithFloorRejectsMissingHardCapability(t *testing.T) 
 	defer cleanup()
 	profile := glmPreviewProfile()
 	profile.SupportsToolCalls = false
+	profile.ToolCallSupport = CapabilitySupportUnsupported
 	resolver := NewModelResolver(newModelPreviewStore(t, profile), cfgManager)
 	manager := &Manager{cfgManager: cfgManager, modelResolver: resolver}
 	upstream := cfgManager.GetConfig().Upstream[0]

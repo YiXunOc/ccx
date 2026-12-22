@@ -783,40 +783,10 @@ func filterSeverityClassCapable(profiles []ModelProfile, channelUID string) []Mo
 	return eligible
 }
 
-// filterLearnedToolCallCapable 带工具请求的候选过滤（两级）：
-//  1. 白名单模式：路由内存在任一「实测真实工具调用」组合（TraitVerifiedToolCalls，
-//     探针/运行期正向证据）时，候选只从验证组合中产生——伪工具标记方言是开放
-//     长尾（qwen/deepseek/glm 各族 auto 下文本化工具调用），负向清单打地鼠，
-//     正向白名单才是根治；验证组合与候选无交集时回退黑名单逻辑（不空转）。
-//  2. 黑名单模式：剔除实测不能执行工具调用的组合（TraitNoToolCallSupport）。
-//
-// routeIdentity 为 config.ToolRouteIdentity 的返回值（逻辑渠道×协议的稳定身份，
-// 调用方负责从物理 UID 翻译），直接作为兼容性记忆的键使用。
-// 画像的 SupportsToolCalls 来自注册表静态表，覆盖不了「静态宣称支持、渠道实例
-// 实际不执行（假成功/幻觉工具输出）」的组合——这类只能靠学习规避。
-// 与 filterSeverityClassCapable 对称：带工具请求在替代映射阶段即避开。
-func filterLearnedToolCallCapable(profiles []ModelProfile, routeIdentity string) []ModelProfile {
-	if verified := verifiedToolCallModels(routeIdentity); len(verified) > 0 {
-		whitelisted := make([]ModelProfile, 0, len(profiles))
-		for _, p := range profiles {
-			if verified[strings.ToLower(p.ModelID)] {
-				whitelisted = append(whitelisted, p)
-			}
-		}
-		if len(whitelisted) > 0 {
-			return whitelisted
-		}
-		// 验证组合不在当前候选集（画像/清单漂移）：回退黑名单逻辑，
-		// 不因白名单存在而空转阻塞请求。
-	}
-	eligible := make([]ModelProfile, 0, len(profiles))
-	for _, p := range profiles {
-		if learnedToolCallUnsupported(routeIdentity, p.ModelID) {
-			continue
-		}
-		eligible = append(eligible, p)
-	}
-	return eligible
+// filterLearnedToolCallCapable 在尚未绑定 key 的模型解析阶段保持候选。
+// 工具能力负面记忆按 key 记录；由候选行和执行阶段在选定 key 后精确判断。
+func filterLearnedToolCallCapable(profiles []ModelProfile, _ string) []ModelProfile {
+	return profiles
 }
 
 func filterByCapabilityFloorInternal(profiles []ModelProfile, floor CapabilityFloor, enforceQuality bool, requestModel string) []ModelProfile {
@@ -836,7 +806,7 @@ func filterByCapabilityFloorInternal(profiles []ModelProfile, floor CapabilityFl
 		if floor.NeedsDocument && !p.SupportsDocument {
 			continue
 		}
-		if floor.NeedsToolCalls && !p.SupportsToolCalls {
+		if floor.NeedsToolCalls && p.ToolCallSupport == CapabilitySupportUnsupported {
 			continue
 		}
 		if enforceQuality && qualityTierRank(p.QualityTier) < qualityTierRank(floor.MinQualityTier) {
@@ -1644,6 +1614,7 @@ func (r *ModelResolver) refreshAutoDiscoveryCapabilities(
 		oldVision := profile.SupportsVision
 		oldDocument := profile.SupportsDocument
 		oldTools := profile.SupportsToolCalls
+		oldToolSupport := profile.ToolCallSupport
 		oldReasoning := profile.SupportsReasoning
 		oldEffortControl := profile.SupportsEffortControl
 		oldEffortLevels := append([]EffortLevel(nil), profile.SupportedEffortLevels...)
@@ -1655,7 +1626,7 @@ func (r *ModelResolver) refreshAutoDiscoveryCapabilities(
 		if oldFamily != profile.ModelFamily || oldQuality != profile.QualityTier ||
 			oldContext != profile.ContextTokens || oldVision != profile.SupportsVision ||
 			oldDocument != profile.SupportsDocument ||
-			oldTools != profile.SupportsToolCalls || oldReasoning != profile.SupportsReasoning ||
+			oldTools != profile.SupportsToolCalls || oldToolSupport != profile.ToolCallSupport || oldReasoning != profile.SupportsReasoning ||
 			oldEffortControl != profile.SupportsEffortControl ||
 			!slices.Equal(oldEffortLevels, profile.SupportedEffortLevels) {
 			profile.UpdatedAt = time.Now()

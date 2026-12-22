@@ -1132,14 +1132,15 @@ type ModelProfile struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 
 	// ── 能力 ──
-	ModelFamily       ModelFamily `json:"modelFamily"` // 派系，从注册表推导
-	QualityTier       QualityTier `json:"qualityTier"` // 基于模型族的质量档
-	SpeedTier         SpeedTier   `json:"speedTier"`
-	ContextTokens     int         `json:"contextTokens"`
-	SupportsVision    bool        `json:"supportsVision"`
-	SupportsDocument  bool        `json:"supportsDocument"`
-	SupportsToolCalls bool        `json:"supportsToolCalls"`
-	SupportsReasoning bool        `json:"supportsReasoning"`
+	ModelFamily       ModelFamily       `json:"modelFamily"` // 派系，从注册表推导
+	QualityTier       QualityTier       `json:"qualityTier"` // 基于模型族的质量档
+	SpeedTier         SpeedTier         `json:"speedTier"`
+	ContextTokens     int               `json:"contextTokens"`
+	SupportsVision    bool              `json:"supportsVision"`
+	SupportsDocument  bool              `json:"supportsDocument"`
+	SupportsToolCalls bool              `json:"supportsToolCalls"`         // 旧展示字段；不能据此推断明确不支持
+	ToolCallSupport   CapabilitySupport `json:"toolCallSupport,omitempty"` // 旧画像缺字段按 unknown 读取
+	SupportsReasoning bool              `json:"supportsReasoning"`
 
 	// ── 上游供应商质量（同模型在不同上游的质量差异）──
 	ProviderQualityScore        float64 `json:"providerQualityScore,omitempty"`        // 0.0-1.0
@@ -1185,8 +1186,12 @@ func applyUpstreamModelCapability(profile *ModelProfile, capability config.Upstr
 	profile.ContextTokens = capability.ContextWindowTokens
 	profile.SupportsVision = capability.Capabilities["vision"]
 	profile.SupportsDocument = capability.Capabilities["document"]
-	profile.SupportsToolCalls = capability.Capabilities["toolCalls"] ||
-		capability.Capabilities["tool_calls"] || capability.Capabilities["tools"]
+	// 模型级静态 false 或缺失都不能证明渠道×协议的端到端工具能力不支持。
+	profile.ToolCallSupport = CapabilitySupportUnknown
+	if capability.Capabilities["toolCalls"] || capability.Capabilities["tool_calls"] || capability.Capabilities["tools"] {
+		profile.ToolCallSupport = CapabilitySupportSupported
+	}
+	profile.SupportsToolCalls = profile.ToolCallSupport == CapabilitySupportSupported
 	profile.SupportsReasoning = upstreamCapabilitySupportsReasoning(capability)
 	// ReasoningEfforts 是上游原生档位声明，统一映射到路由使用的 EffortLevel。
 	// 每次应用能力时先清空旧值，避免注册表撤销档位后存量画像继续宣称可控。

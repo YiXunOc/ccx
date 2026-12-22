@@ -53,13 +53,13 @@ func TestFilterLearnedToolCallCapable(t *testing.T) {
 		{ModelID: "also-good"},
 	}
 	got := filterLearnedToolCallCapable(profiles, "ch_a")
-	if len(got) != 2 || got[0].ModelID != "good-model" || got[1].ModelID != "also-good" {
-		t.Fatalf("应剔除 bad-model，保留其余，got %v", got)
+	if len(got) != 3 {
+		t.Fatalf("尚未绑定 key，不能因其他 key 的负面记录剔除模型，got %v", got)
 	}
 
 	all := []ModelProfile{{ModelID: "bad-model"}}
-	if got := filterLearnedToolCallCapable(all, "ch_a"); len(got) != 0 {
-		t.Fatalf("全部剔除时应为空，got %v", got)
+	if got := filterLearnedToolCallCapable(all, "ch_a"); len(got) != 1 {
+		t.Fatalf("尚未绑定 key 时保留候选，got %v", got)
 	}
 }
 
@@ -85,17 +85,17 @@ func TestFilterLearnedToolCallCapableWhitelistMode(t *testing.T) {
 	// 无白名单记录：黑名单模式（fail-open，不堵冷启动渠道）
 	verifiedToolCallModelsLookup = func(string) map[string]bool { return nil }
 	got := filterLearnedToolCallCapable(profiles, "ch_a")
-	if len(got) != 2 || got[0].ModelID != "plain-model" || got[1].ModelID != "Good-Model" {
-		t.Fatalf("无白名单时应保持黑名单模式，got %v", got)
+	if len(got) != 3 {
+		t.Fatalf("尚未绑定 key 时不得因其他 key 负面记录剔除模型，got %v", got)
 	}
 
-	// 白名单存在：候选只从验证组合产生（大小写不敏感），黑名单/未验证全部出局
+	// 白名单存在：未验证不等于明确不支持；仅排除负向实测组合。
 	verifiedToolCallModelsLookup = func(string) map[string]bool {
 		return map[string]bool{"good-model": true}
 	}
 	got = filterLearnedToolCallCapable(profiles, "ch_a")
-	if len(got) != 1 || got[0].ModelID != "Good-Model" {
-		t.Fatalf("白名单模式应只留验证组合，got %v", got)
+	if len(got) != 3 {
+		t.Fatalf("未绑定 key 的模型解析应保留全部候选，got %v", got)
 	}
 
 	// 验证组合与候选无交集：回退黑名单逻辑，不空转
@@ -103,8 +103,8 @@ func TestFilterLearnedToolCallCapableWhitelistMode(t *testing.T) {
 		return map[string]bool{"other-model": true}
 	}
 	got = filterLearnedToolCallCapable(profiles, "ch_a")
-	if len(got) != 2 {
-		t.Fatalf("白名单无交集时应回退黑名单模式，got %v", got)
+	if len(got) != 3 {
+		t.Fatalf("白名单无交集时仍不得因其他 key 的负记录删模型，got %v", got)
 	}
 }
 
@@ -195,7 +195,10 @@ func TestFilterLearnedToolCallCapableSurvivesUIDRemint(t *testing.T) {
 		{ModelID: "Kimi-K3"},       // 验证组合（大小写归一）
 	}
 	got := filterLearnedToolCallCapable(profiles, resolver.toolRouteIdentity(gen2.ChannelUID, "responses"))
-	if len(got) != 1 || got[0].ModelID != "Kimi-K3" {
-		t.Fatalf("重铸后白名单应继续只放行验证组合，got %v", got)
+	if len(got) != 2 || got[0].ModelID != "glm-5.3-flash" || got[1].ModelID != "Kimi-K3" {
+		t.Fatalf("重铸后未验证组合仍为未知，不应被排除，got %v", got)
+	}
+	if verified := cache.VerifiedToolCallModelsForChannel(resolver.toolRouteIdentity(gen2.ChannelUID, "responses"), true); !verified["kimi-k3"] {
+		t.Fatalf("跨重铸后正向证据仍应可查，got %v", verified)
 	}
 }

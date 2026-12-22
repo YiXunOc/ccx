@@ -90,6 +90,9 @@ type RoutingCandidate struct {
 
 	// 被过滤的原因列表（非空表示该候选被过滤掉）
 	FilterReasons []string `json:"filterReasons,omitempty"`
+	// 工具能力三态及判断依据；不包含密钥或上游错误正文。
+	ToolCallSupport  string `json:"toolCallSupport,omitempty"`
+	ToolCallEvidence string `json:"toolCallEvidence,omitempty"`
 
 	// LogicalChannelUID / LogicalChannelName 是所属逻辑渠道身份（Phase A.1 透传）。
 	LogicalChannelUID  string `json:"logicalChannelUid,omitempty"`

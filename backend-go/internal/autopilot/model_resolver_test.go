@@ -11,6 +11,40 @@ import (
 	"github.com/BenedictKing/ccx/internal/config"
 )
 
+func TestModelCapabilityFloorUnknownToolCallsFailOpen(t *testing.T) {
+	profiles := []ModelProfile{{ModelID: "unknown", ProbeSuccess: true, QualityTier: QualityTierNormal}}
+	got := filterByCapabilityFloor(profiles, CapabilityFloor{NeedsToolCalls: true}, "")
+	if len(got) != 1 {
+		t.Fatalf("unknown capability filtered: %v", got)
+	}
+}
+
+func TestLegacyModelProfileToolCallFalseIsUnknown(t *testing.T) {
+	var profile ModelProfile
+	if err := json.Unmarshal([]byte(`{"modelId":"legacy","probeSuccess":true,"qualityTier":"normal","supportsToolCalls":false}`), &profile); err != nil {
+		t.Fatal(err)
+	}
+	if profile.ToolCallSupport != CapabilitySupportUnknown {
+		t.Fatalf("legacy profile without tri-state must be unknown: %v", profile.ToolCallSupport)
+	}
+	got := filterByCapabilityFloor([]ModelProfile{profile}, CapabilityFloor{NeedsToolCalls: true}, "")
+	if len(got) != 1 {
+		t.Fatalf("legacy missing evidence must not filter candidate: %v", got)
+	}
+}
+
+func TestStaticModelCapabilityFalseIsUnknown(t *testing.T) {
+	profile := ModelProfile{}
+	applyUpstreamModelCapability(&profile, config.UpstreamModelCapability{Capabilities: map[string]bool{"toolCalls": false}})
+	if profile.ToolCallSupport != CapabilitySupportUnknown {
+		t.Fatalf("static model-level false is not route-level negative evidence: %v", profile.ToolCallSupport)
+	}
+	applyUpstreamModelCapability(&profile, config.UpstreamModelCapability{Capabilities: map[string]bool{"tool_calls": true}})
+	if profile.ToolCallSupport != CapabilitySupportSupported {
+		t.Fatalf("static alias true should supply positive prior: %v", profile.ToolCallSupport)
+	}
+}
+
 // ── 测试辅助 ──
 
 // makeModelProfile 创建测试用 ModelProfile，仅填充 ResolveModel 需要的字段。

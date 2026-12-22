@@ -1,8 +1,38 @@
 package autopilot
 
+// CapabilitySupport distinguishes an explicit capability result from missing evidence.
+type CapabilitySupport uint8
+
+const (
+	CapabilitySupportUnknown CapabilitySupport = iota
+	CapabilitySupportSupported
+	CapabilitySupportUnsupported
+)
+
+func (s CapabilitySupport) String() string {
+	switch s {
+	case CapabilitySupportSupported:
+		return "supported"
+	case CapabilitySupportUnsupported:
+		return "unsupported"
+	default:
+		return "unknown"
+	}
+}
+
+func mergeCapabilitySupport(current, evidence CapabilitySupport) CapabilitySupport {
+	if current == CapabilitySupportUnsupported {
+		return current
+	}
+	if evidence == CapabilitySupportUnsupported || evidence == CapabilitySupportSupported {
+		return evidence
+	}
+	return current
+}
+
 // CandidateCapabilities 候选渠道/endpoint 的能力子集，供硬约束检查使用。
 type CandidateCapabilities struct {
-	SupportsToolCalls     bool
+	ToolCallSupport       CapabilitySupport
 	SupportsReasoning     bool
 	SupportsSeverityClass bool // 能否完成格式约束型安全分类请求（未知=true，仅实测负结论收紧）
 	ContextWindowTokens   int  // 0 = 未知，未知时不做上下文过滤（避免误杀无画像新渠道）
@@ -14,7 +44,7 @@ func CapabilityFloorReasons(caps CandidateCapabilities, profile *RequestProfile)
 	var reasons []string
 
 	// 工具调用硬约束
-	if profile.ToolUseNeed && !caps.SupportsToolCalls {
+	if profile.ToolUseNeed && caps.ToolCallSupport == CapabilitySupportUnsupported {
 		reasons = append(reasons, "工具调用能力不满足")
 	}
 

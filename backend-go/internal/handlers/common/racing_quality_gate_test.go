@@ -216,7 +216,7 @@ func TestToolWhitelistAllowsColdStartDiscipline(t *testing.T) {
 	if !runs.toolWhitelistAllows(neutral, "m1") {
 		t.Fatal("仅一个验证路由时应保持 fail-open")
 	}
-	// 达到最小路由数后排他规则生效：成员放行，非成员（含无证据组合）拒绝
+	// 其他路由的正向验证不证明本路由不支持：未知候选仍放行；有独立劣化证据的候选仍不派影子。
 	cache.Record("lc_second#responses", "k1", "m1", config.TraitVerifiedToolCalls, true, config.CompatSourceRuntimeSignal, "e")
 	if !runs.toolWhitelistAllows(clean, "m1") {
 		t.Fatal("白名单成员应放行")
@@ -224,8 +224,8 @@ func TestToolWhitelistAllowsColdStartDiscipline(t *testing.T) {
 	if runs.toolWhitelistAllows(bad, "m1") {
 		t.Fatal("白名单非空时非成员应拒绝")
 	}
-	if runs.toolWhitelistAllows(neutral, "m1") {
-		t.Fatal("白名单启用后无证据路由应拒绝")
+	if !runs.toolWhitelistAllows(neutral, "m1") {
+		t.Fatal("无负向证据的未知路由应允许参与")
 	}
 
 	// 不带工具的请求恒放行
