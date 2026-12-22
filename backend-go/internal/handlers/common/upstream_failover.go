@@ -1183,7 +1183,8 @@ func TryUpstreamWithAllKeys(
 			// 竞速质量闸门「让出即证据」的学习身份：分支在 claim 裁决处只有 gin
 			// context 可用，提前把本尝试的 渠道×Key×模型×协议 挂上（影子分支持
 			// 独立 context 副本，互不串扰；模型与成功路径学习同口径 attemptModel）。
-			setToolCallLearningIdentity(c, upstream, apiKey, attemptModel, string(executionKind))
+			setCapabilityLearningIdentity(c, upstream, currentBaseURL, apiKey, attemptModel, string(executionKind))
+			c.Set("ccx.capability_learning_base_url", currentBaseURL)
 
 			// (Key,模型) 持久化限制复查：autopilot 映射在选 Key 之后才发生，
 			// 选 Key 阶段的 IsKeyModelDisabledNow 只能按映射前模型检查，

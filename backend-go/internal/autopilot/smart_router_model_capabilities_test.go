@@ -275,11 +275,13 @@ func TestBuildChannelEntryReasoningMatchesModelProfileDerivation(t *testing.T) {
 		}
 
 		wantReasons := 0
-		if !profile.SupportsReasoning {
+		if profile.ReasoningSupport == CapabilitySupportUnsupported {
 			wantReasons = 1
 		}
-		reasons := CapabilityFloorReasons(CandidateCapabilities{SupportsReasoning: entry.SupportsReasoning},
-			&RequestProfile{ReasoningNeed: true})
+		reasons := CapabilityFloorReasons(CandidateCapabilities{
+			SupportsReasoning: entry.SupportsReasoning,
+			ReasoningSupport:  entry.ReasoningSupport,
+		}, &RequestProfile{ReasoningNeed: true})
 		if len(reasons) != wantReasons {
 			t.Fatalf("reasoning=%v 时候选应与请求期解析一致通过/拒绝硬约束, got reasons=%v want len=%d",
 				entry.SupportsReasoning, reasons, wantReasons)

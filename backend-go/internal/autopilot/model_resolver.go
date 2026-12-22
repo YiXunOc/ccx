@@ -797,7 +797,7 @@ func filterByCapabilityFloorInternal(profiles []ModelProfile, floor CapabilityFl
 			continue
 		}
 		// 上下文容量由真实上游请求判断，不在模型候选硬过滤阶段使用本地窗口画像。
-		if floor.NeedsReasoning && !p.SupportsReasoning {
+		if floor.NeedsReasoning && p.ReasoningSupport == CapabilitySupportUnsupported {
 			continue
 		}
 		if floor.NeedsVision && !p.SupportsVision {
@@ -1615,7 +1615,7 @@ func (r *ModelResolver) refreshAutoDiscoveryCapabilities(
 		oldDocument := profile.SupportsDocument
 		oldTools := profile.SupportsToolCalls
 		oldToolSupport := profile.ToolCallSupport
-		oldReasoning := profile.SupportsReasoning
+		oldReasoning := profile.ReasoningSupport
 		oldEffortControl := profile.SupportsEffortControl
 		oldEffortLevels := append([]EffortLevel(nil), profile.SupportedEffortLevels...)
 		profile.ModelFamily = InferModelFamily(profile.ModelID, "")
@@ -1623,10 +1623,13 @@ func (r *ModelResolver) refreshAutoDiscoveryCapabilities(
 		if resolved := config.ResolveUpstreamCapability(profile.ModelID, upstream, global); resolved.Known {
 			applyUpstreamModelCapability(profile, resolved.Capability)
 		}
+		if profile.SupportsReasoning {
+			profile.ReasoningSupport = CapabilitySupportSupported
+		}
 		if oldFamily != profile.ModelFamily || oldQuality != profile.QualityTier ||
 			oldContext != profile.ContextTokens || oldVision != profile.SupportsVision ||
 			oldDocument != profile.SupportsDocument ||
-			oldTools != profile.SupportsToolCalls || oldToolSupport != profile.ToolCallSupport || oldReasoning != profile.SupportsReasoning ||
+			oldTools != profile.SupportsToolCalls || oldToolSupport != profile.ToolCallSupport || oldReasoning != profile.ReasoningSupport ||
 			oldEffortControl != profile.SupportsEffortControl ||
 			!slices.Equal(oldEffortLevels, profile.SupportedEffortLevels) {
 			profile.UpdatedAt = time.Now()

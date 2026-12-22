@@ -76,11 +76,23 @@ func TestCapabilityFloorReasons(t *testing.T) {
 			wantLen: 0,
 		},
 		{
-			name:     "需要推理但候选不支持 -> 不满足",
-			caps:     CandidateCapabilities{SupportsReasoning: false},
+			name:    "需要推理但候选能力未知 -> 通过",
+			caps:    CandidateCapabilities{ReasoningSupport: CapabilitySupportUnknown},
+			profile: &RequestProfile{ReasoningNeed: true},
+			wantLen: 0,
+		},
+		{
+			name:     "需要推理且候选明确不支持 -> 不满足",
+			caps:     CandidateCapabilities{ReasoningSupport: CapabilitySupportUnsupported},
 			profile:  &RequestProfile{ReasoningNeed: true},
 			wantLen:  1,
 			wantMsgs: []string{"推理能力不满足"},
+		},
+		{
+			name:    "旧 false 字段不能制造负能力证据",
+			caps:    CandidateCapabilities{SupportsReasoning: false},
+			profile: &RequestProfile{ReasoningNeed: true},
+			wantLen: 0,
 		},
 		// -- 上下文窗口不参与候选硬过滤 --
 		{
@@ -95,6 +107,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 			caps: CandidateCapabilities{
 				ToolCallSupport:     CapabilitySupportUnsupported,
 				SupportsReasoning:   false,
+				ReasoningSupport:    CapabilitySupportUnsupported,
 				ContextWindowTokens: 32000,
 			},
 			profile: &RequestProfile{
@@ -109,7 +122,7 @@ func TestCapabilityFloorReasons(t *testing.T) {
 			name: "工具+推理两项不满足",
 			caps: CandidateCapabilities{
 				ToolCallSupport:     CapabilitySupportUnsupported,
-				SupportsReasoning:   false,
+				ReasoningSupport:    CapabilitySupportUnsupported,
 				ContextWindowTokens: 200000,
 			},
 			profile: &RequestProfile{

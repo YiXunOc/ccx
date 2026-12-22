@@ -151,6 +151,10 @@ func (s *ModelProfileStore) loadAll() error {
 				channelUID, channelKind, metricsKey, modelID, err)
 			continue
 		}
+		// Legacy positive values migrate as supported; legacy false lacks evidence and stays unknown.
+		if profile.ReasoningSupport == CapabilitySupportUnknown && profile.SupportsReasoning {
+			profile.ReasoningSupport = CapabilitySupportSupported
+		}
 		s.cache[modelProfileKey(&profile)] = &profile
 		count++
 	}

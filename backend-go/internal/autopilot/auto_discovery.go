@@ -1601,6 +1601,13 @@ func (r *AutoDiscoveryRunner) writeProfileForEndpoint(channelUID string, channel
 				applyUpstreamModelCapability(modelProfile, resolved.Capability)
 			}
 			if existing := r.ModelProfileStore.Get(channelUID, channelKind, metricsKey, modelID); existing != nil {
+				if existing.ReasoningSupport == CapabilitySupportUnsupported {
+					modelProfile.ReasoningSupport = CapabilitySupportUnsupported
+					modelProfile.SupportsReasoning = false
+				} else if existing.ReasoningSupport == CapabilitySupportSupported {
+					modelProfile.ReasoningSupport = CapabilitySupportSupported
+					modelProfile.SupportsReasoning = true
+				}
 				modelProfile.ProviderQualityScore = existing.ProviderQualityScore
 				modelProfile.ProviderQualitySource = existing.ProviderQualitySource
 				modelProfile.ProviderQualityConfidence = existing.ProviderQualityConfidence

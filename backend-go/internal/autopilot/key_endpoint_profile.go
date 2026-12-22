@@ -205,10 +205,11 @@ type KeyEndpointProfile struct {
 	StabilityPendingStreak int           `json:"stabilityPendingStreak,omitempty"` // 候选档已连续出现的轮数
 
 	// ── 能力标签（该 endpoint 特有）──
-	SupportsVision    bool `json:"supportsVision"`
-	SupportsToolCalls bool `json:"supportsToolCalls"`
-	SupportsReasoning bool `json:"supportsReasoning"`
-	SupportsLongCtx   bool `json:"supportsLongCtx"`
+	SupportsVision    bool              `json:"supportsVision"`
+	SupportsToolCalls bool              `json:"supportsToolCalls"`
+	SupportsReasoning bool              `json:"supportsReasoning"` // 兼容旧展示字段；false 不表示明确不支持
+	ReasoningSupport  CapabilitySupport `json:"reasoningSupport,omitempty"`
+	SupportsLongCtx   bool              `json:"supportsLongCtx"`
 
 	// ── 该 endpoint 的可用模型列表 ──
 	AvailableModels          []string             `json:"availableModels"`                    // 当前配置协议探测到的实际模型列表

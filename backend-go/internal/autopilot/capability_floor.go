@@ -32,7 +32,9 @@ func mergeCapabilitySupport(current, evidence CapabilitySupport) CapabilitySuppo
 
 // CandidateCapabilities 候选渠道/endpoint 的能力子集，供硬约束检查使用。
 type CandidateCapabilities struct {
-	ToolCallSupport       CapabilitySupport
+	ToolCallSupport  CapabilitySupport
+	ReasoningSupport CapabilitySupport
+	// SupportsReasoning 保留旧调用方兼容；仅 true 映射为 supported，false 不再表示 unsupported。
 	SupportsReasoning     bool
 	SupportsSeverityClass bool // 能否完成格式约束型安全分类请求（未知=true，仅实测负结论收紧）
 	ContextWindowTokens   int  // 0 = 未知，未知时不做上下文过滤（避免误杀无画像新渠道）
@@ -48,8 +50,8 @@ func CapabilityFloorReasons(caps CandidateCapabilities, profile *RequestProfile)
 		reasons = append(reasons, "工具调用能力不满足")
 	}
 
-	// 推理硬约束
-	if profile.ReasoningNeed && !caps.SupportsReasoning {
+	// 推理硬约束：只有明确 unsupported 才过滤；unknown 必须放行。
+	if profile.ReasoningNeed && caps.ReasoningSupport == CapabilitySupportUnsupported {
 		reasons = append(reasons, "推理能力不满足")
 	}
 

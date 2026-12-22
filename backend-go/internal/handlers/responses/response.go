@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/BenedictKing/ccx/internal/autopilot"
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/converters"
 	"github.com/BenedictKing/ccx/internal/errutil"
@@ -70,6 +71,9 @@ func handleSuccess(
 	// 成功路径的自学习读取（NonStreamSeverityOutcome）。
 	common.MarkNonStreamSeverityScan(c, originalRequestJSON, bodyBytes)
 
+	if originalReq.Model != "" && isExplicitReasoningUnsupportedError(string(bodyBytes)) {
+		common.ObserveReasoningCapabilityForAttempt(c, upstream, apiKey, originalReq.Model, upstreamType, autopilot.CapabilitySupportUnsupported)
+	}
 	if envCfg.EnableResponseLogs {
 		responseTime := time.Since(startTime).Milliseconds()
 		common.RequestLogf(c, "[Responses-Timing] Responses 响应完成: %dms, 状态: %d", responseTime, resp.StatusCode)
@@ -136,6 +140,13 @@ func handleSuccess(
 	originalUsage := responsesResp.Usage
 
 	patchResponsesUsageWithContext(c, responsesResp, originalRequestJSON, envCfg)
+
+	for _, item := range responsesResp.Output {
+		if item.Type == "reasoning" {
+			common.ObserveReasoningCapabilityForAttempt(c, upstream, apiKey, originalReq.Model, upstreamType, autopilot.CapabilitySupportSupported)
+			break
+		}
+	}
 
 	// 更新会话
 	if originalReq.Store == nil || *originalReq.Store {

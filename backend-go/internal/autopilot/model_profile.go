@@ -1140,7 +1140,8 @@ type ModelProfile struct {
 	SupportsDocument  bool              `json:"supportsDocument"`
 	SupportsToolCalls bool              `json:"supportsToolCalls"`         // 旧展示字段；不能据此推断明确不支持
 	ToolCallSupport   CapabilitySupport `json:"toolCallSupport,omitempty"` // 旧画像缺字段按 unknown 读取
-	SupportsReasoning bool              `json:"supportsReasoning"`
+	SupportsReasoning bool              `json:"supportsReasoning"`         // 兼容旧 API；false 不表示明确不支持
+	ReasoningSupport  CapabilitySupport `json:"reasoningSupport,omitempty"`
 
 	// ── 上游供应商质量（同模型在不同上游的质量差异）──
 	ProviderQualityScore        float64 `json:"providerQualityScore,omitempty"`        // 0.0-1.0
@@ -1193,6 +1194,10 @@ func applyUpstreamModelCapability(profile *ModelProfile, capability config.Upstr
 	}
 	profile.SupportsToolCalls = profile.ToolCallSupport == CapabilitySupportSupported
 	profile.SupportsReasoning = upstreamCapabilitySupportsReasoning(capability)
+	profile.ReasoningSupport = CapabilitySupportUnknown
+	if profile.SupportsReasoning {
+		profile.ReasoningSupport = CapabilitySupportSupported
+	}
 	// ReasoningEfforts 是上游原生档位声明，统一映射到路由使用的 EffortLevel。
 	// 每次应用能力时先清空旧值，避免注册表撤销档位后存量画像继续宣称可控。
 	profile.SupportsEffortControl = false

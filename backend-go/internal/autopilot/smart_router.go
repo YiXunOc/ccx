@@ -1353,7 +1353,8 @@ type channelScoreEntry struct {
 	SupportsToolCalls bool // legacy positive capability hint
 	ToolCallSupport   CapabilitySupport
 	ToolCallEvidence  string // static_model_prior | key_negative_probe/error/runtime | unknown
-	SupportsReasoning bool   // 渠道是否支持推理（模型注册表 + 画像聚合）
+	SupportsReasoning bool   // 兼容旧展示字段；false 不代表明确不支持
+	ReasoningSupport  CapabilitySupport
 	// SupportsSeverityClass 能否完成格式约束型安全分类请求。注册表无此维度，
 	// 构造处必须显式置 true（零值 false 会把分类请求的全部候选杀光），
 	// 仅运行期实测负结论（TraitNoSeverityClass）收紧为 false。
@@ -2036,6 +2037,9 @@ func (r *SmartRouter) buildChannelEntryForKey(
 				entry.ToolCallEvidence = "static_model_prior"
 			}
 			entry.SupportsReasoning = upstreamCapabilitySupportsReasoning(capability)
+			if entry.SupportsReasoning {
+				entry.ReasoningSupport = CapabilitySupportSupported
+			}
 		}
 	}
 	entry.ModelID = actualModel
@@ -2177,6 +2181,11 @@ func (r *SmartRouter) buildChannelEntryForKey(
 				}
 				entry.SupportsToolCalls = entry.SupportsToolCalls || kp.SupportsToolCalls
 				entry.SupportsReasoning = entry.SupportsReasoning || kp.SupportsReasoning
+				if kp.ReasoningSupport == CapabilitySupportUnsupported {
+					entry.ReasoningSupport = CapabilitySupportUnsupported
+				} else if kp.ReasoningSupport == CapabilitySupportSupported && entry.ReasoningSupport != CapabilitySupportUnsupported {
+					entry.ReasoningSupport = CapabilitySupportSupported
+				}
 				stability := kp.StabilityTier
 				if kp.EffectiveStabilityTier != "" {
 					stability = kp.EffectiveStabilityTier
@@ -2217,6 +2226,9 @@ func (r *SmartRouter) buildChannelEntryForKey(
 			}
 			entry.SupportsToolCalls = entry.SupportsToolCalls || agg.SupportsToolCalls
 			entry.SupportsReasoning = entry.SupportsReasoning || agg.SupportsReasoning
+			if agg.SupportsReasoning {
+				entry.ReasoningSupport = CapabilitySupportSupported
+			}
 			entry.ScoringCandidate = ScoringCandidate{
 				LatencyDegraded: entry.LatencyDegraded,
 				ChannelUID:      channelUID, QualityTier: agg.QualityTier, StabilityTier: agg.StabilityTier,
@@ -2241,6 +2253,9 @@ func (r *SmartRouter) buildChannelEntryForKey(
 			}
 			entry.SupportsToolCalls = entry.SupportsToolCalls || agg.SupportsToolCalls
 			entry.SupportsReasoning = entry.SupportsReasoning || agg.SupportsReasoning
+			if agg.SupportsReasoning {
+				entry.ReasoningSupport = CapabilitySupportSupported
+			}
 			entry.ScoringCandidate = ScoringCandidate{
 				LatencyDegraded: entry.LatencyDegraded,
 				ChannelUID:      channelUID, QualityTier: agg.QualityTier, StabilityTier: agg.StabilityTier,
@@ -2728,6 +2743,7 @@ func routingHardConstraintReasons(profile *RequestProfile, entry *channelScoreEn
 	reasons = append(reasons, CapabilityFloorReasons(CandidateCapabilities{
 		ToolCallSupport:       entry.ToolCallSupport,
 		SupportsReasoning:     entry.SupportsReasoning,
+		ReasoningSupport:      entry.ReasoningSupport,
 		SupportsSeverityClass: entry.SupportsSeverityClass,
 		ContextWindowTokens:   entry.ContextWindowTokens,
 	}, profile)...)

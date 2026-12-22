@@ -680,6 +680,9 @@ func handleStreamSuccess(
 			if responsesStreamTerminalType(event) != "" {
 				terminalEventSent = true
 			}
+			if hasResponsesReasoningEvidence(event) {
+				common.ObserveReasoningCapability(c)
+			}
 			// 收集 output items（含 reasoning encrypted_content）用于 session 回写
 			outputCollector.processEvent(event)
 			// 收集 reasoning encrypted_content 到 thinkingcache

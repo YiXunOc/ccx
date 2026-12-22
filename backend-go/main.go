@@ -680,6 +680,7 @@ func main() {
 	// 初始化 Autopilot 健康中心（Phase 1 shadow/read-only）
 	var autopilotManager *autopilot.Manager
 	var autopilotDB *sql.DB // Phase B.1: 暴露给 StateEventStore 复用
+	var capabilityLearner *autopilot.CapabilityLearner
 	var autoDiscoveryRunner *autopilot.AutoDiscoveryRunner
 	var newApiSyncService *autopilot.NewApiSubscriptionSyncService
 	var quotaManager *quota.Manager // 配额真相管理器，暴露给管理路由做观测出口
@@ -705,6 +706,7 @@ func main() {
 				log.Printf("[Autopilot-Init] 警告: 初始化 Manager 失败: %v (健康中心将不可用)", mgrErr)
 			} else {
 				autopilotManager = mgr
+				capabilityLearner = autopilot.NewCapabilityLearner(autopilotManager.ModelProfileStore())
 				autopilotDB = autopilotStore.DB() // Phase B.1: 复用 SQLite 连接
 				// 共享 ProfileStore：能力测试的探测范围对齐（画像 protocolModels 优先于内置通用清单）
 				autopilot.SetSharedProfileStore(autopilotStore)
@@ -950,6 +952,11 @@ func main() {
 		profileStore := sr.ProfileStore()
 		traceStore := sr.TraceStore()
 		fastDecayScorer := autopilotManager.FastDecayScorer()
+		common.SetReasoningCapabilityEvidenceHook(func(channelUID, channelKind, metricsKey, model string, state autopilot.CapabilitySupport) {
+			if capabilityLearner != nil {
+				capabilityLearner.Observe(autopilot.ReasoningCapabilityEvidence{ChannelUID: channelUID, ChannelKind: channelKind, MetricsKey: metricsKey, ModelID: model, State: state, Source: "responses_runtime", ObservedAt: time.Now().UTC()})
+			}
+		})
 		if traceStore != nil {
 			common.SetRoutingOutcomeRecorderHook(func(traceUID string, outcome autopilot.RoutingOutcome) {
 				if err := traceStore.RecordOutcome(traceUID, outcome); err != nil {
@@ -1696,7 +1703,6 @@ func main() {
 				} else {
 					autoDiscoveryRunner.SetTaskStore(discoveryTaskStore)
 					autoDiscoveryRunner.ResumeIncompleteDiscoveries(cfgManager)
-					autoDiscoveryRunner.StartModelRefreshLoop(cfgManager)
 				}
 			}
 
@@ -2081,6 +2087,9 @@ func main() {
 
 		// 停止 Autopilot 健康中心（flush 画像 + 关闭 SQLite）
 		if autopilotManager != nil {
+			if capabilityLearner != nil {
+				capabilityLearner.Close()
+			}
 			if err := autopilotManager.Close(); err != nil {
 				log.Printf("[Autopilot-Shutdown] 警告: 关闭健康中心时发生错误: %v", err)
 			} else {

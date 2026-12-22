@@ -15,7 +15,8 @@ func kimiReasoningProfile() ModelProfile {
 	return ModelProfile{
 		ChannelUID: "ch_kimi_auto", ChannelKind: "messages", MetricsKey: "m1",
 		ModelID: "k3-256k", ModelFamily: ModelFamilyKimi, QualityTier: QualityTierHigh,
-		ContextTokens: 262_144, SupportsToolCalls: true, SupportsReasoning: true, ProbeSuccess: true,
+		ContextTokens: 262_144, SupportsToolCalls: true, SupportsReasoning: true,
+		ReasoningSupport: CapabilitySupportSupported, ProbeSuccess: true,
 	}
 }
 
@@ -23,7 +24,8 @@ func kimiNonReasoningProfile() ModelProfile {
 	return ModelProfile{
 		ChannelUID: "ch_kimi_auto", ChannelKind: "messages", MetricsKey: "m2",
 		ModelID: "kimi-lite", ModelFamily: ModelFamilyKimi, QualityTier: QualityTierNormal,
-		ContextTokens: 262_144, SupportsToolCalls: true, SupportsReasoning: false, ProbeSuccess: true,
+		ContextTokens: 262_144, SupportsToolCalls: true, SupportsReasoning: false,
+		ReasoningSupport: CapabilitySupportUnsupported, ProbeSuccess: true,
 	}
 }
 
@@ -89,11 +91,7 @@ func TestResolveChannelModelsAutoManagedFanout(t *testing.T) {
 	}
 }
 
-// 推理硬约束分两层生效（架构语义）：
-//   - ReasoningNeed=true 时，AutoManaged 枚举在 resolver 层按能力过滤，非推理模型根本不进候选；
-//   - 仅当推理模型也进了候选（不强制推理时），硬约束层才按行独立判定。
-//
-// 这里验证 ReasoningNeed=true 时枚举层剔除 kimi-lite、仅留 k3-256k 且被选中。
+// TestResolveChannelModelsReasoningHardConstraint verifies unknown candidates remain eligible.
 func TestResolveChannelModelsReasoningHardConstraint(t *testing.T) {
 	cfg, store := multiModelAutoConfig()
 	upsertProfiles(t, store, kimiReasoningProfile(), kimiNonReasoningProfile())

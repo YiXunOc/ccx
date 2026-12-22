@@ -70,38 +70,33 @@ func TestDiagnoseSchedulerSelectionReturnsSelectionTrace(t *testing.T) {
 	}
 }
 
-func TestDiagnoseSchedulerSelectionReturnsContextError(t *testing.T) {
+func TestDiagnoseSchedulerSelectionDoesNotPreFilterByLocalContextProfile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	sch, cleanup := newSchedulerDiagnoseTestScheduler(t, config.Config{
-		Upstream: []config.UpstreamConfig{
-			{
-				Name:    "small-window",
-				BaseURL: "https://small.example.com",
-				APIKeys: []string{"sk-small"},
-				Status:  "active",
-				ModelCapabilities: map[string]config.UpstreamModelCapability{
-					"gpt-large": {ContextWindowTokens: 1000},
-				},
+		Upstream: []config.UpstreamConfig{{
+			Name:    "small-window",
+			BaseURL: "https://small.example.com",
+			APIKeys: []string{"sk-small"},
+			Status:  "active",
+			ModelCapabilities: map[string]config.UpstreamModelCapability{
+				"gpt-large": {ContextWindowTokens: 1000},
 			},
-		},
+		}},
 	})
 	defer cleanup()
 
-	body := []byte(`{"model":"gpt-large","contextRequirement":{"inputTokens":5000,"requiredTokens":5000}}`)
+	body := []byte(`{"model":"gpt-large","contextRequirement":{"inputTokens":5000,"requiredTokens":5000,"minimumContextWindowTokens":5000}}`)
 	resp := postSchedulerDiagnose(t, sch, scheduler.ChannelKindMessages, body)
 
-	if resp.OK {
-		t.Fatalf("ok = true, want false")
+	if !resp.OK {
+		t.Fatalf("local context metadata must not pre-filter a candidate, error=%q", resp.Error)
 	}
-	if !strings.Contains(resp.Error, "上下文") {
-		t.Fatalf("error = %q, want context routing error", resp.Error)
+	if resp.Selected.ChannelName != "small-window" {
+		t.Fatalf("selected = %#v, want small-window; summary=%q", resp.Selected, resp.Summary)
 	}
-	if !strings.Contains(resp.Summary, "small-window@context_filter/context_window_exceeded") {
-		t.Fatalf("summary = %q, want context filter skip", resp.Summary)
-	}
-	if len(resp.Trace.Candidates) != 1 || resp.Trace.Candidates[0].Reason != "context_window_exceeded" {
-		t.Fatalf("trace.candidates = %#v, want context_window_exceeded", resp.Trace.Candidates)
+	if len(resp.Trace.Candidates) != 0 {
+		t.Fatalf("local context metadata should not create context rejection trace: %#v", resp.Trace.Candidates)
 	}
 }
 

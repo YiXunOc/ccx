@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/BenedictKing/ccx/internal/autopilot"
+	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/gin-gonic/gin"
 )
@@ -16,6 +18,46 @@ const (
 	autopilotActualModelKey  = "ccx.autopilot.actual_model"
 	autopilotActualEffortKey = "ccx.autopilot.actual_effort"
 )
+
+var reasoningCapabilityEvidenceHook func(channelUID, channelKind, metricsKey, model string, state autopilot.CapabilitySupport)
+
+// SetReasoningCapabilityEvidenceHook installs a best-effort async evidence sink.
+func SetReasoningCapabilityEvidenceHook(hook func(channelUID, channelKind, metricsKey, model string, state autopilot.CapabilitySupport)) {
+	reasoningCapabilityEvidenceHook = hook
+}
+
+func ObserveReasoningCapability(c *gin.Context) {
+	if reasoningCapabilityEvidenceHook == nil {
+		return
+	}
+	id, ok := toolCallLearningIdentityFromContext(c)
+	if !ok || id.apiKey == "" || id.model == "" || id.kind == "" || id.baseURL == "" {
+		return
+	}
+	metricsKey := metrics.GenerateMetricsIdentityKey(id.baseURL, id.apiKey, id.upstream.ServiceType)
+	reasoningCapabilityEvidenceHook(id.upstream.ChannelUID, id.kind, metricsKey, id.model, autopilot.CapabilitySupportSupported)
+}
+
+func ObserveReasoningCapabilityForAttempt(c *gin.Context, upstream *config.UpstreamConfig, apiKey, model, kind string, state autopilot.CapabilitySupport) {
+	if reasoningCapabilityEvidenceHook == nil || upstream == nil || state == autopilot.CapabilitySupportUnknown || apiKey == "" || model == "" || kind == "" {
+		return
+	}
+	baseURL := upstream.BaseURL
+	if id, ok := toolCallLearningIdentityFromContext(c); ok && id.apiKey == apiKey && id.baseURL != "" {
+		baseURL = id.baseURL
+		model = id.model
+		kind = id.kind
+	}
+	if c != nil {
+		if value, ok := c.Get("ccx.capability_learning_base_url"); ok {
+			if actual, valid := value.(string); valid && actual != "" {
+				baseURL = actual
+			}
+		}
+	}
+	metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, upstream.ServiceType)
+	reasoningCapabilityEvidenceHook(upstream.ChannelUID, kind, metricsKey, model, state)
+}
 
 var routingOutcomeRecorderHook func(traceUID string, outcome autopilot.RoutingOutcome)
 

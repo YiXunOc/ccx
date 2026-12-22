@@ -279,6 +279,7 @@ const toolCallLearningContextKey = "ccx.tool_call_learning_identity"
 type toolCallLearningIdentity struct {
 	upstream *config.UpstreamConfig
 	apiKey   string
+	baseURL  string
 	model    string
 	kind     string
 }
@@ -287,10 +288,14 @@ type toolCallLearningIdentity struct {
 // 竞速分支持有独立 context 副本（startShadow 的 c.Copy 之后各自设置），互不串扰；
 // 成功路径的学习调用在尝试收尾处直接使用词法作用域变量，不读此值。
 func setToolCallLearningIdentity(c *gin.Context, upstream *config.UpstreamConfig, apiKey, model, kind string) {
+	setCapabilityLearningIdentity(c, upstream, upstream.BaseURL, apiKey, model, kind)
+}
+
+func setCapabilityLearningIdentity(c *gin.Context, upstream *config.UpstreamConfig, baseURL, apiKey, model, kind string) {
 	if c == nil || upstream == nil {
 		return
 	}
-	c.Set(toolCallLearningContextKey, toolCallLearningIdentity{upstream: upstream, apiKey: apiKey, model: model, kind: kind})
+	c.Set(toolCallLearningContextKey, toolCallLearningIdentity{upstream: upstream, apiKey: apiKey, baseURL: baseURL, model: model, kind: kind})
 }
 
 func toolCallLearningIdentityFromContext(c *gin.Context) (toolCallLearningIdentity, bool) {
