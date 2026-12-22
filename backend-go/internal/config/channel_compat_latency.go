@@ -7,10 +7,8 @@ import (
 	"time"
 )
 
-// latencyPenaltyTTL 慢证据有效期，对齐主 cache 的 24h：
-// 延迟劣化通常是暂态（中转站排队/上游扩容前夜），到期自动恢复、重新学习，
-// 避免一次拥挤的下午把组合永久打入冷宫。
-const latencyPenaltyTTL = channelCompatTTL
+// latencyPenaltyTTL 慢证据有效期：10m。到期后读时自动失效并重新累计。
+const latencyPenaltyTTL = 10 * time.Minute
 
 // latencySlowStreakThreshold 判定「组合劣化」所需的连续慢证据次数：
 // 单次慢可能是偶发抖动，3 次（竞速被击败/触发竞速/首字超阈值任一信号）才降权。
