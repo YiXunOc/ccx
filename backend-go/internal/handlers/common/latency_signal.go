@@ -113,20 +113,12 @@ func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, ap
 	if !ok {
 		return
 	}
-	if effort == "" {
-		effort = "unknown"
-	}
-	requestClass := string(profile.TaskClass)
-	if requestClass == "" {
-		requestClass = "unknown"
-	}
 	keyHash := autopilot.KeyHashFromAPIKey(apiKey)
-	identity := autopilot.LatencyIdentity{
-		ChannelUID: channelUID, Protocol: protocol,
-		EndpointUID: autopilot.GenerateEndpointUID(channelUID, baseURL, keyHash),
-		KeyHash:     keyHash, Model: model, Effort: effort, RequestClass: requestClass,
+	endpointUID := autopilot.GenerateEndpointUID(channelUID, baseURL, keyHash)
+	identity, cohort, ok := autopilot.StreamingLatencyIdentity(&profile, channelUID, protocol, endpointUID, keyHash, model, effort)
+	if !ok {
+		return
 	}
-	cohort := autopilot.LatencyCohort{Model: model, Protocol: protocol, Effort: effort, RequestClass: requestClass}
 	recordLatencyObservation(identity, cohort, autopilot.LatencyObservation{
 		FirstContentMs: firstContentMs, At: time.Now().UTC(), Outcome: autopilot.LatencyOutcomeSuccess,
 	})
