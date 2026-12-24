@@ -174,7 +174,10 @@ func handleFoldedResponsesStreamSuccess(
 		return nil, common.ErrEmptyStreamResponse
 	}
 	emitter.finish()
-	return responsesFoldMetricsUsage(result.BilledUsage), nil
+	if err := c.Request.Context().Err(); err != nil {
+		return responsesFoldMetricsUsage(result.BilledUsage), err
+	}
+	return responsesFoldMetricsUsage(result.BilledUsage), emitter.terminalErr
 }
 
 func runResponsesFold(
@@ -1191,6 +1194,7 @@ type responsesFoldHTTPEmitter struct {
 	seenUsageOnly      bool
 	seenUnknown        bool
 	unknownEventType   string
+	terminalErr        error
 }
 
 func newResponsesFoldHTTPEmitter(
@@ -1267,11 +1271,24 @@ func (e *responsesFoldHTTPEmitter) emit(event map[string]interface{}) (emitErr e
 	if malformed, _ := e.toolTracker.ProcessResponsesEvent(responsesContentInspectionEvent(eventString)); malformed {
 		return fmt.Errorf("%w: malformed tool completion", common.ErrInvalidResponseBody)
 	}
+	eventType, _ := event["type"].(string)
+	if eventType == "response.incomplete" {
+		response := mapFromInterface(event["response"])
+		if mapFromInterface(response["incomplete_details"])["reason"] == "max_output_tokens" {
+			e.terminalErr = common.ErrStreamOutputLimit
+		} else {
+			e.terminalErr = common.ErrStreamPostCommitIncomplete
+			if !e.committed {
+				return common.ErrUpstreamStreamFailure
+			}
+		}
+	} else if eventType == "response.failed" {
+		e.terminalErr = common.ErrStreamPostCommitIncomplete
+	}
 	if e.committed {
 		return e.writeEvent(eventString)
 	}
 
-	eventType, _ := event["type"].(string)
 	if upstreamErr, ok := detectResponsesStreamError(eventString, eventType); ok {
 		if r, m := detectResponsesErrorBlacklist(upstreamErr); r != "" {
 			return &common.ErrBlacklistKey{Reason: r, Message: m, RecoverAt: utils.ExtractQuotaRecoverAt(m)}
@@ -1332,6 +1349,8 @@ func (e *responsesFoldHTTPEmitter) commit() error {
 	if !common.RacingClaimClientCommitForStream(e.c, e.preflightText.String()) {
 		return common.ErrRacingSuperseded
 	}
+	// Fold preflight has confirmed deliverable content before committing.
+	common.MarkStreamFirstContent(e.c)
 	utils.ForwardResponseHeaders(e.resp.Header, e.c.Writer)
 	e.c.Header("Content-Type", "text/event-stream")
 	e.c.Header("Cache-Control", "no-cache")

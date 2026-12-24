@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/BenedictKing/ccx/internal/scheduler"
 )
 
 // ── Trace v2 契约（设计 §3）──
@@ -137,6 +139,7 @@ type SchedulerDecisionSummary struct {
 	SelectedUID       string                    `json:"selectedUid,omitempty"`
 	SelectedName      string                    `json:"selectedName,omitempty"`
 	SelectionCode     string                    `json:"selectionCode,omitempty"`
+	LatencyTrial *scheduler.LatencyTrialTrace `json:"latencyTrial,omitempty"`
 }
 
 // SchedulerStageSummary 记录一个过滤阶段的名称和通过候选数。

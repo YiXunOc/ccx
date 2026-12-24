@@ -169,6 +169,7 @@ func (s *TraceStore) RecordOutcome(traceUID string, outcome RoutingOutcome) erro
 	if s.db != nil {
 		// 判断是否需要从 in-flight 索引提升为持久化
 		isException := !outcome.Success || outcome.ChannelFallback ||
+			(snapshot.SchedulerDecision != nil && snapshot.SchedulerDecision.LatencyTrial != nil) ||
 			(!snapshot.Match && snapshot.ActualChannelUID != "" && snapshot.ShadowChannelUID != "")
 		if isException {
 			// 异常样本：先从 in-flight 索引提升（若存在），再 UPDATE

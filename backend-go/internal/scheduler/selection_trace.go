@@ -20,6 +20,18 @@ type SelectionTrace struct {
 	Candidates  []SelectionTraceCandidate `json:"candidates,omitempty"`
 	Orders      []SelectionTraceOrder     `json:"orders,omitempty"`
 	Selected    *SelectionTraceSelection  `json:"selected,omitempty"`
+	LatencyTrial *LatencyTrialTrace `json:"latencyTrial,omitempty"`
+}
+
+// LatencyTrialTrace contains no credentials or request content.
+type LatencyTrialTrace struct {
+	TargetUID string `json:"targetUid"`
+	Attempted bool `json:"attempted"`
+	Succeeded bool `json:"succeeded"`
+	Fallback bool `json:"fallback"`
+	Committed bool `json:"committed"`
+	Reason string `json:"reason"`
+	CorrelationID string `json:"correlationId,omitempty"`
 }
 
 // SelectionTraceStage 记录某个过滤阶段后的候选数量。

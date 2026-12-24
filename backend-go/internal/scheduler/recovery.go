@@ -18,6 +18,21 @@ type ScheduledRecoveryResult struct {
 	ActivatedChannel  bool
 }
 
+const LatencyRecheckReason = "latency_recheck_trial"
+
+// LatencyRecheckCandidate is request-local, never serialized.
+type LatencyRecheckCandidate struct {
+	EndpointUID       string
+	KeyHash           string
+	Model             string
+	Effort            string
+	LastObserved      time.Time
+	CostUSD           float64
+	ComparisonCostUSD float64
+	ExpectedCostUSD   float64
+	Eligible          bool
+}
+
 // SelectionResult 渠道选择结果
 type SelectionResult struct {
 	Upstream       *config.UpstreamConfig
@@ -30,6 +45,7 @@ type SelectionResult struct {
 	// 为空表示调度未锁定（非 autopilot 路径或候选无 key/effort 维），走原行为。
 	ExecutionKeyIdentity string
 	ExecutionEffort      string
+	LatencyRecheck       *LatencyRecheckCandidate `json:"-"`
 	// OverflowRedirect 标记本次选择来自上下文溢出跨协议/跨模型重定向注入：
 	// 发送层据此剥离 responses 历史 encrypted_content 并回显 X-CCX-Model-Redirect。
 	OverflowRedirect  bool
@@ -88,6 +104,8 @@ type SelectionOptions struct {
 	// active 模式：返回评分排序后的候选列表（改变调度顺序）。
 	// nil 时行为完全不变。
 	SmartFilter func(ctx context.Context, channels []ChannelInfo) []ChannelInfo
+	// LatencyRecheck may choose an alternate from the fully admitted ordinary candidates.
+	LatencyRecheck func([]ChannelInfo) int
 }
 
 func (s *ChannelScheduler) selectionResultWithRecord(kind ChannelKind, upstream *config.UpstreamConfig, channelIndex int, reason string, record bool) *SelectionResult {

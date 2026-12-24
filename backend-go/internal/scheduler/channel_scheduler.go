@@ -53,6 +53,8 @@ type ChannelScheduler struct {
 	loadShedMu                sync.Mutex
 	loadShedStates            map[string]rateLimitLoadShedState
 	loadShedStopCh            chan struct{}
+	latencyRecheckMu          sync.Mutex
+	latencyRecheckTargets     map[string]recheckTargetState
 	lastSelectedMu            sync.RWMutex
 	lastSelectedChannels      map[ChannelKind]int
 

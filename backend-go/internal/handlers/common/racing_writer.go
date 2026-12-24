@@ -22,12 +22,13 @@ import (
 type racingBranchWriter struct {
 	real gin.ResponseWriter
 
-	mu        sync.Mutex
-	header    http.Header
-	status    int
-	buf       []byte
-	committed bool
-	discarded bool
+	mu          sync.Mutex
+	header      http.Header
+	status      int
+	buf         []byte
+	bufferLimit int
+	committed   bool
+	discarded   bool
 }
 
 var _ gin.ResponseWriter = (*racingBranchWriter)(nil)
@@ -100,6 +101,11 @@ func (w *racingBranchWriter) Write(p []byte) (int, error) {
 	}
 	if w.committed {
 		return w.real.Write(p)
+	}
+	if w.bufferLimit > 0 && len(p) > w.bufferLimit-len(w.buf) {
+		w.discarded = true
+		w.buf = nil
+		return len(p), nil
 	}
 	w.buf = append(w.buf, p...)
 	return len(p), nil

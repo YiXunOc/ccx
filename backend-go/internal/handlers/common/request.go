@@ -241,6 +241,13 @@ func SendRequest(req *http.Request, upstream *config.UpstreamConfig, envCfg *con
 
 // SendRequestWithLifecycleTrace 发送 HTTP 请求到上游，并可记录连接取得与首个响应字节时间。
 func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamConfig, envCfg *config.EnvConfig, isStream bool, apiType string, lifecycleTrace *RequestLifecycleTrace) (*http.Response, error) {
+	trial := softTrialFromContext(req.Context())
+	if trial != nil {
+		if !trial.sent || trial.transportUsed {
+			return nil, fmt.Errorf("soft trial outbound allowance exhausted")
+		}
+		trial.transportUsed = true
+	}
 	clientManager := httpclient.GetManager()
 
 	var client *http.Client
@@ -253,7 +260,7 @@ func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamC
 			ResponseHeaderTimeout: responseHeaderTimeout,
 			Insecure:              upstream.InsecureSkipVerify,
 			ProxyURL:              upstream.ProxyURL,
-			ProxyPreferDirect:     upstream.ProxyPreferDirect,
+			ProxyPreferDirect:     upstream.ProxyPreferDirect && trial == nil,
 		})
 	} else {
 		timeout := time.Duration(upstream.GetEffectiveRequestTimeoutMs(globalRequestTimeout)) * time.Millisecond
@@ -286,6 +293,11 @@ func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamC
 		}
 	}
 
+	if trial != nil {
+		trialClient := *client
+		trialClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &trialClient
+	}
 	req = withLifecycleTrace(req, lifecycleTrace)
 	observability.FromContext(req.Context()).Request(req)
 	return client.Do(req)

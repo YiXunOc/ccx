@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,8 +56,8 @@ func TestFoldContinuationObservationIntegration(t *testing.T) {
 				stream := formatResponsesFoldSSE(map[string]interface{}{"type": "response.output_text.delta", "delta": "answer"}) + formatResponsesFoldSSE(map[string]interface{}{"type": "response.created", "response": map[string]interface{}{"id": "resp"}}) + formatResponsesFoldSSE(map[string]interface{}{"type": "response.output_item.added", "output_index": 0, "item": reasoning}) + formatResponsesFoldSSE(map[string]interface{}{"type": "response.output_item.done", "output_index": 0, "item": reasoning}) + formatResponsesFoldSSE(map[string]interface{}{"type": "response.completed", "response": map[string]interface{}{"id": "resp", "output": []interface{}{reasoning}, "usage": map[string]interface{}{"input_tokens": 1, "output_tokens": 518, "output_tokens_details": map[string]interface{}{"reasoning_tokens": 516}}, "status": "completed"}})
 				first := responsesFoldTestResp(stream)
 				_, err := handleFoldedResponsesStreamSuccess(c, first, &providers.ResponsesProvider{}, &config.UpstreamConfig{BaseURL: srv.URL, ServiceType: "responses"}, "test-key", &config.EnvConfig{PayloadCaptureMode: mode}, nil, &types.ResponsesRequest{}, body)
-				if err != nil {
-					t.Fatal(err)
+				if !errors.Is(err, common.ErrStreamPostCommitIncomplete) {
+					t.Fatalf("expected post-commit incomplete outcome, got %v", err)
 				}
 				o.Finish("success", false, c.Writer.Written(), recorder.Body.Len())
 				s := o.Snapshot()

@@ -127,7 +127,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	requestStartedAt := time.Now()
 
 	// 生成服务端逻辑请求关联 ID（贯穿所有渠道尝试和 trace）
-	EnsureRequestCorrelation(c)
+	correlation := EnsureRequestCorrelation(c)
 
 	// 该外壳是 route-aware 调用方：失败集合只按物理路由记录，避免不同 kind
 	// 的相同 index 相互污染。旧 SelectChannel/SelectionOptions 调用方仍可显式传 FailedChannels。
@@ -143,6 +143,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		hasImageContent = HasImageContent(c, requestBody)
 	}
 	EnsureAutopilotRequestProfile(c, kind, model, "", userID, requestBody)
+	trialAllowed := isStream && kind == scheduler.ChannelKindResponses && channelScheduler.GetConfigManager().GetAutopilotRouting().LatencyRecheckDailyBudgetUSD > 0 && allowSoftTrial(c, requestBody, correlation)
 
 	// Same-kind candidates are already unique by physical route today. Keeping the bound
 	// separate from failedRoutes makes Phase 4 able to replace it with a deduplicated
@@ -202,6 +203,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			AgentRole:          agentRole,
 			CandidateFilter:    candidateFilter,
 		}
+		if channelAttempt == 0 && trialAllowed {
+			selectionOpts.LatencyRecheck = chooseSoftTrial
+		}
 		selection, err := channelScheduler.SelectChannelWithOptions(c.Request.Context(), selectionOpts)
 		if err != nil {
 			// 上下文溢出的跨协议重定向已前移到调度器内部（容量错误分支注入
@@ -237,7 +241,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		// 将 Autopilot trace UID 写入 gin context，供 ChannelLog 关联
 		if selection.AutopilotTraceUID != "" {
 			c.Set("ccx.autopilot_trace_uid", selection.AutopilotTraceUID)
-			notifySchedulerDecision(selection)
+			if selection.Reason != scheduler.LatencyRecheckReason {
+				notifySchedulerDecision(selection)
+			}
 		}
 
 		if envCfg.ShouldLog("info") && upstream != nil {
@@ -264,22 +270,43 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}
 		}
 		var result MultiChannelAttemptResult
-		selection, result = RunRacingAttempt(c, trySelectedChannel, RacingAttemptInput{
-			Ctx:              c.Request.Context(),
-			EnvCfg:           envCfg,
-			CfgManager:       channelScheduler.GetConfigManager(),
-			Scheduler:        channelScheduler,
-			Kind:             kind,
-			Model:            model,
-			ReasoningNeed:    reasoningNeed,
-			ReasoningEffort:  reasoningEffort,
-			IsStream:         isStream,
-			HasImageContent:  hasImageContent,
-			SelectionOptions: selectionOpts,
-			Selection:        selection,
-			AttemptStartedAt: attemptStartedAt,
-			RequestStartedAt: requestStartedAt,
-		})
+		if target := selection.LatencyRecheck; target != nil && selection.Reason == scheduler.LatencyRecheckReason {
+			var reservedAt time.Time
+			trial := &softTrialAttempt{target: target, budget: softTrialBudget, reserve: func() bool {
+				reservedAt = time.Now()
+				return channelScheduler.ReserveLatencyRecheck(selection.Route.ChannelUID, target.CostUSD, reservedAt)
+			}}
+			result = runSoftTrial(c, selection, trial, trySelectedChannel)
+			success := result.SuccessKey != "" && result.LastError == nil
+			if trial.sent {
+				// Keep the estimated spend, but do not count a caller limit or cancel against channel failures.
+				neutral := trial.outcome == "output_limit" || trial.outcome == "client_cancelled"
+				channelScheduler.FinishLatencyRecheck(selection.Route.ChannelUID, success || neutral, reservedAt, time.Now())
+			}
+			result.Attempted = trial.sent
+			if selection.Trace != nil {
+				selection.Trace.LatencyTrial = &scheduler.LatencyTrialTrace{TargetUID: selection.Route.ChannelUID, Attempted: trial.sent, Succeeded: success, Fallback: !result.Handled, Committed: trial.committed, Reason: trial.outcome, CorrelationID: correlation}
+				notifySchedulerDecision(selection)
+			}
+			RequestLogf(c, "[Latency-Recheck] target=%s attempted=%t success=%t fallback=%t committed=%t cause=%s", selection.Route.ChannelUID, trial.sent, success, !result.Handled, trial.committed, trial.outcome)
+		} else {
+			selection, result = RunRacingAttempt(c, trySelectedChannel, RacingAttemptInput{
+				Ctx:              c.Request.Context(),
+				EnvCfg:           envCfg,
+				CfgManager:       channelScheduler.GetConfigManager(),
+				Scheduler:        channelScheduler,
+				Kind:             kind,
+				Model:            model,
+				ReasoningNeed:    reasoningNeed,
+				ReasoningEffort:  reasoningEffort,
+				IsStream:         isStream,
+				HasImageContent:  hasImageContent,
+				SelectionOptions: selectionOpts,
+				Selection:        selection,
+				AttemptStartedAt: attemptStartedAt,
+				RequestStartedAt: requestStartedAt,
+			})
+		}
 		attemptDuration := time.Since(attemptStartedAt)
 		if result.Handled {
 			notifyRoutingOutcome(selection, buildRoutingOutcome(
@@ -296,7 +323,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			// 只有真正成功的普通请求才设置 Trace 亲和并追踪对话；title 请求没有用户消息，不污染卡片状态。
 			if result.SuccessKey != "" && (lastUserMsgStr != "" || userMsgCountInt > 0) {
 				// 含图请求成功不写普通 Trace 亲和，避免一次视觉请求覆盖文本亲和
-				if kind == scheduler.ChannelKindImages || !HasImageContentCached(c) {
+				if selection.Reason != scheduler.LatencyRecheckReason && (kind == scheduler.ChannelKindImages || !HasImageContentCached(c)) {
 					// subagent 使用隔离的亲和 key，避免覆盖主对话亲和
 					affinityUserID := userID
 					if agentRole == "subagent" {

@@ -109,6 +109,11 @@ func MarkPseudoToolCallMarkerIfHit(c *gin.Context, text string) {
 // 无闸门时直接放行（零开销）；有闸门时带工具请求且缓冲输出命中伪标记的
 // 分支让出提交权并丢弃分支缓冲，调用方应以 ErrRacingSuperseded 收尾。
 func RacingClaimClientCommitForStream(c *gin.Context, bufferedOutput string) bool {
+	if c != nil && c.Request != nil {
+		if trial := softTrialFromContext(c.Request.Context()); trial != nil {
+			return trial.commit()
+		}
+	}
 	if gateFromContext(c) == nil {
 		return true
 	}

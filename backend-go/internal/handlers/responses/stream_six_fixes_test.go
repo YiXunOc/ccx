@@ -233,7 +233,7 @@ func TestSixFixFoldRecoveredWrapperUsage(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			usage, err := handleFoldedResponsesStreamSuccess(c, responsesFoldTestResp(first), &providers.ResponsesProvider{}, &config.UpstreamConfig{BaseURL: server.URL}, "test-only-key", &config.EnvConfig{}, nil, &types.ResponsesRequest{Model: "gpt-5", Stream: true}, []byte("{}"))
 			want := &types.Usage{InputTokens: input, OutputTokens: output, CacheReadInputTokens: 2, PromptTokensTotal: input}
-			if err != nil || !reflect.DeepEqual(usage, want) {
+			if !errors.Is(err, common.ErrStreamPostCommitIncomplete) || !reflect.DeepEqual(usage, want) {
 				t.Fatalf("wrapper usage got=%+v want=%+v err=%v", usage, want, err)
 			}
 			if requests != map[bool]int{false: 0, true: 1}[prior] {

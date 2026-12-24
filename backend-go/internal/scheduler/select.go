@@ -832,6 +832,8 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	}
 
 	// 2. 按优先级遍历活跃渠道
+	var recheckEligible []ChannelInfo
+	allowRecheck := opts.LatencyRecheck != nil && !opts.DryRun && opts.SmartFilter != nil && !bindingSnapshot.AutopilotRouting.KillSwitch
 	softSkipped := make([]softSkippedChannel, 0)
 	quotaSunk := make([]softSkippedChannel, 0) // 配额饱和沉底列表：饱和但不剔除，排到非饱和之后
 	for _, ch := range activeChannels {
@@ -930,9 +932,33 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			continue
 		}
 
+		if allowRecheck {
+			if len(recheckEligible) > 0 && outputFallback[route.Key()] {
+				break
+			}
+			if !outputFallback[route.Key()] {
+				recheckEligible = append(recheckEligible, ch)
+				continue
+			}
+		}
 		prefix := kindSchedulerLogPrefix(kind)
 		log.Printf("[%s-Channel] 选择渠道: [%d] %s (优先级: %d)", prefix, ch.Index, upstream.Name, ch.Priority)
 		return finish(upstream, ch.Index, "priority_order"), nil
+	}
+
+	if len(recheckEligible) > 0 {
+		i, reason := 0, "priority_order"
+		if len(recheckEligible) > 1 {
+			if choice := opts.LatencyRecheck(recheckEligible); choice > 0 && choice < len(recheckEligible) {
+				i, reason = choice, LatencyRecheckReason
+			}
+		}
+		ch := recheckEligible[i]
+		result := finish(s.getUpstreamByRoute(normalizedChannelRoute(ch, kind)), ch.Index, reason)
+		if reason == LatencyRecheckReason {
+			result.LatencyRecheck = ch.LatencyRecheck
+		}
+		return result, nil
 	}
 
 	for _, skipped := range softSkipped {
@@ -1659,7 +1685,8 @@ type ChannelInfo struct {
 	// 执行层把它对应明文 key 提到首次尝试位，其余 key 仍按原顺序兜底。
 	PinnedKeyIdentity string `json:"pinnedKeyIdentity,omitempty"`
 	// PinnedEffort 是选中候选行的思考档位（autopilot 已决档；空 = passthrough）。
-	PinnedEffort string `json:"pinnedEffort,omitempty"`
+	PinnedEffort   string                   `json:"pinnedEffort,omitempty"`
+	LatencyRecheck *LatencyRecheckCandidate `json:"-"`
 	// OverflowRedirect 标记该候选来自上下文溢出重定向注入（跨协议/跨模型兜底）。
 	OverflowRedirect bool `json:"overflowRedirect,omitempty"`
 }

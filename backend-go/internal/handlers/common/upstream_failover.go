@@ -714,6 +714,7 @@ func TryUpstreamWithAllKeys(
 		modelCircuit = modelCircuitChecker(metricsManager, "")
 	}
 	urlResults = applyPolicyToURLs(endpointPolicy, urlResults, apiType, c)
+	trial := softTrialFromContext(c.Request.Context())
 
 	for urlIdx, urlResult := range urlResults {
 		currentBaseURL := urlResult.URL
@@ -725,6 +726,9 @@ func TryUpstreamWithAllKeys(
 		var retryAPIKey string
 
 		for keyAttempts, attemptOrdinal := 0, 0; keyAttempts < maxRetries || retryAPIKey != ""; attemptOrdinal++ {
+			if trial != nil && (trial.sent || c.Request.Context().Err() != nil) {
+				return false, "", 0, lastFailoverError, nil, lastError
+			}
 			isRetryAttempt := attemptOrdinal > 0 || urlIdx > 0
 			// 每次 attempt 开始时清除上一轮的 effort 可观测性标记，
 			// 防止 failover 到未产生 resolved target 的 endpoint 时残留旧值。
@@ -1099,7 +1103,10 @@ func TryUpstreamWithAllKeys(
 
 			// 主动限速：在构建/发送请求前获取许可（渠道级 + Key/Quota scope）
 			if rateLimitMgr := channelScheduler.GetRateLimitManager(); rateLimitMgr != nil {
-				const maxRateLimitWait = 10 * time.Second
+				maxRateLimitWait := 10 * time.Second
+				if trial != nil {
+					maxRateLimitWait = 0
+				}
 				releases := make([]func(), 0, 2)
 				if limiter := rateLimitMgr.Get(executionAPIType, executionIndex); limiter != nil {
 					release, rlErr := limiter.Acquire(c.Request.Context(), maxRateLimitWait, time.Now())
@@ -1175,6 +1182,9 @@ func TryUpstreamWithAllKeys(
 			}
 			originalReasoningEffort := extractReasoningEffortForLog(requestBody)
 			actualAttemptModel, actualReasoningEffort := extractActualRequestLogDetails(req)
+			if trial != nil && !trial.matches(upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort) {
+				return false, "", 0, nil, nil, nil
+			}
 			if actualAttemptModel == "" {
 				actualAttemptModel = attemptModel
 			}
@@ -1434,6 +1444,16 @@ func TryUpstreamWithAllKeys(
 				}
 				failedKeys[apiKey] = true
 				continue
+			}
+			if trial != nil {
+				if c.Request.Context().Err() != nil || trial.reserve == nil || !trial.reserve() {
+					metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
+					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+					CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, "trial not dispatched", isRetryAttempt)
+					finishPayloadAttempt(c, payloadObserver, context.Canceled, 0, payloadWriteBefore)
+					return false, "", 0, nil, nil, nil
+				}
+				trial.sent = true
 			}
 			attemptStartedAt = time.Now()
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
@@ -1994,6 +2014,9 @@ func TryUpstreamWithAllKeys(
 				c.Writer = ObserveDownstreamSSEWriter(c.Writer, payloadObserver)
 			}
 			usage, err = handleSuccess(c, resp, upstreamCopy, apiKey, attemptBody)
+			if isStream && errors.Is(c.Request.Context().Err(), context.Canceled) && (err == nil || errors.Is(err, ErrStreamPostCommitIncomplete)) {
+				err = context.Canceled
+			}
 			if downstream, ok := c.Writer.(*downstreamWriter); ok {
 				c.Writer = downstream.ResponseWriter
 			}
@@ -2015,7 +2038,9 @@ func TryUpstreamWithAllKeys(
 				// 完成但流式全程零工具调用块，说明上游不会执行工具（假模型/剥离 tools）。
 				// 仅 messages/responses：只有这两条流式路径接了工具活动标记，
 				// 其他协议 sawToolCall=false 无法区分"没调用"与"没观测"，不得学习。
-				MaybeLearnLatencyDegradation(c, upstream.ChannelUID, apiKey, attemptModel, racingSuperseded)
+				if !errors.Is(err, ErrStreamOutputLimit) && !errors.Is(err, ErrStreamPostCommitIncomplete) && !isClientSideError(err) {
+					MaybeLearnLatencyDegradation(c, upstream.ChannelUID, apiKey, attemptModel, racingSuperseded)
+				}
 				if !racingSuperseded && (executionKind == scheduler.ChannelKindMessages || executionKind == scheduler.ChannelKindResponses) {
 					MaybeLearnForcedToolChoiceMiss(c, upstream, apiKey, attemptModel, attemptBody,
 						GetStreamTimeoutObserver(c).SawToolCall(), string(executionKind))
@@ -2073,6 +2098,13 @@ func TryUpstreamWithAllKeys(
 					RequestLogf(c, "[%s-Cancel] 请求已取消，停止渠道 failover", apiType)
 					// 完成日志记录（客户端取消）
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, "client canceled", isRetryAttempt)
+				} else if errors.Is(err, ErrStreamOutputLimit) {
+					// A caller's token cap is not an endpoint failure or a recovery success.
+					metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassNonRetryable)
+					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
+					recordAttemptCompleted(c, logRequestID, upstream.ChannelUID, "output_limit", http.StatusOK, time.Since(attemptStartedAt).Milliseconds())
+					return true, "", 0, nil, usage, err
 				} else if errors.As(err, &rejected) {
 					// 上游以流内错误对象明确拒绝本次请求（invalid_request / 上下文超长等
 					// 请求侧确定性错误）：与 HTTP 4xx 的「非 failover 错误」分支同一语义，

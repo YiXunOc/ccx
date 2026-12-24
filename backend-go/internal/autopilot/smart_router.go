@@ -1158,6 +1158,7 @@ func (r *SmartRouter) executeFilter(
 
 	// ── auto 生效：硬约束过滤 + fail-open ──
 	fallbackUsed := false
+	recheckEnabled := matchedIntent == nil && profile.Streaming && profile.ChannelKind == "responses" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && r.configManager != nil && r.configManager.GetAutopilotRouting().LatencyRecheckDailyBudgetUSD > 0
 	{
 		filteredResult := make([]scheduler.ChannelInfo, 0, len(scoredEntries))
 		seenFilteredRouteKeys := make(map[routingref.Key]bool, len(scoredEntries))
@@ -1189,6 +1190,9 @@ func (r *SmartRouter) executeFilter(
 					for _, ch := range channels {
 						if federatedRoute(ch, profile.ChannelKind).Key() == se.entry.Route.Key() {
 							r.applyCandidatePin(&ch, se.entry, profile)
+							if recheckEnabled {
+								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime)
+							}
 							filteredResult = append(filteredResult, ch)
 							seenFilteredRouteKeys[se.entry.Route.Key()] = true
 							break

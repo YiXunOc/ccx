@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1566,6 +1567,9 @@ type ConfigManager struct {
 	// eventBus 跨模块事件总线（Phase B.1，可选）。未注入时 Key/config 事件不发。
 	eventBus atomic.Pointer[eventbus.Bus]
 }
+
+// StateDirectory is the directory of this ConfigManager's immutable config path.
+func (cm *ConfigManager) StateDirectory() string { return filepath.Dir(cm.configFile) }
 
 // failedKeyCacheKey 构造 FailedKeysCache 的复合键（apiType:apiKey）
 func failedKeyCacheKey(apiType, apiKey string) string {

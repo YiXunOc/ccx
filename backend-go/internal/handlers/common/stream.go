@@ -42,6 +42,10 @@ var ErrStreamStalled = errors.New("stream stalled after first content")
 // Header 已发送，不能安全拼接 failover；用于中止当前流并记录渠道故障
 var ErrStreamPostCommitStalled = errors.New("stream stalled after response committed")
 
+// These are terminal outcomes already delivered as SSE, not retryable parser errors.
+var ErrStreamPostCommitIncomplete = errors.New("upstream stream ended without completing after response committed")
+var ErrStreamOutputLimit = errors.New("stream reached the requested output limit")
+
 // ErrStreamRepetitionLoop 模型输出陷入无限重复循环（同一短语/段落无限复述）
 // Header 已发送，不能安全拼接 failover；用于中止当前流并按「一次确证即隔离」
 // 强制熔断渠道×Key×模型（RecordModelForcedFailure），详见 repetition_loop.go。

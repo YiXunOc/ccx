@@ -218,6 +218,8 @@ func buildRoutingOutcome(
 	switch {
 	case errors.Is(result.LastError, context.Canceled):
 		outcomeName = "cancelled"
+	case errors.Is(result.LastError, ErrStreamOutputLimit):
+		outcomeName = "output_limit"
 	case success:
 		outcomeName = "success"
 	case terminal && !result.Handled:

@@ -32,6 +32,9 @@ type AutopilotRoutingConfig struct {
 	// true 时无条件回退到 "off"；AUTOPILOT_KILL_SWITCH 可在运行态强制启用急停。
 	KillSwitch bool `json:"killSwitch,omitempty"`
 
+	// Zero disables real-traffic latency rechecks. Budget is estimated USD per UTC day.
+	LatencyRecheckDailyBudgetUSD float64 `json:"latencyRecheckDailyBudgetUsd,omitempty"`
+
 	// RolloutPercent 灰度放量百分比 0-100。
 	// shadow/off 强制为 0，active 强制为 100，assist/auto 有效范围为 1-100。
 	RolloutPercent int `json:"rolloutPercent,omitempty"`
