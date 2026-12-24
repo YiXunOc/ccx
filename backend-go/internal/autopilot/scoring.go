@@ -179,8 +179,10 @@ type ScoringCandidate struct {
 type ScoringContext struct {
 	TaskClass         TaskClass
 	TaskDomain        TaskDomain
-	TargetQualityTier QualityTier   // 当前任务目标档；空值时兼容旧的绝对档位评分
-	QualityBenefitCap QualityTier   // 简单/常规任务的质量收益上限；超过后不再因质量档加分
+	TargetQualityTier QualityTier // 当前任务目标档；空值时兼容旧的绝对档位评分
+	QualityBenefitCap QualityTier // 简单/常规任务的质量收益上限；超过后不再因质量档加分
+	LatencyScoreKnown bool
+	LatencySpeedScore float64
 	FamilyPrefs       []ModelFamily // 用户派系偏好顺序
 	Weights           ScoringWeights
 
@@ -289,8 +291,10 @@ func ScoreCandidate(candidate ScoringCandidate, ctx ScoringContext) ScoredCandid
 	// 2. stabilityScore: unstable=0, normal=1, stable=2
 	ss := stabilityTierScore[candidate.StabilityTier]
 
-	// 3. speedScore: slow=0, normal=1, fast=2
 	sp := speedTierScore[candidate.SpeedTier]
+	if ctx.LatencyScoreKnown {
+		sp = clampF(ctx.LatencySpeedScore, 0, 2)
+	}
 
 	// 4. costScore: expensive=0, normal=1, cheap=2, free=3
 	cs := costTierScore[candidate.CostTier]

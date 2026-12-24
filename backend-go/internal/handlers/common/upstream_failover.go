@@ -1435,6 +1435,8 @@ func TryUpstreamWithAllKeys(
 				failedKeys[apiKey] = true
 				continue
 			}
+			attemptStartedAt = time.Now()
+			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
 				finishPayloadAttempt(c, payloadObserver, err, 0, payloadWriteBefore)
@@ -2005,6 +2007,9 @@ func TryUpstreamWithAllKeys(
 			// （notePseudoToolCallYield——首包缓冲实测命中是已完成观察，非部分流推断）。
 			racingSuperseded := isRacingSuperseded(c, err)
 			if isStream {
+				if err == nil && !racingSuperseded && req.Context().Err() == nil && c.Request.Context().Err() == nil {
+					RecordLatencyObservationFromSuccess(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort)
+				}
 				FinishStreamTimeoutObservation(c)
 				// 工具调用能力自学习（被动侧·成功路径）：强制 tool_choice 的请求 2xx
 				// 完成但流式全程零工具调用块，说明上游不会执行工具（假模型/剥离 tools）。

@@ -48,6 +48,10 @@ func AttachAutopilotRequestProfile(
 	hasDocument := c != nil && HasDocumentContent(c, bodyBytes)
 	estTokens := estimateAutopilotInputTokens(kind, bodyBytes)
 	req := decodeAutopilotRequest(bodyBytes)
+	streaming, _ := req["stream"].(bool)
+	if kind == scheduler.ChannelKindGemini {
+		streaming = c != nil && c.Request != nil && strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent")
+	}
 	explicitDomain, routingScenarioHeader, costPreferenceHeader := "", "", ""
 	if c != nil {
 		explicitDomain = c.GetHeader("X-Task-Domain")
@@ -79,6 +83,7 @@ func AttachAutopilotRequestProfile(
 		ReasoningNeed:         autopilotRequestNeedsReasoning(req),
 		SeverityClassNeed:     autopilot.SeverityClassRequestShape(bodyBytes),
 		EmbeddingDimension:    embeddingDimension,
+		Streaming:             streaming,
 		SessionID:             sessionID,
 		PromptHash:            hashAutopilotRequest(bodyBytes),
 		DomainHints:           promptAnalysis.DomainHints,

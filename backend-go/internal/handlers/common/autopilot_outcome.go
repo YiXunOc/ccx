@@ -68,7 +68,21 @@ func SetRoutingOutcomeRecorderHook(hook func(traceUID string, outcome autopilot.
 
 var attemptRecorderHook func(traceUID string, attempt autopilot.EndpointAttemptSummary)
 
-// SetAttemptRecorderHook 注入 endpoint 尝试摘要记录器；nil 时保持原有请求路径。
+var latencyObservationHook func(autopilot.LatencyIdentity, autopilot.LatencyCohort, autopilot.LatencyObservation)
+
+// SetLatencyObservationHook installs a best-effort realtime latency sink.
+func SetLatencyObservationHook(hook func(autopilot.LatencyIdentity, autopilot.LatencyCohort, autopilot.LatencyObservation)) {
+	latencyObservationHook = hook
+}
+
+func recordLatencyObservation(identity autopilot.LatencyIdentity, cohort autopilot.LatencyCohort, observation autopilot.LatencyObservation) {
+	if latencyObservationHook == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	latencyObservationHook(identity, cohort, observation)
+}
+
 func SetAttemptRecorderHook(hook func(traceUID string, attempt autopilot.EndpointAttemptSummary)) {
 	attemptRecorderHook = hook
 }

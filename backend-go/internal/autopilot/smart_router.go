@@ -87,6 +87,7 @@ type SmartRouter struct {
 	intentStore       *ManualIntentStore
 	traceStore        *TraceStore
 	configManager     *config.ConfigManager
+	latencyEstimator  *LatencyEstimator
 	advisor           *TrustedRoutingAdvisor // Phase 2: 可信路由顾问（nil = 不启用）
 	decisionStore     *AdvisorDecisionStore  // Phase 2: advisor 决策记录存储
 	localRuntimeStore *LocalRuntimeStore     // Phase 2: 本地运行时存储（nil = 不纳入本地候选）
@@ -113,11 +114,12 @@ func NewSmartRouter(
 	configManager *config.ConfigManager,
 ) *SmartRouter {
 	return &SmartRouter{
-		profileStore:  profileStore,
-		intentStore:   intentStore,
-		traceStore:    traceStore,
-		configManager: configManager,
-		now:           time.Now,
+		profileStore:     profileStore,
+		intentStore:      intentStore,
+		traceStore:       traceStore,
+		configManager:    configManager,
+		now:              time.Now,
+		latencyEstimator: NewLatencyEstimator(LatencyEstimatorConfig{}),
 	}
 }
 
@@ -173,7 +175,20 @@ func (r *SmartRouter) ConfigManager() *config.ConfigManager {
 	return r.configManager
 }
 
-// IsAFPCostRoutingEnabled 返回 AFP 成本适配器是否参与可比树。
+func (r *SmartRouter) ObserveLatency(identity LatencyIdentity, cohort LatencyCohort, observation LatencyObservation) bool {
+	if r == nil || r.latencyEstimator == nil {
+		return false
+	}
+	return r.latencyEstimator.Observe(identity, cohort, observation)
+}
+
+func (r *SmartRouter) LatencyScore(identity LatencyIdentity, cohort LatencyCohort, now time.Time) LatencyEstimate {
+	if r == nil || r.latencyEstimator == nil {
+		return LatencyEstimate{State: LatencyStateUnknown, Score: 1, BaselineMs: cohort.BaselineMs}
+	}
+	return r.latencyEstimator.Score(identity, cohort, now)
+}
+
 func (r *SmartRouter) IsAFPCostRoutingEnabled() bool {
 	if r.configManager == nil {
 		return false
@@ -1231,6 +1246,11 @@ func (r *SmartRouter) executeFilter(
 		}
 	}
 
+	// Compute the comparison only after admission and explicit-intent handling.
+	if mode == RoutingModeAuto && matchedIntent == nil && !trace.FallbackUsed {
+		r.attachLatencyShadow(profile, scoredEntries, candidates, scoringCtx, startTime)
+	}
+
 	// 记录 trace 信息（v3：五元组展开后行数可膨胀，落盘前按渠道/全局上限截断）
 	trace.Candidates, trace.CandidatesTruncated = truncateTraceCandidates(candidates)
 	trace.CandidatesTotal = len(candidates)
@@ -1388,6 +1408,7 @@ type channelScoreEntry struct {
 	QuotaGroup string
 	// KeyMetricsKey 是该 key 匹配画像的 metrics 身份（无画像时为空）。
 	KeyMetricsKey string
+	EndpointUID   string
 	// Effort 是候选行的思考档位（空 = passthrough）；EffortDecided 表示该档
 	// 由 autopilot/意图决定（非透传）。行身份五段 CandidateKey 含此维度。
 	Effort        EffortLevel
@@ -1406,8 +1427,9 @@ type channelScoreEntry struct {
 }
 
 type scoredChannelEntry struct {
-	entry  channelScoreEntry
-	scored ScoredCandidate
+	entry              channelScoreEntry
+	scored             ScoredCandidate
+	latencyShadowIndex int
 }
 
 // candidateScoreBreakdown 保持 trace 的分项明细与 ScoreCandidate 的十项加权公式同源。

@@ -14,10 +14,11 @@ const streamTimeoutObservationKey = "streamTimeoutObservation"
 type StreamTimeoutObserver struct {
 	mu sync.Mutex
 
-	store      *metrics.ChannelLogStore
-	metricsKey string
-	requestID  string
-	startedAt  time.Time
+	store            *metrics.ChannelLogStore
+	metricsKey       string
+	requestID        string
+	startedAt        time.Time
+	attemptStartedAt time.Time
 
 	firstContentAt         time.Time
 	lastStreamActivityAt   time.Time
@@ -41,12 +42,39 @@ func StartStreamTimeoutObservation(c *gin.Context, store *metrics.ChannelLogStor
 	if startedAt.IsZero() {
 		startedAt = time.Now()
 	}
+	attemptStartedAt := streamAttemptStartedAt(c)
 	c.Set(streamTimeoutObservationKey, &StreamTimeoutObserver{
-		store:      store,
-		metricsKey: metricsKey,
-		requestID:  requestID,
-		startedAt:  startedAt,
+		store: store, metricsKey: metricsKey, requestID: requestID,
+		startedAt: startedAt, attemptStartedAt: attemptStartedAt,
 	})
+}
+
+const streamAttemptStartedAtKey = "ccx.stream.attempt_started_at"
+
+// SetStreamAttemptStartedAt is called immediately before outbound transport dispatch.
+// Calling it resets the timestamp for every retry/failover attempt.
+func SetStreamAttemptStartedAt(c *gin.Context, at time.Time) {
+	if c == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	c.Set(streamAttemptStartedAtKey, at)
+	if observer := GetStreamTimeoutObserver(c); observer != nil {
+		observer.SetAttemptStartedAt(at)
+	}
+}
+
+func streamAttemptStartedAt(c *gin.Context) time.Time {
+	if c != nil {
+		if value, ok := c.Get(streamAttemptStartedAtKey); ok {
+			if at, valid := value.(time.Time); valid && !at.IsZero() {
+				return at
+			}
+		}
+	}
+	return time.Time{}
 }
 
 func GetStreamTimeoutObserver(c *gin.Context) *StreamTimeoutObserver {
@@ -134,6 +162,18 @@ func (o *StreamTimeoutObserver) Finish(now time.Time) {
 	o.flushLocked()
 }
 
+func (o *StreamTimeoutObserver) SetAttemptStartedAt(at time.Time) {
+	if o == nil || at.IsZero() {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.attemptStartedAt = at
+	if !o.firstContentAt.IsZero() {
+		o.flushLocked()
+	}
+}
+
 func (o *StreamTimeoutObserver) markFirstContentLocked(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
@@ -185,7 +225,18 @@ func (o *StreamTimeoutObserver) SawToolCall() bool {
 	return o.sawToolCall
 }
 
-// HasFirstContent 是否已观测到首个有效内容（竞速触发复核用：主分支已出首字则不再派影子）。
+func (o *StreamTimeoutObserver) AttemptFirstContentMs() int64 {
+	if o == nil {
+		return 0
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.firstContentAt.IsZero() || o.attemptStartedAt.IsZero() || o.firstContentAt.Before(o.attemptStartedAt) {
+		return 0
+	}
+	return o.firstContentAt.Sub(o.attemptStartedAt).Milliseconds()
+}
+
 func (o *StreamTimeoutObserver) HasFirstContent() bool {
 	if o == nil {
 		return false
@@ -312,9 +363,18 @@ func (o *StreamTimeoutObserver) flushLocked() {
 	if !o.firstContentAt.IsZero() {
 		firstContentLatencyMs = o.firstContentAt.Sub(o.startedAt).Milliseconds()
 	}
+	attemptFirstContentLatencyMs := int64(0)
+	if !o.firstContentAt.IsZero() && !o.attemptStartedAt.IsZero() && !o.firstContentAt.Before(o.attemptStartedAt) {
+		attemptFirstContentLatencyMs = o.firstContentAt.Sub(o.attemptStartedAt).Milliseconds()
+	}
 	o.store.Update(o.metricsKey, o.requestID, func(log *metrics.ChannelLog) {
 		if firstContentLatencyMs > 0 {
 			log.FirstContentLatencyMs = firstContentLatencyMs
+		}
+		if attemptFirstContentLatencyMs > 0 {
+			log.AttemptFirstContentLatencyMs = attemptFirstContentLatencyMs
+			observedAt := o.firstContentAt
+			log.AttemptFirstContentAt = &observedAt
 		}
 		if o.maxStreamIdleMs > 0 {
 			log.MaxStreamIdleMs = o.maxStreamIdleMs

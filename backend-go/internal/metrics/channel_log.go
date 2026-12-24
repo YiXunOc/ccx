@@ -68,9 +68,11 @@ type ChannelLog struct {
 	CompletedAt *time.Time `json:"completedAt,omitempty"` // 请求完成时间
 
 	// 流式超时校准观测值
-	FirstContentLatencyMs int64 `json:"firstContentLatencyMs,omitempty"` // HTTP 200 后首个有效内容耗时
-	MaxStreamIdleMs       int64 `json:"maxStreamIdleMs,omitempty"`       // 首个有效内容后最大上游空闲间隔
-	MaxToolCallIdleMs     int64 `json:"maxToolCallIdleMs,omitempty"`     // 工具调用阶段最大上游空闲间隔
+	FirstContentLatencyMs        int64      `json:"firstContentLatencyMs,omitempty"`        // HTTP 200 后首个有效内容耗时（兼容旧口径）
+	AttemptFirstContentLatencyMs int64      `json:"attemptFirstContentLatencyMs,omitempty"` // 本次出站到首个有效内容
+	AttemptFirstContentAt        *time.Time `json:"-"`
+	MaxStreamIdleMs              int64      `json:"maxStreamIdleMs,omitempty"`   // 首个有效内容后最大上游空闲间隔
+	MaxToolCallIdleMs            int64      `json:"maxToolCallIdleMs,omitempty"` // 工具调用阶段最大上游空闲间隔
 
 	// 代理上下文观测（subagent 识别）
 	AgentRole       string `json:"agentRole,omitempty"`       // main | subagent

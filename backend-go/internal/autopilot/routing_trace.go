@@ -77,8 +77,9 @@ type RoutingCandidate struct {
 	QualityDiscountReason string  `json:"qualityDiscountReason,omitempty"`
 
 	// 分数明细
-	TotalScore float64          `json:"totalScore"`
-	Scores     []CandidateScore `json:"scores,omitempty"`
+	TotalScore    float64                `json:"totalScore"`
+	LatencyShadow *LatencyShadowEvidence `json:"latencyShadow,omitempty"`
+	Scores        []CandidateScore       `json:"scores,omitempty"`
 	// Penalty 是健康状态、延迟、协议转换和质量证据折扣等非加权扣分。
 	// 与 Scores 分开记录，便于按 Σ(score×weight)-penalty 复算 TotalScore。
 	Penalty float64 `json:"penalty,omitempty"`

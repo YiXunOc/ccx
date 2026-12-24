@@ -96,7 +96,42 @@ func MaybeLearnLatencyDegradation(c *gin.Context, channelUID, apiKey, model stri
 	}
 }
 
-// recordPrimaryRacingTriggerEvidence 慢证据信号二：竞速触发（首字超家族阈值）。
+// RecordLatencyObservationFromSuccess records a real outbound attempt sample without changing routing.
+func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, apiKey, protocol, model, effort string) {
+	if c == nil || channelUID == "" || baseURL == "" || apiKey == "" || protocol == "" || model == "" {
+		return
+	}
+	observer := GetStreamTimeoutObserver(c)
+	if observer == nil {
+		return
+	}
+	firstContentMs := observer.AttemptFirstContentMs()
+	if firstContentMs <= 0 {
+		return
+	}
+	profile, ok := autopilot.RequestProfileFromContext(c.Request.Context())
+	if !ok {
+		return
+	}
+	if effort == "" {
+		effort = "unknown"
+	}
+	requestClass := string(profile.TaskClass)
+	if requestClass == "" {
+		requestClass = "unknown"
+	}
+	keyHash := autopilot.KeyHashFromAPIKey(apiKey)
+	identity := autopilot.LatencyIdentity{
+		ChannelUID: channelUID, Protocol: protocol,
+		EndpointUID: autopilot.GenerateEndpointUID(channelUID, baseURL, keyHash),
+		KeyHash:     keyHash, Model: model, Effort: effort, RequestClass: requestClass,
+	}
+	cohort := autopilot.LatencyCohort{Model: model, Protocol: protocol, Effort: effort, RequestClass: requestClass}
+	recordLatencyObservation(identity, cohort, autopilot.LatencyObservation{
+		FirstContentMs: firstContentMs, At: time.Now().UTC(), Outcome: autopilot.LatencyOutcomeSuccess,
+	})
+}
+
 // 主分支 apiKey 用 selection 的 key 身份 pin 反查；反查不到即跳过本信号——
 // 不得 fallback 到 APIKeys[0] 把慢证据记到未参与请求的 keyHash 上
 // （败出豁免点还会用精确 attempt key 记一次更准的）。

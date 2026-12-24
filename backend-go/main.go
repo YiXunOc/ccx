@@ -952,6 +952,11 @@ func main() {
 		profileStore := sr.ProfileStore()
 		traceStore := sr.TraceStore()
 		fastDecayScorer := autopilotManager.FastDecayScorer()
+		common.SetLatencyObservationHook(func(identity autopilot.LatencyIdentity, cohort autopilot.LatencyCohort, observation autopilot.LatencyObservation) {
+			if sr != nil {
+				sr.ObserveLatency(identity, cohort, observation)
+			}
+		})
 		common.SetReasoningCapabilityEvidenceHook(func(channelUID, channelKind, metricsKey, model string, state autopilot.CapabilitySupport) {
 			if capabilityLearner != nil {
 				capabilityLearner.Observe(autopilot.ReasoningCapabilityEvidence{ChannelUID: channelUID, ChannelKind: channelKind, MetricsKey: metricsKey, ModelID: model, State: state, Source: "responses_runtime", ObservedAt: time.Now().UTC()})

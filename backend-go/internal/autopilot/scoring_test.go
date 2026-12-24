@@ -7,7 +7,27 @@ import (
 
 // ── 评分引擎单元测试（表驱动）──
 
-// ── CalcFamilyPreferenceScore 测试 ──
+func TestScoreCandidateUsesContinuousLatencyWhenKnown(t *testing.T) {
+	candidate := ScoringCandidate{ChannelUID: "route", SpeedTier: SpeedTierFast, CostTier: CostTierNormal, StabilityTier: StabilityTierNormal, QualityTier: QualityTierNormal, QuotaHeadroomScore: 0.5}
+	weights := DefaultTaskWeights()[TaskClassWorker]
+	base := ScoreCandidate(candidate, ScoringContext{TaskClass: TaskClassWorker, Weights: weights})
+	got := ScoreCandidate(candidate, ScoringContext{TaskClass: TaskClassWorker, Weights: weights, LatencyScoreKnown: true, LatencySpeedScore: 0.25})
+	if got.SpeedScore != 0.25 {
+		t.Fatalf("speed score=%v, want continuous score 0.25", got.SpeedScore)
+	}
+	if diff, want := base.Score-got.Score, weights.WSpeed*(2-0.25); math.Abs(diff-want) > 1e-9 {
+		t.Fatalf("total score delta=%v, want existing speed weight contribution %v", diff, want)
+	}
+}
+
+func TestScoreCandidateKeepsLegacySpeedWhenLatencyUnknown(t *testing.T) {
+	candidate := ScoringCandidate{ChannelUID: "route", SpeedTier: SpeedTierFast, CostTier: CostTierNormal, StabilityTier: StabilityTierNormal, QualityTier: QualityTierNormal, QuotaHeadroomScore: 0.5}
+	legacy := ScoreCandidate(candidate, ScoringContext{TaskClass: TaskClassWorker, Weights: DefaultTaskWeights()[TaskClassWorker]})
+	unknown := ScoreCandidate(candidate, ScoringContext{TaskClass: TaskClassWorker, Weights: DefaultTaskWeights()[TaskClassWorker]})
+	if unknown.SpeedScore != legacy.SpeedScore || unknown.Score != legacy.Score {
+		t.Fatalf("unknown latency evidence must preserve legacy behavior: legacy=%+v unknown=%+v", legacy, unknown)
+	}
+}
 
 func TestCalcFamilyPreferenceScore(t *testing.T) {
 	tests := []struct {

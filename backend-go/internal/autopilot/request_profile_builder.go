@@ -27,6 +27,7 @@ type RequestProfileFeatures struct {
 	ReasoningNeed        bool
 	SeverityClassNeed    bool // 格式约束型安全分类请求（</severity> 停止序列），需规避实测不遵循格式的组合
 	EmbeddingDimension   int
+	Streaming            bool
 	SessionID            string
 	PromptHash           string
 	DomainHints          DomainHints
@@ -76,6 +77,7 @@ func BuildRequestProfile(features RequestProfileFeatures) RequestProfile {
 		ReasoningNeed:      features.ReasoningNeed,
 		SeverityClassNeed:  features.SeverityClassNeed,
 		EmbeddingDimension: features.EmbeddingDimension,
+		Streaming:          features.Streaming,
 		SessionID:          features.SessionID,
 		PromptHash:         features.PromptHash,
 	}
