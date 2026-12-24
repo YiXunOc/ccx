@@ -113,19 +113,6 @@ func TestProtocolFederationMarksConvertedFidelityAndPenalty(t *testing.T) {
 	}
 }
 
-func newFederationResolver() ModelSupportResolverFunc {
-	return func(_ context.Context, kind ChannelKind, upstream *config.UpstreamConfig, model string) (bool, string, string, string) {
-		switch {
-		case kind == ChannelKindChat && upstream.ChannelUID == "chat-k3":
-			return true, "kimi-k3", "test", ""
-		case kind == ChannelKindResponses:
-			return true, "gpt-5.4", "test", ""
-		default:
-			return true, model, "test", ""
-		}
-	}
-}
-
 func pinKindFilter(kind ChannelKind) func(context.Context, []ChannelInfo) []ChannelInfo {
 	return func(_ context.Context, channels []ChannelInfo) []ChannelInfo {
 		for _, ch := range channels {
@@ -143,7 +130,6 @@ func TestProtocolFederationSmartOrderCanCrossConfiguredPriority(t *testing.T) {
 	cfg.ChatUpstream[0].Priority = 2
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
 		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo {
@@ -175,7 +161,6 @@ func TestProtocolFederationPreservesPreSmartPriorityOrderWhenFilterDoesNotReorde
 	cfg.ChatUpstream[0].Priority = 1
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
 		SmartFilter: func(_ context.Context, channels []ChannelInfo) []ChannelInfo { return channels },
@@ -189,9 +174,10 @@ func TestProtocolFederationPreservesPreSmartPriorityOrderWhenFilterDoesNotReorde
 }
 
 func TestProtocolFederationSelectsChatSiblingWithK3Model(t *testing.T) {
-	s, cleanup := createTestScheduler(t, federationTestConfig())
+	cfg := federationTestConfig()
+	cfg.ChatUpstream[0].ModelMapping = map[string]string{"claude-sonnet-5": "kimi-k3"}
+	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
@@ -203,15 +189,19 @@ func TestProtocolFederationSelectsChatSiblingWithK3Model(t *testing.T) {
 	if result.Route.Kind != string(ChannelKindChat) || result.Upstream.ChannelUID != "chat-k3" {
 		t.Fatalf("selected route = %#v, want chat-k3 physical route", result.Route)
 	}
+	if result.ExecutionModel != "kimi-k3" {
+		t.Fatalf("ExecutionModel = %q, want manually mapped kimi-k3", result.ExecutionModel)
+	}
 	if result.CandidateCount != 1 {
 		t.Fatalf("CandidateCount = %d, want filtered physical candidate count 1", result.CandidateCount)
 	}
 }
 
 func TestProtocolFederationSelectsResponsesSibling(t *testing.T) {
-	s, cleanup := createTestScheduler(t, federationTestConfig())
+	cfg := federationTestConfig()
+	cfg.ResponsesUpstream[0].ModelMapping = map[string]string{"claude-sonnet-5": "gpt-5.4"}
+	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindMessages, Model: "claude-sonnet-5",
@@ -223,12 +213,14 @@ func TestProtocolFederationSelectsResponsesSibling(t *testing.T) {
 	if result.Route.Kind != string(ChannelKindResponses) || result.Upstream.ChannelUID != "responses-sib" {
 		t.Fatalf("selected route = %#v, want responses sibling", result.Route)
 	}
+	if result.ExecutionModel != "gpt-5.4" {
+		t.Fatalf("ExecutionModel = %q, want manually mapped gpt-5.4", result.ExecutionModel)
+	}
 }
 
 func TestProtocolFederationFailsOverAcrossKindsWithoutIndexCollision(t *testing.T) {
 	s, cleanup := createTestSchedulerWithRawJSON(t, federationTestRawJSON())
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	keepMessagesAndChat := func(_ context.Context, channels []ChannelInfo) []ChannelInfo {
 		filtered := make([]ChannelInfo, 0, 2)
@@ -315,10 +307,40 @@ func TestProtocolFederationKeepsSupportedSiblingWhenResolverNeedsNoMapping(t *te
 	}
 }
 
+func TestProtocolFederationRejectsResolverSubstitutionWithoutPhysicalMapping(t *testing.T) {
+	cfg := federationTestConfig()
+	cfg.ResponsesUpstream = nil
+	s, cleanup := createTestScheduler(t, cfg)
+	defer cleanup()
+	s.SetModelSupportResolverProvider(func(_ context.Context, kind ChannelKind, _ *config.UpstreamConfig, model string) (bool, string, string, string) {
+		if kind == ChannelKindChat {
+			return true, "kimi-k3", "test", ""
+		}
+		return true, model, "test", ""
+	})
+	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
+		Kind: ChannelKindMessages, Model: "claude-sonnet-5", SmartFilter: pinKindFilter(ChannelKindChat),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Route.Kind != string(ChannelKindMessages) || result.ExecutionModel != "claude-sonnet-5" {
+		t.Fatalf("selected %s/%s, want native messages/claude-sonnet-5", result.Route.Kind, result.ExecutionModel)
+	}
+	if result.Trace == nil {
+		t.Fatal("missing selection trace")
+	}
+	for _, skipped := range result.Trace.Candidates {
+		if skipped.Route.ChannelUID == "chat-k3" && skipped.Stage == "protocol_federation" && skipped.Reason == "model_change_not_allowed" {
+			return
+		}
+	}
+	t.Fatalf("missing federation rejection for chat-k3: %#v", result.Trace.Candidates)
+}
+
 func TestProtocolFederationPreservesExplicitChannelPin(t *testing.T) {
 	s, cleanup := createTestScheduler(t, federationTestConfig())
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindMessages, Model: "claude-sonnet-5", ChannelName: "native",
@@ -334,9 +356,9 @@ func TestProtocolFederationPreservesExplicitChannelPin(t *testing.T) {
 
 func TestProtocolFederationIncludesResponsesSiblingsForResponsesRequest(t *testing.T) {
 	cfg := federationTestConfig()
+	cfg.ChatUpstream[0].ModelMapping = map[string]string{"gpt-5.4": "kimi-k3"}
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{
 		Kind: ChannelKindResponses, Model: "gpt-5.4",
@@ -362,7 +384,6 @@ func TestProtocolFederationResponsesDoesNotFederateMessagesSiblings(t *testing.T
 	cfg.ResponsesUpstream = nil
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	// 没有 responses 原生渠道时，同账号的 messages sibling 不应被联邦进 responses 候选
 	//（ExecutionKinds 不含 messages）。
@@ -399,7 +420,6 @@ func TestProtocolFederationResponsesModelRoutingExactOnlyOnChatSibling(t *testin
 func TestProtocolFederationGetFederatedCandidateCountResponses(t *testing.T) {
 	s, cleanup := createTestScheduler(t, federationTestConfig())
 	defer cleanup()
-	s.SetModelSupportResolverProvider(newFederationResolver())
 
 	// responses 原生 1 个 + 同账号 chat 1 个 = 2 个去重物理候选（messages sibling 不参与）。
 	if got := s.GetFederatedCandidateCount(ChannelKindResponses); got != 2 {

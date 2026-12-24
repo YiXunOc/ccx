@@ -217,6 +217,42 @@ func TestResponsesEntry_RequestMatrix_PreservesKeyParams(t *testing.T) {
 	})
 }
 
+func TestResponsesProviderGeminiEscapesModelPathSegment(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	model := "vendor/model"
+	body := []byte(fmt.Sprintf(`{"model":%q,"input":"hi","stream":true}`, model))
+	c := newGinContext(http.MethodPost, "/v1/responses", body, context.Background())
+	upstream := &config.UpstreamConfig{
+		BaseURL:     "https://api.example.com",
+		ServiceType: "gemini",
+	}
+
+	provider := &ResponsesProvider{}
+	req, _, err := provider.ConvertToProviderRequest(c, upstream, "sk-test")
+	if err != nil {
+		t.Fatalf("ConvertToProviderRequest() err = %v", err)
+	}
+
+	if req.URL.Path != "/v1beta/models/vendor/model:streamGenerateContent" {
+		t.Errorf("decoded path = %q, want model slash to remain one escaped segment", req.URL.Path)
+	}
+	if req.URL.RawPath != "/v1beta/models/vendor%2Fmodel:streamGenerateContent" {
+		t.Errorf("raw path = %q, want escaped model segment", req.URL.RawPath)
+	}
+	if got := req.URL.Query().Get("alt"); got != "sse" {
+		t.Errorf("alt query = %q, want sse", got)
+	}
+	if got := req.URL.String(); got != "https://api.example.com/v1beta/models/vendor%2Fmodel:streamGenerateContent?alt=sse" {
+		t.Errorf("URL = %q, want encoded model, stream query preserved", got)
+	}
+	if got := req.URL.Query().Get("key"); got != "" {
+		t.Errorf("unexpected key query = %q", got)
+	}
+	if got := req.Header.Get("x-goog-api-key"); got != "sk-test" {
+		t.Errorf("x-goog-api-key = %q, want API key authentication", got)
+	}
+}
+
 func TestResponsesProvider_NormalizeNonstandardChatRolesForOpenAIChatUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

@@ -21,6 +21,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/types"
 	"github.com/BenedictKing/ccx/internal/utils"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/sjson"
 )
 
 // compactError 封装 compact 请求错误
@@ -111,59 +112,9 @@ func handleSingleChannelCompact(
 		return
 	}
 
-	requestModel := extractCompactRequestModel(bodyBytes)
-	channelLogStore := channelScheduler.GetChannelLogStore(scheduler.ChannelKindResponses)
-	metricsServiceType := scheduler.NormalizedMetricsServiceType(scheduler.ChannelKindResponses, upstream.ServiceType)
-	metricsManager := channelScheduler.GetResponsesMetricsManager()
-
-	// Key 轮转：尝试所有可用 key
-	failedKeys := make(map[string]bool)
-
-	for attempt := 0; attempt < len(upstream.APIKeys); attempt++ {
-		apiKey, err := cfgManager.GetNextResponsesAPIKey(upstream, failedKeys)
-		if err != nil {
-			break
-		}
-		if !keypool.IsModelAvailableForKey(upstream, apiKey, requestModel) {
-			failedKeys[apiKey] = true
-			continue
-		}
-
-		attemptStart := time.Now()
-		metricsKey := metrics.GenerateMetricsIdentityKey(upstream.BaseURL, apiKey, metricsServiceType)
-		recordNativeFailure := func(status int, body []byte, retryAfter string) {
-			metricsManager.RecordFailureWithClass(upstream.BaseURL, apiKey, metricsServiceType, requestModel, compactFailureClass(status, retryAfter, body))
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, string(body), "Responses", attempt > 0, upstream.Name)
-		}
-		success, compactErr := tryCompactWithKey(c, upstream, apiKey, bodyBytes, envCfg, cfgManager, sessionManager, metricsManager, recordNativeFailure)
-		if success {
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", http.StatusOK, time.Since(attemptStart).Milliseconds(), true, apiKey, upstream.BaseURL, "", "Responses", attempt > 0, upstream.Name)
-			channelScheduler.RecordSuccessWithUsage(upstream.BaseURL, apiKey, metricsServiceType, requestModel, nil, scheduler.ChannelKindResponses)
-			return
-		}
-
-		if compactErr != nil {
-			if compactErr.notSent {
-				if compactErr.shouldFailover {
-					failedKeys[apiKey] = true
-					continue
-				}
-				c.Data(compactErr.status, "application/json", compactErr.body)
-				return
-			}
-			if compactErr.shouldFailover {
-				failedKeys[apiKey] = true
-				cfgManager.MarkKeyAsFailed(apiKey, "Responses")
-				channelScheduler.RecordFailure(upstream.BaseURL, apiKey, metricsServiceType, requestModel, scheduler.ChannelKindResponses)
-				common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", compactErr.status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, compactErr.errorInfo(), "Responses", attempt > 0, upstream.Name)
-				continue
-			}
-			// 非故障转移的真实出站仍计一次失败，但不触发临时熔断。
-			metricsManager.RecordFailureWithClass(upstream.BaseURL, apiKey, metricsServiceType, requestModel, metrics.FailureClassNonRetryable)
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", compactErr.status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, compactErr.errorInfo(), "Responses", attempt > 0, upstream.Name)
-			c.Data(compactErr.status, "application/json", compactErr.body)
-			return
-		}
+	route := scheduler.ChannelRouteRef{Kind: string(scheduler.ChannelKindResponses), Index: channelIndex, ChannelUID: upstream.ChannelUID}
+	if handled, _ := tryCompactChannelWithAllKeys(c, upstream, route, extractCompactRequestModel(bodyBytes), cfgManager, channelScheduler, bodyBytes, envCfg, sessionManager); handled {
+		return
 	}
 
 	// 所有 key 都失败
@@ -186,36 +137,30 @@ func handleMultiChannelCompact(
 	bodyBytes []byte,
 	userID string,
 ) {
-	failedChannels := make(map[int]bool)
-	maxAttempts := channelScheduler.GetActiveChannelCount(scheduler.ChannelKindResponses)
+	failedRoutes := make(map[scheduler.ChannelRouteKey]bool)
 	requestModel := extractCompactRequestModel(bodyBytes)
-	channelLogStore := channelScheduler.GetChannelLogStore(scheduler.ChannelKindResponses)
-
+	maxAttempts := channelScheduler.GetFederatedCandidateCount(scheduler.ChannelKindResponses)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		selection, err := channelScheduler.SelectChannel(c.Request.Context(), userID, failedChannels, scheduler.ChannelKindResponses, requestModel, c.Param("routePrefix"), c.GetHeader("X-Channel"))
+		selectCtx := scheduler.WithCandidateRequestModels(c.Request.Context(), func(upstream *config.UpstreamConfig) []string {
+			return compactCandidateSources(upstream, requestModel)
+		})
+		selection, err := channelScheduler.SelectChannelWithOptions(selectCtx, scheduler.SelectionOptions{
+			UserID: userID, FailedRoutes: failedRoutes, Kind: scheduler.ChannelKindResponses,
+			Model: requestModel, RoutePrefix: c.Param("routePrefix"), ChannelName: c.GetHeader("X-Channel"),
+		})
 		if err != nil {
 			break
 		}
-
-		upstream := selection.Upstream
-		channelIndex := selection.ChannelIndex
-
-		// 每个渠道尝试所有 key
-		success, successKey, _ := tryCompactChannelWithAllKeys(c, upstream, channelIndex, requestModel, cfgManager, channelScheduler, channelLogStore, bodyBytes, envCfg, sessionManager)
-		if success {
-			// 只有真正成功的请求才设置 Trace 亲和
+		upstream, route := selection.Upstream, selection.Route
+		handled, successKey := tryCompactChannelWithAllKeys(c, upstream, route, requestModel, cfgManager, channelScheduler, bodyBytes, envCfg, sessionManager)
+		if handled {
 			if successKey != "" {
-				channelScheduler.SetTraceAffinity(userID, channelIndex, scheduler.ChannelKindResponses)
-				channelName := ""
-				if upstream != nil {
-					channelName = upstream.Name
-				}
-				channelScheduler.TrackConversation(scheduler.ChannelKindResponses, userID, requestModel, channelIndex, channelName, "", "", 0, "", common.AgentContextFromGin(c))
+				channelScheduler.SetTraceAffinityRouteForRequirement(userID, route, scheduler.ChannelKindResponses, nil)
+				channelScheduler.TrackConversation(scheduler.ChannelKind(route.Kind), userID, requestModel, route.Index, upstream.Name, "", "", 0, "", common.AgentContextFromGin(c))
 			}
 			return
 		}
-
-		failedChannels[channelIndex] = true
+		failedRoutes[route.Key()] = true
 	}
 
 	// 所有渠道都失败
@@ -228,151 +173,220 @@ func handleMultiChannelCompact(
 	})
 }
 
-// tryCompactChannelWithAllKeys 尝试渠道的所有 key
+func compactModelSource(upstream *config.UpstreamConfig, original string, local bool) string {
+	if local && upstream != nil && upstream.CompactModel != "" {
+		return upstream.CompactModel
+	}
+	return original
+}
+
+func compactCandidateSources(upstream *config.UpstreamConfig, original string) []string {
+	local := compactModelSource(upstream, original, true)
+	if needsLocalCompact(upstream) || local == original {
+		return []string{local}
+	}
+	return []string{original, local}
+}
+
+// compactModelTarget resolves one exact mapping from the chosen source.
+func compactModelTarget(upstream *config.UpstreamConfig, original string, local bool) string {
+	original = compactModelSource(upstream, original, local)
+	if target := upstream.ManualModel(original); target != "" {
+		return target
+	}
+	return original
+}
+
+// compactUpstreamForKey keeps request construction and endpoint accounting on
+// the same physical endpoint without mutating the shared channel.
+func compactUpstreamForKey(upstream *config.UpstreamConfig, key string) *config.UpstreamConfig {
+	if bound := upstream.BoundBaseURLForKey(key); bound != "" {
+		attempt := *upstream
+		attempt.BaseURL = bound
+		attempt.BaseURLs = []string{bound}
+		return &attempt
+	}
+	return upstream
+}
+
+func compactKeyExclusions(upstream *config.UpstreamConfig, model string) map[string]bool {
+	excluded := make(map[string]bool, len(upstream.APIKeys))
+	for _, key := range upstream.APIKeys {
+		excluded[key] = true
+	}
+	for _, candidate := range keypool.CandidatesForModel(upstream, nil, model) {
+		delete(excluded, candidate.APIKey)
+	}
+	return excluded
+}
+
+type compactRoute struct {
+	index                   int
+	apiType, metricsService string
+	manager                 *metrics.MetricsManager
+	logs                    *metrics.ChannelLogStore
+}
+
+func newCompactRoute(s *scheduler.ChannelScheduler, route scheduler.ChannelRouteRef, upstream *config.UpstreamConfig) compactRoute {
+	kind := scheduler.ChannelKind(route.Kind)
+	return compactRoute{
+		index: route.Index, apiType: common.ChannelAPIType(kind),
+		metricsService: scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType),
+		manager:        s.GetMetricsManagerForRoute(route), logs: s.GetChannelLogStoreForRoute(route),
+	}
+}
+
 func tryCompactChannelWithAllKeys(
 	c *gin.Context,
 	upstream *config.UpstreamConfig,
-	channelIndex int,
+	physicalRoute scheduler.ChannelRouteRef,
 	requestModel string,
 	cfgManager *config.ConfigManager,
 	channelScheduler *scheduler.ChannelScheduler,
-	channelLogStore *metrics.ChannelLogStore,
 	bodyBytes []byte,
 	envCfg *config.EnvConfig,
 	sessionManager *session.SessionManager,
-) (bool, string, *compactError) {
-	if len(upstream.APIKeys) == 0 {
-		return false, "", nil
+) (bool, string) {
+	if upstream == nil || len(upstream.APIKeys) == 0 {
+		return false, ""
 	}
-
-	metricsServiceType := scheduler.NormalizedMetricsServiceType(scheduler.ChannelKindResponses, upstream.ServiceType)
-	metricsManager := channelScheduler.GetResponsesMetricsManager()
-
-	failedKeys := make(map[string]bool)
-	var lastErr *compactError
-
-	for attempt := 0; attempt < len(upstream.APIKeys); attempt++ {
-		apiKey, err := cfgManager.GetNextResponsesAPIKey(upstream, failedKeys)
-		if err != nil {
-			break
-		}
-
-		if !keypool.IsModelAvailableForKey(upstream, apiKey, requestModel) {
-			failedKeys[apiKey] = true
+	route := newCompactRoute(channelScheduler, physicalRoute, upstream)
+	var nativeErr *compactError
+	outbound := 0
+	for _, local := range []bool{false, true} {
+		if !local && needsLocalCompact(upstream) {
 			continue
 		}
-
-		attemptStart := time.Now()
-		metricsKey := metrics.GenerateMetricsIdentityKey(upstream.BaseURL, apiKey, metricsServiceType)
-		recordNativeFailure := func(status int, body []byte, retryAfter string) {
-			metricsManager.RecordFailureWithClass(upstream.BaseURL, apiKey, metricsServiceType, requestModel, compactFailureClass(status, retryAfter, body))
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, string(body), "Responses", attempt > 0, upstream.Name)
+		source := compactModelSource(upstream, requestModel, local)
+		if !channelScheduler.AdmitsDerivedModel(c.Request.Context(), physicalRoute, upstream, source) {
+			continue
 		}
-		success, compactErr := tryCompactWithKey(c, upstream, apiKey, bodyBytes, envCfg, cfgManager, sessionManager, metricsManager, recordNativeFailure)
-
-		if success {
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", http.StatusOK, time.Since(attemptStart).Milliseconds(), true, apiKey, upstream.BaseURL, "", "Responses", attempt > 0, upstream.Name)
-			channelScheduler.RecordSuccessWithUsage(upstream.BaseURL, apiKey, metricsServiceType, requestModel, nil, scheduler.ChannelKindResponses)
-			return true, apiKey, nil
-		}
-
-		if compactErr != nil {
-			lastErr = compactErr
-			if compactErr.notSent {
-				if compactErr.shouldFailover {
-					failedKeys[apiKey] = true
+		target := compactModelTarget(upstream, requestModel, local)
+		excluded := compactKeyExclusions(upstream, target)
+		for {
+			apiKey, err := cfgManager.GetNextAPIKey(upstream, excluded, route.apiType)
+			if err != nil {
+				break
+			}
+			excluded[apiKey] = true
+			keyUpstream := compactUpstreamForKey(upstream, apiKey)
+			baseURL := keyUpstream.BaseURL
+			attemptStart := time.Now()
+			metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, route.metricsService)
+			recordLog := func(status int, success bool, errorInfo string) {
+				common.RecordChannelLog(route.logs, metricsKey, route.index, target, requestModel, status, time.Since(attemptStart).Milliseconds(), success, apiKey, baseURL, errorInfo, route.apiType, outbound > 0, upstream.Name)
+				outbound++
+			}
+			var success bool
+			var compactErr *compactError
+			if local {
+				success, compactErr = tryLocalCompactWithKey(c, keyUpstream, apiKey, target, bodyBytes, envCfg, sessionManager, route)
+			} else {
+				var fallback bool
+				success, compactErr, fallback = tryNativeCompact(c, keyUpstream, apiKey, requestModel, target, bodyBytes, envCfg, route, func(status int, body []byte, retryAfter string) {
+					route.manager.RecordFailureWithClass(baseURL, apiKey, route.metricsService, target, compactFailureClass(status, retryAfter, body))
+					recordLog(status, false, string(body))
+				})
+				if fallback {
+					// Continue through the native pool before trying local-only Keys.
+					nativeErr = compactErr
 					continue
 				}
-				c.Data(compactErr.status, "application/json", compactErr.body)
-				return true, "", nil
 			}
-			if compactErr.shouldFailover {
-				failedKeys[apiKey] = true
-				cfgManager.MarkKeyAsFailed(apiKey, "Responses")
-				channelScheduler.RecordFailure(upstream.BaseURL, apiKey, metricsServiceType, requestModel, scheduler.ChannelKindResponses)
-				common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", compactErr.status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, compactErr.errorInfo(), "Responses", attempt > 0, upstream.Name)
+			if success {
+				recordLog(http.StatusOK, true, "")
+				route.manager.RecordSuccessWithUsage(baseURL, apiKey, route.metricsService, target, nil)
+				return true, apiKey
+			}
+			if compactErr == nil {
 				continue
 			}
-			// 非故障转移的真实出站仍计一次失败。
-			metricsManager.RecordFailureWithClass(upstream.BaseURL, apiKey, metricsServiceType, requestModel, metrics.FailureClassNonRetryable)
-			common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, requestModel, "", compactErr.status, time.Since(attemptStart).Milliseconds(), false, apiKey, upstream.BaseURL, compactErr.errorInfo(), "Responses", attempt > 0, upstream.Name)
-			c.Data(compactErr.status, "application/json", compactErr.body)
-			return true, "", nil
+			if !compactErr.notSent {
+				class := metrics.FailureClassNonRetryable
+				if compactErr.shouldFailover {
+					cfgManager.MarkKeyAsFailed(apiKey, route.apiType)
+					class = compactFailureClass(compactErr.status, "", compactErr.body)
+				}
+				route.manager.RecordFailureWithClass(baseURL, apiKey, route.metricsService, target, class)
+				recordLog(compactErr.status, false, compactErr.errorInfo())
+				nativeErr = nil
+			}
+			if !compactErr.shouldFailover {
+				c.Data(compactErr.status, "application/json", compactErr.body)
+				return true, ""
+			}
 		}
 	}
-
-	return false, "", lastErr
+	if nativeErr != nil && !nativeErr.shouldFailover {
+		c.Data(nativeErr.status, "application/json", nativeErr.body)
+		return true, ""
+	}
+	return false, ""
 }
 
-// tryCompactWithKey 使用单个 key 尝试 compact 请求
-func tryCompactWithKey(
+// tryNativeCompact reports whether a failed native call may fall back locally.
+func tryNativeCompact(
 	c *gin.Context,
 	upstream *config.UpstreamConfig,
-	apiKey string,
+	apiKey, requestModel, targetModel string,
 	bodyBytes []byte,
 	envCfg *config.EnvConfig,
-	cfgManager *config.ConfigManager,
-	sessionManager *session.SessionManager,
-	manager *metrics.MetricsManager,
+	route compactRoute,
 	recordNativeFailure func(int, []byte, string),
-) (bool, *compactError) {
-	// 非 responses 类型上游走本地 compact
-	if needsLocalCompact(upstream) {
-		return tryLocalCompactWithKey(c, upstream, apiKey, bodyBytes, envCfg, cfgManager, sessionManager, manager)
+) (bool, *compactError, bool) {
+	if targetModel != requestModel {
+		mappedBody, err := sjson.SetBytes(bodyBytes, "model", targetModel)
+		if err != nil {
+			return false, &compactError{status: http.StatusBadRequest, body: []byte(`{"error":"解析 compact 请求失败"}`), notSent: true, err: err}, false
+		}
+		bodyBytes = mappedBody
 	}
-
-	targetURL := buildCompactURL(upstream)
-	req, err := http.NewRequestWithContext(c.Request.Context(), "POST", targetURL, bytes.NewReader(bodyBytes))
+	request, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, buildCompactURL(upstream), bytes.NewReader(bodyBytes))
 	if err != nil {
-		return false, &compactError{status: 500, body: []byte(`{"error":"创建请求失败"}`), shouldFailover: true, notSent: true, err: err}
+		return false, &compactError{status: 500, body: []byte(`{"error":"创建请求失败"}`), shouldFailover: true, notSent: true, err: err}, false
 	}
 
-	req.Header = utils.PrepareUpstreamHeaders(c, req.URL.Host)
-	req.Header.Del("authorization")
-	req.Header.Del("x-api-key")
-	utils.SetAuthenticationHeaderWithOverride(req.Header, apiKey, upstream.AuthHeader)
-	req.Header.Set("Content-Type", "application/json")
-	utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
-	req = common.WithRequestLogContext(req, c)
+	request.Header = utils.PrepareUpstreamHeaders(c, request.URL.Host)
+	request.Header.Del("authorization")
+	request.Header.Del("x-api-key")
+	utils.SetAuthenticationHeaderWithOverride(request.Header, apiKey, upstream.AuthHeader)
+	request.Header.Set("Content-Type", "application/json")
+	utils.ApplyCustomHeaders(request.Header, upstream.CustomHeaders)
+	request = common.WithRequestLogContext(request, c)
 
-	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, extractCompactRequestModel(bodyBytes), manager, envCfg, false)
+	resp, err, denied, finish := sendCompactAttempt(request, upstream, apiKey, targetModel, route, envCfg, false)
+	common.SetCompactAttemptTelemetry(c, targetModel, denied == nil && (resp != nil || err != nil))
 	if finish != nil {
 		defer finish(false)
 	}
 	if denied != nil {
-		return false, denied
+		return false, denied, false
 	}
 	if err != nil {
 		if c.Request.Context().Err() != nil {
-			return false, &compactError{status: 499, notSent: true, err: err}
+			return false, &compactError{status: 499, notSent: true, err: err}, false
 		}
 		recordNativeFailure(http.StatusBadGateway, []byte(err.Error()), "")
-		common.RequestLogf(c, "[Compact-Local] 原生 compact 请求失败，回退本地 compact: %v", err)
-		return tryLocalCompactWithKey(c, upstream, apiKey, bodyBytes, envCfg, cfgManager, sessionManager, manager)
+		common.RequestLogf(c, "[Compact-Local] 原生 compact 请求失败: %v", err)
+		return false, &compactError{status: http.StatusBadGateway, shouldFailover: true, notSent: true, err: err}, true
 	}
 	defer errutil.IgnoreDeferred(resp.Body.Close)
 
 	respBody, _ := io.ReadAll(resp.Body)
 	respBody = utils.DecompressGzipIfNeeded(resp, respBody)
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		recordNativeFailure(resp.StatusCode, respBody, resp.Header.Get("Retry-After"))
-		common.RequestLogf(c, "[Compact-Local] 原生 compact 失败，回退本地 compact: status=%d", resp.StatusCode)
-		localSuccess, localErr := tryLocalCompactWithKey(c, upstream, apiKey, bodyBytes, envCfg, cfgManager, sessionManager, manager)
-		if localSuccess || localErr != nil {
-			return localSuccess, localErr
-		}
-
-		shouldFailover, _ := common.ShouldRetryWithNextKeyWithLogTag(resp.StatusCode, respBody, "Responses", common.RequestLogTag(c))
-		return false, &compactError{status: resp.StatusCode, body: respBody, shouldFailover: shouldFailover, notSent: true}
+		common.RequestLogf(c, "[Compact-Local] 原生 compact 失败: status=%d", resp.StatusCode)
+		shouldFailover, _ := common.ShouldRetryWithNextKeyWithLogTag(resp.StatusCode, respBody, route.apiType, common.RequestLogTag(c))
+		return false, &compactError{status: resp.StatusCode, body: respBody, shouldFailover: shouldFailover, notSent: true}, true
 	}
 
-	// 成功。原生 compact 返回也规范化为单个 message item，避免 reasoning item 破坏 Codex compaction v2 解析。
+	// 原生 compact 返回也规范化为单个 message item，避免 reasoning item 破坏 Codex compaction v2 解析。
 	respBody = normalizeCompactResponseBody(respBody)
 	utils.ForwardResponseHeaders(resp.Header, c.Writer)
 	c.Data(resp.StatusCode, "application/json", respBody)
 	finish(true)
-	return true, nil
+	return true, nil, false
 }
 
 func extractCompactRequestModel(bodyBytes []byte) string {

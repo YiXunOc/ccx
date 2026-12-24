@@ -11,15 +11,6 @@ import (
 	"time"
 )
 
-func setBoundAliasResolver(s *ChannelScheduler) {
-	s.SetModelSupportResolverProvider(func(_ context.Context, _ ChannelKind, _ *config.UpstreamConfig, model string) (bool, string, string, string) {
-		if model == "alias" {
-			return true, "actual", "test_resolver", ""
-		}
-		return true, model, "test_resolver", ""
-	})
-}
-
 func boundAliasConfig() config.Config {
 	const (
 		accountUID = "bound-account"
@@ -33,6 +24,7 @@ func boundAliasConfig() config.Config {
 		BaseURL:           baseURL,
 		APIKeys:           []string{"test"},
 		Status:            "active",
+		ModelMapping:      map[string]string{"alias": "actual"},
 	}
 	v := *u.Clone()
 	v.ChannelUID = "target"
@@ -55,12 +47,12 @@ func TestChatRequestSelectsBoundMessagesSibling(t *testing.T) {
 		Upstream: []config.UpstreamConfig{{
 			Name: "high-priority-messages", ChannelUID: "messages-high", LogicalChannelUID: "logical-chat-messages",
 			AccountUID: "account-chat-messages", BaseURL: "https://messages.example", APIKeys: []string{"key"}, Status: "active",
-			Priority: 1,
+			Priority: 1, ModelMapping: map[string]string{"alias": "actual"},
 		}},
 		ChatUpstream: []config.UpstreamConfig{{
 			Name: "low-priority-chat", ChannelUID: "chat-low", LogicalChannelUID: "logical-chat-messages",
 			AccountUID: "account-chat-messages", BaseURL: "https://chat.example", APIKeys: []string{"key"}, Status: "active",
-			Priority: 100,
+			Priority: 100, ModelMapping: map[string]string{"alias": "actual"},
 		}},
 		LogicalChannels: []config.LogicalChannel{{
 			LogicalChannelUID: "logical-chat-messages", AccountUID: "account-chat-messages",
@@ -70,7 +62,6 @@ func TestChatRequestSelectsBoundMessagesSibling(t *testing.T) {
 	}
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	setBoundAliasResolver(s)
 	result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "alias"})
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +105,6 @@ func TestBoundProtocolCandidatesKeepClientProtocolIndependent(t *testing.T) {
 
 			s, cleanup := createTestScheduler(t, cfg)
 			defer cleanup()
-			setBoundAliasResolver(s)
 			result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: tt.clientKind, Model: "alias"})
 			if err != nil {
 				t.Fatal(err)
@@ -135,7 +125,6 @@ func TestProtocolPreferencesSelectAlias(t *testing.T) {
 			}
 			s, cleanup := createTestScheduler(t, cfg)
 			defer cleanup()
-			setBoundAliasResolver(s)
 			result, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "alias"})
 			if missing {
 				if err == nil {
@@ -164,7 +153,6 @@ func TestProtocolPreferencesCrossProtocolRuntimeKind(t *testing.T) {
 				}
 				s, cleanup := createTestScheduler(t, cfg)
 				defer cleanup()
-				setBoundAliasResolver(s)
 				if mode == "affinity" {
 					first, err := s.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "alias", UserID: "user"})
 					if err != nil {
@@ -215,7 +203,6 @@ func TestBoundProtocolDeferredFallbackUsesExecutionRuntime(t *testing.T) {
 			}
 			s, cleanup := createTestScheduler(t, cfg)
 			defer cleanup()
-			setBoundAliasResolver(s)
 			if mode == "pressure" {
 				limiter := s.GetRateLimitManager().GetOrCreate("Chat", 0, ratelimit.Config{RPM: 4, WindowSeconds: 60})
 				for i := 0; i < 2; i++ {
@@ -300,7 +287,6 @@ func TestBoundSingleEndpointDoesNotRequireClientRoute(t *testing.T) {
 			cfg.LogicalChannels[0].ProtocolModelPreferences = config.ProtocolModelPreferences{string(target): {"actual"}}
 			scheduler, cleanup := createTestScheduler(t, cfg)
 			defer cleanup()
-			setBoundAliasResolver(scheduler)
 			result, err := scheduler.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindChat, Model: "alias"})
 			if err != nil {
 				t.Fatal(err)
@@ -313,7 +299,7 @@ func TestBoundSingleEndpointDoesNotRequireClientRoute(t *testing.T) {
 }
 
 func TestBoundCandidatesPreserveExistingFilters(t *testing.T) {
-	for _, mode := range []string{"eligible", "unbound", "disabled", "no-key", "unsupported"} {
+	for _, mode := range []string{"eligible", "unbound", "disabled", "no-key", "unsupported", "resolver-only"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := boundAliasConfig()
 			cfg.Upstream = nil
@@ -327,11 +313,19 @@ func TestBoundCandidatesPreserveExistingFilters(t *testing.T) {
 			if mode == "no-key" {
 				cfg.ChatUpstream[0].APIKeys = nil
 			}
+			if mode == "unsupported" {
+				cfg.ChatUpstream[0].SupportedModels = []string{"other-model"}
+			}
+			if mode == "resolver-only" {
+				cfg.ChatUpstream[0].ModelMapping = nil
+			}
 			scheduler, cleanup := createTestScheduler(t, cfg)
 			defer cleanup()
-			scheduler.SetModelSupportResolverProvider(func(_ context.Context, _ ChannelKind, _ *config.UpstreamConfig, _ string) (bool, string, string, string) {
-				return mode != "unsupported", "actual", "test", ""
-			})
+			if mode == "resolver-only" {
+				scheduler.SetModelSupportResolverProvider(func(_ context.Context, _ ChannelKind, _ *config.UpstreamConfig, _ string) (bool, string, string, string) {
+					return true, "actual", "test_resolver", ""
+				})
+			}
 			snapshot := scheduler.configManager.GetConfig()
 			got := scheduler.addBoundProtocolCandidates(context.Background(), &snapshot, ChannelKindMessages, "alias", nil, nil)
 			want := 0
@@ -381,7 +375,6 @@ func TestMultiBoundCandidatesPriorityAndFailover(t *testing.T) {
 	cfg.LogicalChannels[0].ProtocolModelPreferences = config.ProtocolModelPreferences{"chat": {"actual"}, "responses": {"actual"}}
 	scheduler, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	setBoundAliasResolver(scheduler)
 	for i := 0; i < 20; i++ {
 		first, err := scheduler.SelectChannelWithOptions(context.Background(), SelectionOptions{Kind: ChannelKindMessages, Model: "alias"})
 		if err != nil {

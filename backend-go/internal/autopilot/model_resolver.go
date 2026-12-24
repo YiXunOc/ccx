@@ -150,21 +150,14 @@ func requestQualityBenefitCap(profile *RequestProfile) QualityTier {
 	return ""
 }
 
-// ── ModelResolver 模型自动映射器 ──
-
-// ModelResolver 实现设计 doc §5.4 的模型自动映射逻辑。
-// 当请求模型在渠道 supportedModels 中不存在时，从 ModelProfileStore 中
-// 找到满足 CapabilityFloor 的最佳匹配模型。
-//
-// 全渠道统一生效（显式 ModelMapping 已退役，渠道模型承接判断与映射
-// 统一由画像驱动；无画像渠道 fail-open 透传原模型名）。
+// ModelResolver 校验物理渠道上的模型能力并解析思考档位。
+// 模型身份由入站模型和该物理渠道的显式单跳映射决定。
 type ModelResolver struct {
 	profileStore *ModelProfileStore
 	cfgManager   *config.ConfigManager
 }
 
-// NewModelResolver 创建 ModelResolver。
-// profileStore 为 nil 时所有自动映射退化为 no-op（fail-open）。
+// NewModelResolver 创建模型解析器；无画像时调用方仍可透传原模型。
 func NewModelResolver(profileStore *ModelProfileStore, cfgManager *config.ConfigManager) *ModelResolver {
 	return &ModelResolver{
 		profileStore: profileStore,
@@ -172,18 +165,20 @@ func NewModelResolver(profileStore *ModelProfileStore, cfgManager *config.Config
 	}
 }
 
-// ResolveModel 将请求模型映射到渠道实际支持的最佳模型。
-//
-// 返回:
-//   - mappedModel: 映射后的模型名（可能与 requestModel 相同）
-//   - resolved: true 表示成功映射，false 表示该渠道无满足下界的模型
-//   - reason: 决策原因（用于 trace / 日志）
-//
-// 安全不变量:
-//   - 显式 modelMapping（用户手动配置）始终优先，不经过能力下界检查
-//   - 禁止链式映射：candidate 源始终是原始 GetModelProfiles 结果
-//   - 全渠道统一自动映射；无画像渠道 fail-open 透传原模型名
-//   - 自适应协议入口（messages/responses）允许跨模型替代；其余请求必须精确命中模型 ID
+// manualTarget 单跳命中时优先于画像和能力下界，仍遵守渠道对原模型的准入规则。
+func (r *ModelResolver) manualTarget(original, channelUID, channelKind string) (target ResolvedRouteTarget, supported, manual bool) {
+	upstream := r.findUpstream(channelUID, channelKind)
+	model, manual := routingModelTarget(original, upstream)
+	if !manual {
+		return ResolvedRouteTarget{}, false, false
+	}
+	if !upstream.SupportsModel(original) {
+		return ResolvedRouteTarget{Model: original, Reason: "manual_mapping_not_supported"}, false, true
+	}
+	return ResolvedRouteTarget{Model: model, Reason: "manual_mapping"}, true, true
+}
+
+// ResolveModel 检查请求模型在指定 endpoint 上的能力，或返回该渠道的手动映射。
 func (r *ModelResolver) ResolveModel(
 	requestModel string,
 	channelUID string,
@@ -191,11 +186,18 @@ func (r *ModelResolver) ResolveModel(
 	metricsKey string,
 	floor CapabilityFloor,
 ) (target ResolvedRouteTarget, resolved bool, reason string) {
+	if manualTarget, supported, manual := r.manualTarget(requestModel, channelUID, channelKind); manual {
+		return manualTarget, supported, manualTarget.Reason
+	}
+	return r.resolveExecutionModel(requestModel, channelUID, channelKind, metricsKey, floor)
+}
+
+// resolveExecutionModel reads evidence for an already resolved physical model.
+// It must not interpret that model as the source of another manual mapping.
+func (r *ModelResolver) resolveExecutionModel(requestModel, channelUID, channelKind, metricsKey string, floor CapabilityFloor) (ResolvedRouteTarget, bool, string) {
 	// 在能力过滤和质量判断前统一落实客户端/意图 effort 优先级，避免同一次
 	// 决策在过滤阶段和发送阶段使用不同档位。
 	floor.PinnedEffort = r.effectivePinnedEffort(floor)
-
-	// Step 1（原显式 modelMapping 短路已随 ModelMapping 退役删除）。
 
 	// Step 2: 无 ModelProfileStore 时自动映射不可用，fail-open。
 	if r.profileStore == nil {
@@ -206,6 +208,10 @@ func (r *ModelResolver) ResolveModel(
 	candidates := r.profileStore.GetModelProfiles(channelUID, channelKind, metricsKey)
 	if len(candidates) == 0 {
 		return ResolvedRouteTarget{Model: requestModel, Reason: "no_model_profiles"}, false, "no_model_profiles"
+	}
+	candidates = modelProfilesForRequest(candidates, requestModel)
+	if len(candidates) == 0 {
+		return ResolvedRouteTarget{Model: requestModel, Reason: "exact_model_required"}, false, "exact_model_required"
 	}
 	candidates = r.refreshAutoDiscoveryCapabilities(candidates, channelUID, channelKind)
 
@@ -254,42 +260,13 @@ func (r *ModelResolver) ResolveModel(
 		return ResolvedRouteTarget{Model: requestModel, Reason: "no_capable_model"}, false, "no_capable_model"
 	}
 
-	// Step 5: 精确模型始终优先；非自适应入口不得跨模型替代。
-	// 精确/等价命中不经过 rankEligibleModels，因此需在此单独应用 effort 决策，
-	// 否则手动意图锁定的档位与自动展开都会被这条短路路径绕过。
-	if exact, found := findExactModelProfile(candidates, requestModel); found {
-		rsn := modelResolutionReason("found_exact_model_in_profile", qualityFallback)
-		effort, decided := r.resolveSingleProfileEffort(exact, floor)
-		return ResolvedRouteTarget{Model: exact.ModelID, Effort: effort, EffortDecided: decided, Reason: rsn}, true, rsn
-	}
-	if equivalent, found := findEquivalentModelProfile(candidates, requestModel); found {
-		rsn := modelResolutionReason("found_equivalent_model_in_profile", qualityFallback)
-		effort, decided := r.resolveSingleProfileEffort(equivalent, floor)
-		return ResolvedRouteTarget{Model: equivalent.ModelID, Effort: effort, EffortDecided: decided, Reason: rsn}, true, rsn
-	}
-	intent := ClassifyModelRoutingIntent(channelKind)
-	if !intent.AllowsSubstitution() {
-		return ResolvedRouteTarget{Model: requestModel, Reason: "exact_model_required"}, false, "exact_model_required"
-	}
-
-	// Step 6: 自适应入口在满足下界的候选中按模型质量、实测表现和成本选优。
-	best := r.rankEligibleModels(candidates, requestModel, channelUID, channelKind, floor)
-	baseReason := fmt.Sprintf("mapped %s->%s (intent:%s, %s)",
-		requestModel, best.profile.ModelID, intent, best.reasonSummary())
-	finalReason := modelResolutionReason(baseReason, qualityFallback)
-	return ResolvedRouteTarget{
-		Model:         best.profile.ModelID,
-		Effort:        best.effort,
-		EffortDecided: best.effortDecided,
-		Reason:        finalReason,
-	}, true, finalReason
+	// 画像仅提供能力和思考档位，不能改写入站模型的拼写。
+	rsn := modelResolutionReason("found_exact_model_in_profile", qualityFallback)
+	effort, decided := r.resolveSingleProfileEffort(candidates[0], floor)
+	return ResolvedRouteTarget{Model: requestModel, Effort: effort, EffortDecided: decided, Reason: rsn}, true, rsn
 }
 
-// ResolveModelAnyEndpoint 在渠道的所有 endpoint 中判断 requestModel 是否可由自动映射支持。
-// 不限定 metricsKey，适用于调度器候选筛选阶段（此时无具体 API Key）。
-// 精确命中已发现模型时直接返回该模型；未命中时从该渠道所有已探测成功模型中选一个
-// request-scoped 候选，避免 autoManaged 渠道在进入 EndpointAttemptPolicy 前被 active_model_filter 误剔除。
-// 真正发送请求前仍会用带 metricsKey 和完整 CapabilityFloor 的 ResolveModel 再做一次 endpoint 级决策。
+// ResolveModelAnyEndpoint 在同一物理渠道的所有 endpoint 中查询模型支持。
 func (r *ModelResolver) ResolveModelAnyEndpoint(
 	requestModel string,
 	channelUID string,
@@ -348,10 +325,7 @@ func (r *ModelResolver) rankedModelByQuality(
 	return result
 }
 
-// ResolveModelsAnyEndpointWithFloor 返回渠道内全部满足能力下界且按质量排序的模型。
-// 供路由决策详情按 (渠道, 模型) 展开候选行使用；与单数版不同，这里枚举不施加
-// MinQualityTier 目标质量过滤（低质量模型保留为低分行），质量排序交给评分环节。
-// 能力硬约束（上下文/推理/视觉/工具调用）仍在此过滤，与路由硬约束互补。
+// ResolveModelsAnyEndpointWithFloor 只枚举请求模型或渠道的手动目标，再进行评级。
 func (r *ModelResolver) ResolveModelsAnyEndpointWithFloor(
 	requestModel string,
 	channelUID string,
@@ -359,13 +333,27 @@ func (r *ModelResolver) ResolveModelsAnyEndpointWithFloor(
 	floor CapabilityFloor,
 	maxFanout int,
 ) []rankedModelCandidate {
-	eligible, _ := r.capabilityFilteredModelsAnyEndpoint(channelUID, channelKind, floor)
+	if target, supported, manual := r.manualTarget(requestModel, channelUID, channelKind); manual {
+		if !supported {
+			return nil
+		}
+		return []rankedModelCandidate{{profile: ModelProfile{ModelID: target.Model}}}
+	}
+	return r.rankRequestModelAnyEndpoint(requestModel, channelUID, channelKind, floor, maxFanout)
+}
+
+// rankRequestModelAnyEndpoint uses a model already authorized by the caller.
+func (r *ModelResolver) rankRequestModelAnyEndpoint(requestModel, channelUID, channelKind string, floor CapabilityFloor, maxFanout int) []rankedModelCandidate {
+	eligible, _ := r.capabilityFilteredModelsAnyEndpoint(channelUID, channelKind, floor, requestModel)
 	if len(eligible) == 0 {
 		return nil
 	}
 	ranked := r.rankedModelByQuality(eligible, requestModel, channelUID, channelKind, floor)
 	if maxFanout > 0 && len(ranked) > maxFanout {
 		ranked = ranked[:maxFanout]
+	}
+	for i := range ranked {
+		ranked[i].profile.ModelID = requestModel
 	}
 	return ranked
 }
@@ -376,34 +364,16 @@ func (r *ModelResolver) resolveModelAnyEndpoint(
 	channelKind string,
 	floor CapabilityFloor,
 ) (target ResolvedRouteTarget, found bool, reason string) {
+	if manualTarget, supported, manual := r.manualTarget(requestModel, channelUID, channelKind); manual {
+		return manualTarget, supported, manualTarget.Reason
+	}
 	floor.PinnedEffort = r.effectivePinnedEffort(floor)
 	candidates, qualityFallback, reason := r.eligibleModelsAnyEndpoint(channelUID, channelKind, floor, requestModel)
 	if len(candidates) == 0 {
 		return ResolvedRouteTarget{Model: requestModel, Reason: reason}, false, reason
 	}
-	if exact, found := findExactModelProfile(candidates, requestModel); found {
-		rsn := modelResolutionReason("found_exact_model_in_profile", qualityFallback)
-		return ResolvedRouteTarget{Model: exact.ModelID, Reason: rsn}, true, rsn
-	}
-	if equivalent, found := findEquivalentModelProfile(candidates, requestModel); found {
-		rsn := modelResolutionReason("found_equivalent_model_in_profile", qualityFallback)
-		return ResolvedRouteTarget{Model: equivalent.ModelID, Reason: rsn}, true, rsn
-	}
-	intent := ClassifyModelRoutingIntent(channelKind)
-	if !intent.AllowsSubstitution() {
-		return ResolvedRouteTarget{Model: requestModel, Reason: "exact_model_required"}, false, "exact_model_required"
-	}
-
-	best := r.rankEligibleModels(candidates, requestModel, channelUID, channelKind, floor)
-	baseReason := fmt.Sprintf("mapped_any_endpoint %s->%s (intent:%s, %s)",
-		requestModel, best.profile.ModelID, intent, best.reasonSummary())
-	finalReason := modelResolutionReason(baseReason, qualityFallback)
-	return ResolvedRouteTarget{
-		Model:         best.profile.ModelID,
-		Effort:        best.effort,
-		EffortDecided: best.effortDecided,
-		Reason:        finalReason,
-	}, true, finalReason
+	rsn := modelResolutionReason("found_exact_model_in_profile", qualityFallback)
+	return ResolvedRouteTarget{Model: requestModel, Reason: rsn}, true, rsn
 }
 
 // eligibleModelsAnyEndpoint 构建满足能力下界与目标质量档的候选模型列表（含 qualityFallback 标记与空集原因）。
@@ -417,6 +387,10 @@ func (r *ModelResolver) eligibleModelsAnyEndpoint(
 	candidates, reason = r.probedModelsAnyEndpoint(channelUID, channelKind)
 	if len(candidates) == 0 {
 		return nil, false, reason
+	}
+	candidates = modelProfilesForRequest(candidates, requestModel)
+	if len(candidates) == 0 {
+		return nil, false, "exact_model_required"
 	}
 
 	if floor.NeedsToolCalls {
@@ -447,10 +421,15 @@ func (r *ModelResolver) capabilityFilteredModelsAnyEndpoint(
 	channelUID string,
 	channelKind string,
 	floor CapabilityFloor,
+	requestModel string,
 ) (candidates []ModelProfile, reason string) {
 	candidates, reason = r.probedModelsAnyEndpoint(channelUID, channelKind)
 	if len(candidates) == 0 {
 		return nil, reason
+	}
+	candidates = modelProfilesForRequest(candidates, requestModel)
+	if len(candidates) == 0 {
+		return nil, "exact_model_required"
 	}
 	// 安全分类能力硬约束同 Step 3.5：兜底枚举路径也不给分类请求放出实测不遵循格式的组合。
 	if floor.NeedsSeverityClass {
@@ -467,8 +446,7 @@ func (r *ModelResolver) capabilityFilteredModelsAnyEndpoint(
 		}
 	}
 	// 仅按真实能力硬约束过滤，跳过质量档约束：低质量模型保留为低分行，由评分拉开差距。
-	// 此处是跨模型兜底枚举，无请求同名模型概念，传空串禁用试探放宽。
-	candidates = filterByCapabilityFloorWithoutQuality(candidates, floor, "")
+	candidates = filterByCapabilityFloorWithoutQuality(candidates, floor, requestModel)
 	if len(candidates) == 0 {
 		return nil, "no_capable_model"
 	}
@@ -510,7 +488,7 @@ func (r *ModelResolver) probedModelsAnyEndpoint(channelUID, channelKind string) 
 // resolveEffortVariants 决定给定画像可用的 effort 变体列表。
 // 每个返回的 EffortLevel 会生成一个独立的 rankedModelCandidate。
 // resolveSingleProfileEffort 为单个已确定的画像解析 effort 档位。
-// 供精确/等价模型命中路径使用：这些路径不进入候选排序，但仍需与排序路径
+// 供精确模型命中路径使用：这些路径不进入候选排序，但仍需与排序路径
 // 保持一致的 effort 决策语义（手动意图锁定优先，其次按配置展开取最低档）。
 func (r *ModelResolver) resolveSingleProfileEffort(profile ModelProfile, floor CapabilityFloor) (EffortLevel, bool) {
 	levels, decidedFlags := r.resolveEffortVariants(profile, floor)

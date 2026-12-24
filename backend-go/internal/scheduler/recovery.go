@@ -82,6 +82,15 @@ type CandidateFilterFunc func(
 	candidateAvailable func(ChannelInfo, *config.UpstreamConfig) bool,
 ) ([]ChannelInfo, error)
 
+// CandidateRequestModels returns the ordered sources of a server-derived
+// operation on this physical channel. It must not be supplied by clients.
+type CandidateRequestModels func(*config.UpstreamConfig) []string
+type candidateRequestModelsKey struct{}
+
+func WithCandidateRequestModels(ctx context.Context, models CandidateRequestModels) context.Context {
+	return context.WithValue(ctx, candidateRequestModelsKey{}, models)
+}
+
 // SelectionOptions 描述一次渠道选择所需的上下文。
 type SelectionOptions struct {
 	UserID             string

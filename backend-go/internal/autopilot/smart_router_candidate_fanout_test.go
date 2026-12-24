@@ -62,9 +62,8 @@ func upsertProfiles(t *testing.T, store *ModelProfileStore, profiles ...ModelPro
 	}
 }
 
-// AutoManaged 渠道同时挂载推理与非推理模型：展开应产生两行，且同名承接的
-// 推理行（与请求模型同名时）与非推理行都带 CandidateKey。
-func TestResolveChannelModelsAutoManagedFanout(t *testing.T) {
+// 托管渠道仅展开同名模型；高评级的不同模型不得进入候选。
+func TestResolveChannelModelsAutoManagedKeepsExactOnly(t *testing.T) {
 	cfg, store := multiModelAutoConfig()
 	upsertProfiles(t, store, kimiReasoningProfile(), kimiNonReasoningProfile())
 	cfgManager, cleanup := createTestConfigManager(t, cfg)
@@ -72,14 +71,14 @@ func TestResolveChannelModelsAutoManagedFanout(t *testing.T) {
 	router := NewSmartRouter(nil, nil, nil, cfgManager)
 	router.SetModelResolver(NewModelResolver(store, cfgManager))
 
-	// 请求自适应模型名（允许替代），应枚举出两个模型行。
+	// 精确模型即使评级较低也必须保留。
 	profile := BuildRequestProfile(RequestProfileFeatures{
-		Model: "claude-opus-4-8", ChannelKind: "messages", Operation: "completion", EstTokens: 1000,
+		Model: "Kimi-Lite", ChannelKind: "messages", Operation: "completion", EstTokens: 1000,
 	})
 	up := cfgManager.GetConfig().Upstream[0]
 	resolutions := router.resolveChannelModels(&profile, &up, cfgManager.GetConfig().UpstreamModelCapabilities)
-	if len(resolutions) != 2 {
-		t.Fatalf("AutoManaged 展开行数 = %d, want 2: %+v", len(resolutions), resolutions)
+	if len(resolutions) != 1 || resolutions[0].ActualModel != profile.Model || resolutions[0].MappedModel != "" {
+		t.Fatalf("AutoManaged 展开行数 = %d, want only original: %+v", len(resolutions), resolutions)
 	}
 	for _, res := range resolutions {
 		if !res.Supported {
@@ -101,7 +100,7 @@ func TestResolveChannelModelsReasoningHardConstraint(t *testing.T) {
 	router.SetModelResolver(NewModelResolver(store, cfgManager))
 
 	profile := BuildRequestProfile(RequestProfileFeatures{
-		Model: "claude-opus-4-8", ChannelKind: "messages", Operation: "completion",
+		Model: "k3-256k", ChannelKind: "messages", Operation: "completion",
 		EstTokens: 1000, ReasoningNeed: true,
 	})
 	plan := router.BuildPlan(&profile)
@@ -111,10 +110,10 @@ func TestResolveChannelModelsReasoningHardConstraint(t *testing.T) {
 		if c.ChannelUID != "ch_kimi_auto" {
 			continue
 		}
-		if c.MappedModel == "kimi-lite" {
+		if c.ActualModel == "kimi-lite" {
 			t.Errorf("ReasoningNeed=true 时非推理模型 kimi-lite 应在枚举层被剔除: %+v", c)
 		}
-		if c.MappedModel == "k3-256k" && c.Selected {
+		if c.ActualModel == "k3-256k" && c.Selected {
 			reasoningSelected = true
 		}
 	}
@@ -123,9 +122,8 @@ func TestResolveChannelModelsReasoningHardConstraint(t *testing.T) {
 	}
 }
 
-// 不强制推理时，推理与非推理模型都进候选，各自独立评分；硬约束层不再按推理过滤，
-// 两行均 Selected，靠质量档/分数拉开差距。
-func TestResolveChannelModelsNoReasoningNeedBothScored(t *testing.T) {
+// 无推理需求也不允许把同一渠道的其他模型加入候选。
+func TestResolveChannelModelsNoReasoningNeedStillKeepsSameModel(t *testing.T) {
 	cfg, store := multiModelAutoConfig()
 	upsertProfiles(t, store, kimiReasoningProfile(), kimiNonReasoningProfile())
 	cfgManager, cleanup := createTestConfigManager(t, cfg)
@@ -134,18 +132,18 @@ func TestResolveChannelModelsNoReasoningNeedBothScored(t *testing.T) {
 	router.SetModelResolver(NewModelResolver(store, cfgManager))
 
 	profile := BuildRequestProfile(RequestProfileFeatures{
-		Model: "claude-opus-4-8", ChannelKind: "messages", Operation: "completion", EstTokens: 1000,
+		Model: "kimi-lite", ChannelKind: "messages", Operation: "completion", EstTokens: 1000,
 	})
 	plan := router.BuildPlan(&profile)
 
 	seen := map[string]bool{}
 	for _, c := range plan.Candidates {
 		if c.ChannelUID == "ch_kimi_auto" {
-			seen[c.MappedModel] = true
+			seen[c.ActualModel] = true
 		}
 	}
-	if !seen["k3-256k"] || !seen["kimi-lite"] {
-		t.Errorf("不强制推理时应展开两个模型行, got: %+v", plan.Candidates)
+	if seen["k3-256k"] || !seen["kimi-lite"] {
+		t.Errorf("不强制推理时仍只能展开请求模型, got: %+v", plan.Candidates)
 	}
 }
 

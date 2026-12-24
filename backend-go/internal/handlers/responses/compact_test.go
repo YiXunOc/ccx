@@ -2,13 +2,18 @@ package responses
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
@@ -18,9 +23,12 @@ import (
 
 func newCompactTestRouter(t *testing.T, upstreams []config.UpstreamConfig) (*gin.Engine, *scheduler.ChannelScheduler) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
+	return newCompactTestRouterWithConfig(t, setupResponsesTestConfigManager(t, upstreams))
+}
 
-	cfgManager := setupResponsesTestConfigManager(t, upstreams)
+func newCompactTestRouterWithConfig(t *testing.T, cfgManager *config.ConfigManager) (*gin.Engine, *scheduler.ChannelScheduler) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
 	messagesMetrics := metrics.NewMetricsManager()
 	responsesMetrics := metrics.NewMetricsManager()
 	geminiMetrics := metrics.NewMetricsManager()
@@ -55,6 +63,7 @@ func newCompactTestRouter(t *testing.T, upstreams []config.UpstreamConfig) (*gin
 
 	r := gin.New()
 	r.POST("/v1/responses/compact", CompactHandler(envCfg, cfgManager, nil, sch))
+	r.POST("/v1/responses", Handler(envCfg, cfgManager, nil, sch))
 	return r, sch
 }
 
@@ -76,6 +85,165 @@ func isolateCompactModel(t *testing.T, tracker *metrics.ModelCircuitTracker, cha
 			t.Fatalf("model isolated before %s", id)
 		}
 		tracker.RecordTransientFailure(lease, "upstream failure")
+	}
+}
+
+func TestCompactHandler_ManualModelUsesWireTargetForKeyAndAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, input, override, target, path string
+		v2                                           bool
+	}{
+		{name: "native", service: "responses", input: "A", override: "D", target: "B", path: "/v1/responses/compact"},
+		{name: "case-sensitive", service: "responses", input: "a", target: "a", path: "/v1/responses/compact"},
+		{name: "local", service: "openai", input: "A", target: "B", path: "/v1/chat/completions"},
+		{name: "local override", service: "openai", input: "A", override: "D", target: "E", path: "/v1/chat/completions"},
+		{name: "local unmapped override", service: "openai", input: "A", override: "X", target: "X", path: "/v1/chat/completions"},
+		{name: "local v2", service: "openai", input: "A", target: "B", path: "/v1/chat/completions", v2: true},
+		{name: "local v2 override", service: "openai", input: "A", override: "D", target: "E", path: "/v1/chat/completions", v2: true},
+		{name: "gemini URL", service: "gemini", input: "A", target: "B", path: "/v1beta/models/B:generateContent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type wireRequest struct{ path, key, model string }
+			requests := make(chan wireRequest, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Model string `json:"model"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				key := r.Header.Get("Authorization")
+				if tc.service == "gemini" {
+					key = "Bearer " + r.Header.Get("x-goog-api-key")
+				}
+				requests <- wireRequest{r.URL.Path, key, payload.Model}
+				switch tc.service {
+				case "responses":
+					_, _ = io.WriteString(w, `{"id":"ok","output":[]}`)
+				case "gemini":
+					_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"summary"}]},"finishReason":"STOP"}]}`)
+				default:
+					_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}`)
+				}
+			}))
+			defer server.Close()
+			router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{
+				Name: "mapping", BaseURL: server.URL, ServiceType: tc.service, Status: "active",
+				CompactModel: tc.override, ModelMapping: map[string]string{"A": "B", "B": "C", "D": "E", "E": "F"},
+				APIKeys: []string{"sk-wrong", "sk-target"}, APIKeyConfigs: []config.APIKeyConfig{
+					{Key: "sk-wrong", AvailableModels: []string{"wrong"}}, {Key: "sk-target", AvailableModels: []string{tc.target}},
+				},
+			}})
+			var w *httptest.ResponseRecorder
+			if tc.v2 {
+				w = performResponsesHandlerRequest(t, router, `{"model":"`+tc.input+`","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+			} else {
+				w = performCompactRequest(t, router, `{"model":"`+tc.input+`","input":"hello"}`)
+			}
+			if w.Code != http.StatusOK || len(requests) != 1 {
+				t.Fatalf("status=%d outbound=%d body=%s", w.Code, len(requests), w.Body.String())
+			}
+			wireModel := tc.target
+			if tc.service == "gemini" {
+				wireModel = ""
+			}
+			if got := <-requests; got != (wireRequest{tc.path, "Bearer sk-target", wireModel}) {
+				t.Fatalf("outbound=%+v; want path %s, target key and body model %q", got, tc.path, wireModel)
+			}
+			store := sch.GetChannelLogStore(scheduler.ChannelKindResponses)
+			logs := store.Get(metrics.GenerateMetricsIdentityKey(server.URL, "sk-target", tc.service))
+			if len(logs) != 1 || logs[0].Model != tc.target || logs[0].OriginalModel != tc.input || !logs[0].Success {
+				t.Fatalf("logs=%+v; want wire model %s and original %s", logs, tc.target, tc.input)
+			}
+			history := sch.GetResponsesMetricsManager().GetKeyModelHistoricalStatsMultiURL([]string{server.URL}, "sk-target", tc.service, time.Minute, time.Minute)
+			if len(history) != 1 || len(history[tc.target]) == 0 {
+				t.Fatalf("history=%+v; want only target model %s", history, tc.target)
+			}
+		})
+	}
+}
+
+func TestCompactHandler_FailoverUsesPhysicalRouteAndOriginalModel(t *testing.T) {
+	for _, v2 := range []bool{false, true} {
+		name := "compact"
+		if v2 {
+			name = "compact v2"
+		}
+		t.Run(name, func(t *testing.T) {
+			seen := make(chan string, 4)
+			upstream := func(service, model string, status int) *httptest.Server {
+				t.Helper()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req struct {
+						Model string `json:"model"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Errorf("decode wire request: %v", err)
+					}
+					if req.Model != model || r.URL.Path != "/v1/chat/completions" {
+						t.Errorf("%s wire path=%s model=%s, want chat and %s", service, r.URL.Path, req.Model, model)
+					}
+					seen <- service
+					w.WriteHeader(status)
+					if status == http.StatusOK {
+						_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}`)
+					} else {
+						_, _ = io.WriteString(w, `{"error":"temporary unavailable"}`)
+					}
+				}))
+				t.Cleanup(server.Close)
+				return server
+			}
+			first := upstream("first", "B", http.StatusBadGateway)
+			second := upstream("responses", "C", http.StatusOK)
+			cfg := config.Config{
+				ResponsesUpstream: []config.UpstreamConfig{
+					{Name: "first", ChannelUID: "responses-first", Status: "active", Priority: 1, BaseURL: first.URL, ServiceType: "openai", CompactModel: "D", SupportedModels: []string{"D"}, APIKeys: []string{"sk-first"}, ModelMapping: map[string]string{"A": "wrong", "D": "B", "B": "wrong"}, APIKeyConfigs: []config.APIKeyConfig{{Key: "sk-first", AvailableModels: []string{"B"}}}},
+					{Name: "second", ChannelUID: "responses-second", Status: "active", Priority: 2, BaseURL: second.URL, ServiceType: "openai", CompactModel: "E", SupportedModels: []string{"E"}, APIKeys: []string{"sk-second"}, ModelMapping: map[string]string{"A": "wrong", "E": "C", "C": "wrong"}, APIKeyConfigs: []config.APIKeyConfig{{Key: "sk-second", AvailableModels: []string{"C"}}}},
+				},
+			}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cm, err := config.NewConfigManager(path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cm.Close() })
+			router, sch := newCompactTestRouterWithConfig(t, cm)
+			var w *httptest.ResponseRecorder
+			if v2 {
+				w = performResponsesHandlerRequest(t, router, `{"model":"A","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+			} else {
+				w = performCompactRequest(t, router, `{"model":"A","input":"hello"}`)
+			}
+			if w.Code != http.StatusOK || len(seen) != 2 {
+				t.Fatalf("status=%d outbound=%d body=%s", w.Code, len(seen), w.Body.String())
+			}
+			if a, b := <-seen, <-seen; a != "first" || b != "responses" {
+				t.Fatalf("wire order %s, %s", a, b)
+			}
+			for i, want := range []struct {
+				kind                scheduler.ChannelKind
+				baseURL, key, model string
+				status              int
+			}{{scheduler.ChannelKindResponses, first.URL, "sk-first", "B", http.StatusBadGateway}, {scheduler.ChannelKindResponses, second.URL, "sk-second", "C", http.StatusOK}} {
+				route := scheduler.ChannelRouteRef{Kind: string(want.kind), Index: i}
+				logs := sch.GetChannelLogStoreForRoute(route).Get(metrics.GenerateMetricsIdentityKey(want.baseURL, want.key, "openai"))
+				if len(logs) != 1 || logs[0].StatusCode != want.status || logs[0].Model != want.model || logs[0].OriginalModel != "A" || logs[0].InterfaceType != common.ChannelAPIType(want.kind) {
+					t.Fatalf("wrong physical log for %+v: %+v", want, logs)
+				}
+				history := sch.GetMetricsManagerForRoute(route).GetKeyModelHistoricalStatsMultiURL([]string{want.baseURL}, want.key, "openai", time.Minute, time.Minute)
+				if len(history) != 1 || len(history[want.model]) == 0 {
+					t.Fatalf("wrong physical metrics for %+v: %+v", want, history)
+				}
+			}
+		})
 	}
 }
 
@@ -122,30 +290,97 @@ func TestCompactHandler_SingleChannelKeyGateTriesNextKeyWithoutAccountingDenied(
 	}
 }
 
-func TestCompactHandler_NativeFailureThenLocalFallbackAccountsBothAttempts(t *testing.T) {
-	calls := 0
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if strings.HasSuffix(r.URL.Path, "/responses/compact") {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"error":"unsupported endpoint"}`)
+func TestCompactHandler_NativeFailureRetriesRemainingNativeKeysBeforeLocalFallback(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		calls = append(calls, key)
+		if key == "sk-k1" {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":"temporary failure"}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"id":"resp_ok","object":"response","status":"completed","model":"gpt-5","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}]}`)
+		_, _ = io.WriteString(w, `{"id":"ok","output":[]}`)
 	}))
-	defer upstream.Close()
-	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "fallback", BaseURL: upstream.URL, APIKeys: []string{"sk-test"}, ServiceType: "responses", Status: "active", ChannelUID: "compact-fallback"}})
-	w := performCompactRequest(t, router, `{"model":"gpt-5","input":"hello"}`)
-	if w.Code != http.StatusOK || calls != 2 {
-		t.Fatalf("status=%d outbound=%d body=%s", w.Code, calls, w.Body.String())
+	defer server.Close()
+	up := config.UpstreamConfig{
+		Name: "native-retry", BaseURL: server.URL, APIKeys: []string{"sk-k1", "sk-k2"},
+		ServiceType: "responses", Status: "active", CompactModel: "E",
+		ModelMapping: map[string]string{"A": "B", "E": "F"},
+		APIKeyConfigs: []config.APIKeyConfig{
+			{Key: "sk-k1", AvailableModels: []string{"B"}},
+			{Key: "sk-k2", AvailableModels: []string{"B"}},
+		},
 	}
-	got := sch.GetResponsesMetricsManager().ToResponseMultiURL(0, []string{upstream.URL}, []string{"sk-test"}, "responses", 0)
-	if got.RequestCount != 2 || got.FailureCount != 1 || got.SuccessCount != 1 {
-		t.Fatalf("metrics=%+v; want native failure and local success", got)
+	router, _ := newCompactTestRouter(t, []config.UpstreamConfig{up})
+	w := performCompactRequest(t, router, `{"model":"A","input":"hello"}`)
+	if w.Code != http.StatusOK || len(calls) != 2 || calls[0] != "sk-k1" || calls[1] != "sk-k2" {
+		t.Fatalf("status=%d calls=%v body=%s; want K1 failure then K2 native success", w.Code, calls, w.Body.String())
 	}
-	logs := sch.GetChannelLogStore(scheduler.ChannelKindResponses).Get(metrics.GenerateMetricsIdentityKey(upstream.URL, "sk-test", "responses"))
-	if len(logs) != 2 || logs[1].StatusCode != http.StatusNotFound || logs[1].Success || !logs[0].Success {
-		t.Fatalf("logs: newest=%+v older=%+v", logs[0], logs[1])
+}
+
+func TestCompactHandler_NativeFailureThenLocalFallbackAccountsBothAttempts(t *testing.T) {
+	for _, separateKeys := range []bool{false, true} {
+		name := "same key"
+		if separateKeys {
+			name = "target-only fallback key"
+		}
+		t.Run(name, func(t *testing.T) {
+			requests := make(chan string, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Model string `json:"model"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode: %v", err)
+				}
+				requests <- r.URL.Path + " " + r.Header.Get("Authorization") + " " + body.Model
+				if strings.HasSuffix(r.URL.Path, "/responses/compact") {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":"unsupported endpoint"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"ok","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}]}`)
+			}))
+			defer server.Close()
+			up := config.UpstreamConfig{Name: "fallback", BaseURL: server.URL, APIKeys: []string{"sk-native"}, ServiceType: "responses", Status: "active", ChannelUID: "compact-fallback", CompactModel: "D", ModelMapping: map[string]string{"A": "B", "B": "C", "D": "E", "E": "F"}}
+			localKey := "sk-native"
+			if separateKeys {
+				localKey = "sk-local"
+				up.APIKeys = []string{localKey, "sk-native"} // native must retain priority even if this key sorts first
+				up.APIKeyConfigs = []config.APIKeyConfig{{Key: "sk-native", AvailableModels: []string{"B"}}, {Key: localKey, AvailableModels: []string{"E"}}}
+			}
+			router, sch := newCompactTestRouter(t, []config.UpstreamConfig{up})
+			w := performCompactRequest(t, router, `{"model":"A","input":"hello"}`)
+			if w.Code != http.StatusOK || len(requests) != 2 {
+				t.Fatalf("status=%d outbound=%d body=%s", w.Code, len(requests), w.Body.String())
+			}
+			if got := <-requests; got != "/v1/responses/compact Bearer sk-native B" {
+				t.Fatalf("native wire = %q", got)
+			}
+			if got := <-requests; got != "/v1/responses Bearer "+localKey+" E" {
+				t.Fatalf("local wire = %q", got)
+			}
+			got := sch.GetResponsesMetricsManager().ToResponseMultiURL(0, []string{server.URL}, up.APIKeys, "responses", 0)
+			if got.RequestCount != 2 || got.FailureCount != 1 || got.SuccessCount != 1 {
+				t.Fatalf("metrics=%+v; want native failure and local success", got)
+			}
+			store := sch.GetChannelLogStore(scheduler.ChannelKindResponses)
+			for _, want := range []struct {
+				key, model string
+				status     int
+			}{{"sk-native", "B", http.StatusNotFound}, {localKey, "E", http.StatusOK}} {
+				var found bool
+				for _, log := range store.Get(metrics.GenerateMetricsIdentityKey(server.URL, want.key, "responses")) {
+					if log.StatusCode == want.status && log.Model == want.model && log.OriginalModel == "A" {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("missing log: %+v, original A", want)
+				}
+			}
+		})
 	}
 }
 
@@ -182,12 +417,12 @@ func TestCompactHandler_V2UsesExecutionRouteMetricsGate(t *testing.T) {
 	up := config.UpstreamConfig{Name: "v2-route", BaseURL: upstream.URL, APIKeys: []string{"sk-route"}, ServiceType: "openai", Status: "active", ChannelUID: "compact-v2-route"}
 	_, sch := newCompactTestRouter(t, []config.UpstreamConfig{up})
 	cm := setupResponsesTestConfigManager(t, []config.UpstreamConfig{up})
-	routeManager := metrics.NewMetricsManager()
-	defer routeManager.Stop()
+	route := scheduler.ChannelRouteRef{Kind: string(scheduler.ChannelKindChat), Index: 0, ChannelUID: up.ChannelUID}
+	routeManager := sch.GetMetricsManagerForRoute(route)
 	isolateCompactModel(t, routeManager.ModelCircuit(), up.ChannelUID, "sk-route", "gpt-5")
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	_, _, _ = tryLocalCompactV2WithAllKeys(c, &up, 0, "gpt-5", cm, sch, sch.GetChannelLogStore(scheduler.ChannelKindResponses), []byte(`{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`), &config.EnvConfig{}, nil, routeManager)
+	_, _, _ = tryLocalCompactV2WithAllKeys(c, &up, 0, "gpt-5", cm, sch, sch.GetChannelLogStore(scheduler.ChannelKindResponses), []byte(`{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`), &config.EnvConfig{}, nil, route)
 	if calls != 0 {
 		t.Fatalf("outbound=%d; route-specific recovery gate bypassed", calls)
 	}

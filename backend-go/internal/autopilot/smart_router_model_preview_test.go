@@ -53,7 +53,7 @@ func glmPreviewProfile() ModelProfile {
 	}
 }
 
-func TestBuildPlanAutoManagedIgnoresStaleExplicitMapping(t *testing.T) {
+func TestBuildPlanAutoManagedWithNoExplicitRulesKeepsOriginal(t *testing.T) {
 	cfg := modelPreviewConfig("shadow")
 	cfg.Upstream[0].SupportedModels = nil
 	cfgManager, cleanup := createTestConfigManager(t, cfg)
@@ -72,14 +72,8 @@ func TestBuildPlanAutoManagedIgnoresStaleExplicitMapping(t *testing.T) {
 		t.Fatalf("candidate count = %d, want 1: %+v", len(plan.Candidates), plan.Candidates)
 	}
 	candidate := plan.Candidates[0]
-	if candidate.MappedModel != "glm-5.2" || candidate.MappingSource != "auto_resolve_preview" {
-		t.Fatalf("candidate mapping = %+v, want auto-resolved glm-5.2", candidate)
-	}
-	if candidate.MappedModel == "legacy-manual-target" {
-		t.Fatalf("stale explicit mapping should not win for auto-managed channel: %+v", candidate)
-	}
-	if plan.SelectedModel != "glm-5.2" {
-		t.Fatalf("selected model = %q, want glm-5.2", plan.SelectedModel)
+	if candidate.ActualModel != profile.Model || candidate.MappedModel != "" || candidate.MappingSource != "" || plan.SelectedModel != profile.Model {
+		t.Fatalf("unrestricted route must carry the original model: %+v", candidate)
 	}
 }
 
@@ -110,8 +104,11 @@ func TestBuildPlanPremiumBenchmarkTieBreak(t *testing.T) {
 	}
 }
 
-func TestBuildPlanPreviewsAutoResolvedModel(t *testing.T) {
-	cfgManager, cleanup := createTestConfigManager(t, modelPreviewConfig("shadow"))
+func TestBuildPlanPreviewsManualMapping(t *testing.T) {
+	cfg := modelPreviewConfig("shadow")
+	cfg.Upstream[0].SupportedModels = []string{"claude-sonnet-5"}
+	cfg.Upstream[0].ModelMapping = map[string]string{"claude-sonnet-5": "glm-5.2"}
+	cfgManager, cleanup := createTestConfigManager(t, cfg)
 	defer cleanup()
 	store := newModelPreviewStore(t, glmPreviewProfile())
 	resolver := NewModelResolver(store, cfgManager)
@@ -130,19 +127,16 @@ func TestBuildPlanPreviewsAutoResolvedModel(t *testing.T) {
 	if candidate.ChannelUID != "ch_glm_auto" || candidate.MappedModel != "glm-5.2" {
 		t.Fatalf("candidate = %+v, want ch_glm_auto mapped to glm-5.2", candidate)
 	}
-	if candidate.MappingSource != "auto_resolve_preview" || candidate.MappingReason == "" {
+	if candidate.MappingSource != "manual_mapping" || candidate.MappingReason == "" {
 		t.Fatalf("mapping metadata = %q/%q", candidate.MappingSource, candidate.MappingReason)
 	}
 	if plan.SelectedChannelUID != "ch_glm_auto" || plan.SelectedModel != "glm-5.2" {
 		t.Fatalf("selection = %q/%q, want ch_glm_auto/glm-5.2",
 			plan.SelectedChannelUID, plan.SelectedModel)
 	}
-	if !containsString(plan.SortReasons, "dryrun_auto_resolve_preview") {
-		t.Fatalf("sort reasons = %v, want auto-resolve preview marker", plan.SortReasons)
-	}
 }
 
-func TestBuildPlanAutoResolvePreviewRespectsCapabilityFloor(t *testing.T) {
+func TestBuildPlanDoesNotReviveUnsupportedModel(t *testing.T) {
 	cfgManager, cleanup := createTestConfigManager(t, modelPreviewConfig("shadow"))
 	defer cleanup()
 	profile := glmPreviewProfile()
@@ -158,12 +152,15 @@ func TestBuildPlanAutoResolvePreviewRespectsCapabilityFloor(t *testing.T) {
 	})
 	plan := router.BuildPlan(&requestProfile)
 	if len(plan.Candidates) != 0 {
-		t.Fatalf("ineligible auto-resolve candidates = %+v, want none", plan.Candidates)
+		t.Fatalf("unsupported model candidates = %+v, want none", plan.Candidates)
 	}
 }
 
-func TestSmartRouterUsesAutoResolvedModelForHardConstraints(t *testing.T) {
-	cfgManager, cleanup := createTestConfigManager(t, modelPreviewConfig("auto"))
+func TestSmartRouterUsesManuallyMappedModelForHardConstraints(t *testing.T) {
+	cfgWithMapping := modelPreviewConfig("auto")
+	cfgWithMapping.Upstream[0].SupportedModels = []string{"claude-opus-4-8"}
+	cfgWithMapping.Upstream[0].ModelMapping = map[string]string{"claude-opus-4-8": "glm-5.2"}
+	cfgManager, cleanup := createTestConfigManager(t, cfgWithMapping)
 	defer cleanup()
 	modelStore := newModelPreviewStore(t, glmPreviewProfile())
 	traceStore := createTestTraceStore(t)
@@ -198,8 +195,8 @@ func TestSmartRouterUsesAutoResolvedModelForHardConstraints(t *testing.T) {
 	if !resolution.Supported || resolution.ActualModel != "glm-5.2" || resolution.MappedModel != "glm-5.2" {
 		t.Fatalf("model resolution = %+v, want supported glm-5.2 mapping", resolution)
 	}
-	if resolution.MappingSource != "auto_resolve" || strings.HasPrefix(resolution.MappingReason, "quality_fallback:") {
-		t.Fatalf("mapping metadata = %q/%q, want task-aware high-tier auto-resolve",
+	if resolution.MappingSource != "manual_mapping" {
+		t.Fatalf("mapping metadata = %q/%q, want manual_mapping",
 			resolution.MappingSource, resolution.MappingReason)
 	}
 
@@ -233,7 +230,7 @@ func TestSmartRouterUsesAutoResolvedModelForHardConstraints(t *testing.T) {
 	}
 }
 
-func TestBuildPlanAutoManagedEmptyModelsUsesProfilePolicy(t *testing.T) {
+func TestBuildPlanAutoManagedEmptyModelsKeepsOriginal(t *testing.T) {
 	cfg := modelPreviewConfig("assist")
 	cfg.Upstream[0].SupportedModels = nil
 	cfgManager, cleanup := createTestConfigManager(t, cfg)
@@ -242,30 +239,12 @@ func TestBuildPlanAutoManagedEmptyModelsUsesProfilePolicy(t *testing.T) {
 	router := NewSmartRouter(nil, nil, nil, cfgManager)
 	router.SetModelResolver(resolver)
 
-	adaptive := BuildRequestProfile(RequestProfileFeatures{
-		Model: "claude-sonnet-5", ChannelKind: "messages", Operation: "completion", EstTokens: 2_000,
-	})
-	plan := router.BuildPlan(&adaptive)
-	if len(plan.Candidates) != 1 || plan.Candidates[0].MappedModel != "glm-5.2" {
-		t.Fatalf("adaptive candidates = %+v, want GLM profile mapping", plan.Candidates)
-	}
-
-	// messages 是自适应协议入口：任意模型名（含第三方模型）无精确画像时
-	// 同样映射到画像内最优模型，跨模型替代不再按模型名白名单放行。
-	thirdParty := BuildRequestProfile(RequestProfileFeatures{
-		Model: "deepseek-chat", ChannelKind: "messages", Operation: "completion", EstTokens: 2_000,
-	})
-	plan = router.BuildPlan(&thirdParty)
-	if len(plan.Candidates) != 1 || plan.Candidates[0].MappedModel != "glm-5.2" {
-		t.Fatalf("third-party model on adaptive protocol = %+v, want GLM profile mapping", plan.Candidates)
-	}
-
-	exactOnly := BuildRequestProfile(RequestProfileFeatures{
-		Model: "claude-sonnet-5", ChannelKind: "chat", Operation: "completion", EstTokens: 2_000,
-	})
-	plan = router.BuildPlan(&exactOnly)
-	if len(plan.Candidates) != 0 {
-		t.Fatalf("exact-only candidates = %+v, want none without exact model profile", plan.Candidates)
+	for _, model := range []string{"claude-sonnet-5", "DeepSeek-Chat", "unknown-vendor-model"} {
+		profile := BuildRequestProfile(RequestProfileFeatures{Model: model, ChannelKind: "messages", Operation: "completion", EstTokens: 2000})
+		plan := router.BuildPlan(&profile)
+		if len(plan.Candidates) != 1 || plan.SelectedModel != model || plan.Candidates[0].ActualModel != model || plan.Candidates[0].MappedModel != "" {
+			t.Fatalf("原值透传失败: model=%q candidates=%+v", model, plan.Candidates)
+		}
 	}
 }
 
@@ -280,24 +259,15 @@ func TestResolveModelSupportAutoManagedEmptyModelsUsesProfilePolicy(t *testing.T
 	manager := &Manager{cfgManager: cfgManager, modelResolver: resolver}
 	upstream := cfgManager.GetConfig().Upstream[0]
 
-	supported, mapped, source, reason := manager.ResolveModelSupport("messages", &upstream, "claude-sonnet-5")
-	if !supported || mapped != "glm-5.2" || source != "auto_resolve" || reason == "" {
-		t.Fatalf("adaptive support = %v mapped=%q source=%q reason=%q",
-			supported, mapped, source, reason)
-	}
-
-	// messages 上第三方模型名同样走自适应映射（替代不按模型名放行）。
-	supported, mapped, source, reason = manager.ResolveModelSupport("messages", &upstream, "deepseek-chat")
-	if !supported || mapped != "glm-5.2" || source != "auto_resolve" || reason == "" {
-		t.Fatalf("third-party adaptive support = %v mapped=%q source=%q reason=%q",
-			supported, mapped, source, reason)
-	}
-
-	// 非自适应协议（chat）保持精确语义：无精确画像时权威拒绝。
-	supported, mapped, source, reason = manager.ResolveModelSupport("chat", &upstream, "claude-sonnet-5")
-	if supported || mapped != "" || source != scheduler.ModelSupportSourceAuthoritativeDeny || reason != "exact_model_required" {
-		t.Fatalf("exact-only support = %v mapped=%q source=%q reason=%q",
-			supported, mapped, source, reason)
+	for _, kind := range []string{"messages", "chat"} {
+		supported, actual, source, reason := manager.ResolveModelSupport(kind, &upstream, "GLM-5.2")
+		if !supported || actual != "GLM-5.2" || source != "model_profile_exact" {
+			t.Fatalf("%s exact support = %v/%q/%q/%q", kind, supported, actual, source, reason)
+		}
+		supported, actual, source, reason = manager.ResolveModelSupport(kind, &upstream, "claude-sonnet-5")
+		if supported || actual != "" || source != scheduler.ModelSupportSourceAuthoritativeDeny || reason != "exact_model_required" {
+			t.Fatalf("%s substitute = %v/%q/%q/%q", kind, supported, actual, source, reason)
+		}
 	}
 }
 
@@ -329,7 +299,7 @@ func TestResolveModelSupportWithFloorFallsBackBelowQualityTarget(t *testing.T) {
 	supported, mapped, source, reason := manager.ResolveModelSupportWithFloor(
 		"messages",
 		&upstream,
-		"claude-opus-4-8",
+		"glm-5.2",
 		CapabilityFloor{MinQualityTier: QualityTierPremium},
 	)
 	if !supported || mapped != "glm-5.2" || source != "auto_resolve" || !strings.HasPrefix(reason, "quality_fallback:") {
@@ -353,7 +323,7 @@ func TestResolveModelSupportWithFloorRejectsMissingHardCapability(t *testing.T) 
 	supported, mapped, source, reason := manager.ResolveModelSupportWithFloor(
 		"messages",
 		&upstream,
-		"claude-opus-4-8",
+		"glm-5.2",
 		CapabilityFloor{MinQualityTier: QualityTierPremium, NeedsToolCalls: true},
 	)
 	if supported || mapped != "" || source != scheduler.ModelSupportSourceAuthoritativeDeny || reason != "no_capable_model" {
@@ -385,20 +355,20 @@ func TestResolveModelSupportWithFloorRefreshesLegacyKimiK3Profile(t *testing.T) 
 	supported, mapped, source, reason := manager.ResolveModelSupportWithFloor(
 		"messages",
 		&upstream,
-		"claude-opus-4-8",
+		"k3",
 		CapabilityFloor{
 			MinQualityTier: QualityTierPremium,
 			NeedsReasoning: true,
 			NeedsToolCalls: true,
 		},
 	)
-	if !supported || mapped != "k3" || source != "auto_resolve" || reason == "" {
+	if !supported || mapped != "k3" || source != "model_profile_exact" || reason == "" {
 		t.Fatalf("Kimi K3 support = %v mapped=%q source=%q reason=%q",
 			supported, mapped, source, reason)
 	}
 }
 
-func TestResolveModelSupportUsesAutoResolveInAutopilot(t *testing.T) {
+func TestResolveModelSupportDoesNotOverrideExplicitModelRules(t *testing.T) {
 	cfgManager, cleanup := createTestConfigManager(t, modelPreviewConfig("shadow"))
 	defer cleanup()
 	resolver := NewModelResolver(newModelPreviewStore(t, glmPreviewProfile()), cfgManager)
@@ -406,7 +376,7 @@ func TestResolveModelSupportUsesAutoResolveInAutopilot(t *testing.T) {
 	upstream := cfgManager.GetConfig().Upstream[0]
 
 	supported, mapped, source, reason := manager.ResolveModelSupport("messages", &upstream, "claude-sonnet-5")
-	if !supported || mapped != "glm-5.2" || source != "auto_resolve" || reason == "" {
+	if supported || mapped != "" || source != "explain" || reason == "" {
 		t.Fatalf("Autopilot support = %v mapped=%q source=%q reason=%q", supported, mapped, source, reason)
 	}
 }

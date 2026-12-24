@@ -46,7 +46,7 @@ func TestGatewayCapacityRacingBranchLeavesClientWriterForShadow(t *testing.T) {
 		"Chat", rm, &upstream, []warmup.URLLatencyResult{{URL: server.URL}}, []byte(`{"model":"test-model"}`), nil, false,
 		func(_ *config.UpstreamConfig, _ map[string]bool) (string, error) { return "test-key", nil },
 		func(c *gin.Context, up *config.UpstreamConfig, _ string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, up.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, up.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 		}, nil, nil, nil,
 		func(_ *gin.Context, _ *http.Response, _ *config.UpstreamConfig, _ string, _ []byte) (*types.Usage, error) {
 			t.Error("unexpected success")
@@ -105,7 +105,7 @@ func TestGatewaySingleEndpointContextErrorCanFailOver(t *testing.T) {
 			return "test-key", nil
 		},
 		func(c *gin.Context, up *config.UpstreamConfig, _ string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, up.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, up.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 		}, nil, nil, nil,
 		func(_ *gin.Context, resp *http.Response, _ *config.UpstreamConfig, _ string, _ []byte) (*types.Usage, error) {
 			defer resp.Body.Close()
@@ -158,7 +158,7 @@ func TestGatewayGlobalCapacityStopsOutboundFailover(t *testing.T) {
 					return upstream.APIKeys[1], nil
 				},
 				func(c *gin.Context, _ *config.UpstreamConfig, _ string) (*http.Request, error) {
-					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, server.URL, strings.NewReader(`{}`))
+					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, server.URL, strings.NewReader(`{"model":"test-model"}`))
 				},
 				nil, nil, nil,
 				func(_ *gin.Context, _ *http.Response, _ *config.UpstreamConfig, _ string, _ []byte) (*types.Usage, error) {

@@ -730,6 +730,10 @@ func (r *racingRuns) buildSelectionFromCandidate(cand autopilot.RoutingCandidate
 	if upstream == nil {
 		return nil
 	}
+	expectedModel := manualAttemptModel(upstream, r.in.Model)
+	if cand.ActualModel != "" && cand.ActualModel != expectedModel {
+		return nil
+	}
 	// 工具调用白名单路由排他（带工具请求）：排名缓存行由本请求以外的
 	// 历史/并发排名产生，其 Selected 语义不含本请求的工具白名单约束，
 	// 须在影子构建出口统一挡——本次执行协议上存在任一运行期验证路由时，

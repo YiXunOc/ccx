@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -520,7 +521,7 @@ func (p *ResponsesProvider) buildRequestURL(upstream *config.UpstreamConfig, bod
 		if !versionPattern.MatchString(baseURL) && !strings.HasSuffix(upstream.BaseURL, "#") {
 			baseURL += "/v1beta"
 		}
-		return fmt.Sprintf("%s/models/%s:%s", baseURL, model, action), nil
+		return fmt.Sprintf("%s/models/%s:%s", baseURL, url.PathEscape(model), action), nil
 	}
 	return p.buildTargetURL(upstream), nil
 }

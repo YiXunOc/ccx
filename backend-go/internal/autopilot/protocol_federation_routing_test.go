@@ -42,6 +42,7 @@ func federationRouterConfig() config.Config {
 		ChatUpstream: []config.UpstreamConfig{{
 			Name: "sol-chat", ChannelUID: "ch_k3_chat", AccountUID: "acct-a", AutoManaged: true,
 			BaseURL: "https://api.openai.com", APIKeys: []string{"sk-k3"}, Status: "active",
+			ModelMapping: map[string]string{"fed-native-model": "fed-sibling-model"},
 		}},
 	}
 }
@@ -175,7 +176,7 @@ func TestFederationTraceRecordsRequestAndExecutionKind(t *testing.T) {
 	if sibling.ProtocolFidelity != "converted" || sibling.ConversionPenalty != 0.35 {
 		t.Fatalf("fidelity/penalty not traced: %#v", sibling)
 	}
-	if sibling.MappedModel != "fed-sibling-model" || sibling.MappingSource == "" {
+	if sibling.MappedModel != "fed-sibling-model" || sibling.MappingSource != "manual_mapping" {
 		t.Fatalf("sibling execution model attribution missing: %#v", sibling)
 	}
 	for i := range trace.Candidates {

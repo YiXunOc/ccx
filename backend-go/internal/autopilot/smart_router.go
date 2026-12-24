@@ -438,12 +438,6 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 		}
 		sortReasons = append(sortReasons, "dryrun_auto_filter_simulation")
 	}
-	for _, candidate := range candidates {
-		if candidate.MappingSource == "auto_resolve_preview" {
-			sortReasons = append(sortReasons, "dryrun_auto_resolve_preview")
-			break
-		}
-	}
 	// v3：五元组展开后行数膨胀，plan 候选与 trace 同口径截断（存活行在前，截尾滤被过滤行）。
 	if truncated, ok := truncatePlanCandidates(&candidates); ok {
 		sortReasons = append(sortReasons, fmt.Sprintf("candidates_truncated_%d", truncated))
@@ -788,6 +782,7 @@ func (r *SmartRouter) executeFilter(
 	// 收集所有候选的估算成本用于归一化
 	costMap := make(map[string]float64, len(channels))
 	entries := make([]channelScoreEntry, 0, len(channels))
+	admitted := make([]scheduler.ChannelInfo, 0, len(channels))
 	for _, ch := range channels {
 		upstream := upstreamFor(ch)
 		if upstream == nil {
@@ -817,27 +812,18 @@ func (r *SmartRouter) executeFilter(
 		executionKind := route.Kind
 		executionProfile := *profile
 		executionProfile.ChannelKind = executionKind
-		channelUID := upstream.ChannelUID
-		if channelUID == "" {
-			channelUID = fmt.Sprintf("ch_%d", ch.Index)
+		// 调度器的模型提示不是授权；重新从原模型和当前物理配置核对。
+		permitted, _ := routingModelTarget(profile.Model, upstream)
+		if ch.ActualModel != "" && ch.ActualModel != profile.Model && ch.ActualModel != permitted {
+			trace.GlobalFilterReasons["candidate_pre_filter"] = append(
+				trace.GlobalFilterReasons["candidate_pre_filter"], ch.Name+": unauthorized_model")
+			continue
 		}
 		modelResolutions := r.resolveChannelModels(&executionProfile, upstream, upstreamModelCapabilities)
-		// 协议联邦覆盖：ActualModel 非空时短路为单行，避免破坏 sibling execution protocol 路径。
-		if ch.ActualModel != "" {
-			modelResolutions = []channelModelResolution{{
-				ActualModel:   ch.ActualModel,
-				Supported:     true,
-				CandidateKey:  routingCandidateKey(channelUID, ch.ActualModel),
-				MappedModel:   ch.ActualModel,
-				MappingSource: "protocol_federation",
-				MappingReason: "resolved for sibling execution protocol",
-			}}
-			if normalizeRoutingModelID(ch.ActualModel) == normalizeRoutingModelID(profile.Model) {
-				modelResolutions[0].MappedModel = ""
-				modelResolutions[0].MappingSource = ""
-				modelResolutions[0].MappingReason = ""
-			}
+		if len(modelResolutions) == 0 {
+			continue
 		}
+		admitted = append(admitted, ch)
 		// 五元组展开：模型行 × 全量 key × effort 档（已决档+相邻降档），逐行独立评分。
 		// 同名承接语义（MappedModel 判空防质量档折算误判）由 applyResolutionIdentity 保持。
 		entries = r.expandChannelCandidates(ch, upstream, executionKind, route, modelResolutions,
@@ -1145,7 +1131,7 @@ func (r *SmartRouter) executeFilter(
 		// 匹配回 ChannelInfo：优先用上游配置的 ChannelUID，回退到 ch_%d 格式。
 		// 按路由键去重：同渠道的多个模型行只贡献一个 failover 槽位（首个=最高分模型行）。
 		if !seenRouteKeys[e.Route.Key()] {
-			for _, ch := range channels {
+			for _, ch := range admitted {
 				if federatedRoute(ch, profile.ChannelKind).Key() == e.Route.Key() {
 					r.applyCandidatePin(&ch, e, profile)
 					result = append(result, ch)
@@ -1187,7 +1173,7 @@ func (r *SmartRouter) executeFilter(
 				// 保留未被过滤的渠道：匹配回 ChannelInfo。按路由键去重，
 				// 同渠道一个模型行通过即保留该渠道（取首个通过行=该渠道最高分存活模型）。
 				if !seenFilteredRouteKeys[se.entry.Route.Key()] {
-					for _, ch := range channels {
+					for _, ch := range admitted {
 						if federatedRoute(ch, profile.ChannelKind).Key() == se.entry.Route.Key() {
 							r.applyCandidatePin(&ch, se.entry, profile)
 							if recheckEnabled {
@@ -1734,260 +1720,63 @@ func (r *SmartRouter) exactModelRuntimeViable(upstream *config.UpstreamConfig, p
 	return false
 }
 
-// bestSubstituteModel 返回渠道内满足能力下界的最佳非精确候选模型（精确模型被否决时的替代）。
-func (r *SmartRouter) bestSubstituteModel(profile *RequestProfile, upstream *config.UpstreamConfig, requestModel string) (string, bool) {
-	if r.modelResolver == nil || profile == nil || upstream == nil {
-		return "", false
-	}
-	ranked := r.modelResolver.ResolveModelsAnyEndpointWithFloor(
-		requestModel, upstream.ChannelUID, profile.ChannelKind, BuildCapabilityFloorFromRequestProfile(profile), 0)
-	for _, candidate := range ranked {
-		model := candidate.profile.ModelID
-		if normalizeRoutingModelID(model) != "" && normalizeRoutingModelID(model) != normalizeRoutingModelID(requestModel) {
-			return model, true
-		}
-	}
-	return "", false
-}
-
-// resolveChannelModel 在构建渠道能力条目前解析该渠道实际承接请求的模型。
-// 真实路由与 dry-run 共用此逻辑，避免拿原始 Claude/OpenAI 模型名去判断
-// GLM、Kimi 等自动映射模型的工具调用、推理和上下文能力。
+// resolveChannelModel 在真实路由和预览中只允许原模型或物理渠道的手动目标。
 func (r *SmartRouter) resolveChannelModel(
 	profile *RequestProfile,
 	upstream *config.UpstreamConfig,
-	upstreamModelCapabilities map[string]config.UpstreamModelCapability,
+	_ map[string]config.UpstreamModelCapability,
 ) channelModelResolution {
-	resolution := channelModelResolution{}
 	if profile == nil || upstream == nil {
+		return channelModelResolution{}
+	}
+	original := profile.Model
+	resolution := channelModelResolution{ActualModel: original, Supported: true}
+	if original == "" {
 		return resolution
 	}
-
-	requestModel := profile.Model
-	resolution.ActualModel = requestModel
-	if requestModel == "" {
-		resolution.Supported = true
-		return resolution
-	}
-
 	upstream = config.RuntimeUpstreamForAutoManagedProvider(upstream)
-	if target := upstream.ManualModel(requestModel); target != "" {
-		if supported, _ := upstream.ExplainModelSupport(requestModel); supported {
-			resolution.ActualModel = target
-			resolution.MappedModel = target
-			resolution.MappingSource = "manual_mapping"
-			resolution.MappingReason = "matched physical channel model mapping"
-			resolution.Supported = true
-		}
-		return resolution
+	resolution.Supported = upstream.SupportsModel(original)
+	if target, manual := routingModelTarget(original, upstream); manual && resolution.Supported {
+		resolution.ActualModel = target
+		resolution.MappedModel = target
+		resolution.MappingSource = "manual_mapping"
+		resolution.MappingReason = "matched physical channel model mapping"
 	}
-	supported, _ := upstream.ExplainModelSupport(requestModel)
-	hasExplicitModelRules := len(upstream.SupportedModels) > 0
-	if supported && (!upstream.AutoManaged || hasExplicitModelRules) {
-		resolved := config.ResolveUpstreamCapability(requestModel, upstream, upstreamModelCapabilities)
-		if resolved.ActualModel != "" {
-			resolution.ActualModel = resolved.ActualModel
-		}
-		resolution.Supported = true
-		if normalizeRoutingModelID(resolution.ActualModel) != normalizeRoutingModelID(requestModel) {
-			resolution.MappedModel = resolution.ActualModel
-			resolution.MappingSource = "explicit_mapping"
-			resolution.MappingReason = "matched configured model mapping"
-		} else if upstream.AutoManaged &&
-			ClassifyModelRoutingIntent(profile.ChannelKind).AllowsSubstitution() &&
-			!r.exactModelRuntimeViable(upstream, profile, resolution.ActualModel) {
-			// AutoManaged 同名承接（无显式映射）被运行期负信号否决：
-			// 改取最佳非精确候选，与复数版 resolveChannelModels 的否决展开一致。
-			// 手动渠道与显式映射路径不受影响。
-			if substitute, ok := r.bestSubstituteModel(profile, upstream, requestModel); ok {
-				log.Printf("[SmartRouter-ExactVeto] 渠道 %s: 精确模型 %q 被运行期负信号否决，单数解析映射到 %q",
-					upstream.ChannelUID, requestModel, substitute)
-				resolution.ActualModel = substitute
-				resolution.MappedModel = substitute
-				resolution.MappingSource = "auto_resolve"
-				resolution.MappingReason = "exact_vetoed: exact model runtime-vetoed on same-name carryover"
-			}
-		}
-		return resolution
-	}
-
-	if upstream.AutoManaged && r.modelResolver != nil {
-		target, found, reason := r.modelResolver.ResolveModelAnyEndpointWithFloor(
-			requestModel,
-			upstream.ChannelUID,
-			profile.ChannelKind,
-			BuildCapabilityFloorFromRequestProfile(profile),
-		)
-		if found && target.Model != "" {
-			// 精确命中但被运行期负信号否决：自适应意图下改取最佳非精确候选，
-			// 与复数版 resolveChannelModels 的否决展开保持一致。
-			if normalizeRoutingModelID(target.Model) == normalizeRoutingModelID(requestModel) &&
-				ClassifyModelRoutingIntent(profile.ChannelKind).AllowsSubstitution() &&
-				!r.exactModelRuntimeViable(upstream, profile, target.Model) {
-				if substitute, ok := r.bestSubstituteModel(profile, upstream, requestModel); ok {
-					target.Model = substitute
-					reason = "exact_vetoed: " + reason
-				}
-			}
-			resolution.ActualModel = target.Model
-			resolution.Supported = true
-			if normalizeRoutingModelID(target.Model) != normalizeRoutingModelID(requestModel) {
-				resolution.MappedModel = target.Model
-				resolution.MappingSource = "auto_resolve"
-				resolution.MappingReason = reason
-			}
-		}
-	}
-
 	return resolution
 }
-
-// routingCandidateFanoutLimit 单渠道按 (渠道, 模型) 展开候选行的上限，防 candidates_json 膨胀。
-const routingCandidateFanoutLimit = 8
 
 // routingCandidateKey 计算 (渠道, 模型) 粒度候选行的稳定标识。
 func routingCandidateKey(channelUID, model string) string {
 	return channelUID + "|" + normalizeRoutingModelID(model)
 }
 
-// resolveChannelModels 按 (渠道, 模型) 粒度枚举该渠道能服务请求模型的所有模型，
-// 每行独立评分 + 独立硬约束判定。分支镜像单数版 resolveChannelModel，但返回切片。
-// 同名承接渠道也补显示模型名（MappedModel 为空时用 ActualModel=请求模型名填充），
-// 保证每行模型名非空。枚举为空但渠道 supported 时回退到单数解析结果（fail-open）。
+// resolveChannelModels 仅展开已授权的模型；画像只用于同模型的 effort 和评分。
 func (r *SmartRouter) resolveChannelModels(
 	profile *RequestProfile,
 	upstream *config.UpstreamConfig,
 	upstreamModelCapabilities map[string]config.UpstreamModelCapability,
 ) []channelModelResolution {
-	if profile == nil || upstream == nil {
+	resolution := r.resolveChannelModel(profile, upstream, upstreamModelCapabilities)
+	if !resolution.Supported {
 		return nil
 	}
-	channelUID := upstream.ChannelUID
-	requestModel := profile.Model
-	upstream = config.RuntimeUpstreamForAutoManagedProvider(upstream)
-	if target := upstream.ManualModel(requestModel); target != "" {
-		if supported, _ := upstream.ExplainModelSupport(requestModel); supported {
-			return []channelModelResolution{{ActualModel: target, MappedModel: target, Supported: true,
-				CandidateKey: routingCandidateKey(channelUID, target), MappingSource: "manual_mapping", MappingReason: "matched physical channel model mapping"}}
-		}
-		return nil
-	}
-	floor := BuildCapabilityFloorFromRequestProfile(profile)
-
-	// ── AutoManaged 渠道：枚举全部满足能力下界的已探测模型，按质量排序后截断 top N。
-	if upstream.AutoManaged && r.modelResolver != nil {
-		ranked := r.modelResolver.ResolveModelsAnyEndpointWithFloor(
-			requestModel, channelUID, profile.ChannelKind, floor, routingCandidateFanoutLimit,
-		)
-		// 精确/等价命中优先：请求模型或其等价模型在画像中时只产该行（与单数版短路一致）。
-		exactModel := ""
-		for _, candidate := range ranked {
-			if normalizeRoutingModelID(candidate.profile.ModelID) == normalizeRoutingModelID(requestModel) {
-				exactModel = candidate.profile.ModelID
-				break
+	resolution.CandidateKey = routingCandidateKey(upstream.ChannelUID, resolution.ActualModel)
+	if upstream.AutoManaged && r.modelResolver != nil && resolution.MappingSource == "" && resolution.ActualModel != "" {
+		ranked := r.modelResolver.rankRequestModelAnyEndpoint(resolution.ActualModel, upstream.ChannelUID,
+			profile.ChannelKind, BuildCapabilityFloorFromRequestProfile(profile), 1)
+		if len(ranked) > 0 {
+			if !r.exactModelRuntimeViable(upstream, profile, resolution.ActualModel) {
+				return nil
 			}
-		}
-		// 精确模型被运行期负信号（Key 禁用/持久限制/熔断/binding 判死）否决时，
-		// 自适应意图下不短路，展开替代模型行（无感知模型重定向）；
-		// 被否决的精确模型本身不再产行，让位替代模型。
-		exactVetoed := false
-		if exactModel != "" &&
-			ClassifyModelRoutingIntent(profile.ChannelKind).AllowsSubstitution() &&
-			!r.exactModelRuntimeViable(upstream, profile, exactModel) {
-			log.Printf("[SmartRouter-ExactVeto] 渠道 %s: 精确模型 %q 被运行期负信号否决，展开替代模型行", channelUID, requestModel)
-			exactModel = ""
-			exactVetoed = true
-		}
-		// 非自适应入口禁止跨模型替代：无精确/等价命中且意图要求精确时，
-		// 交由单数版返回 Supported=false（该渠道不产生候选行）。
-		if exactModel == "" && !exactVetoed && !ClassifyModelRoutingIntent(profile.ChannelKind).AllowsSubstitution() {
-			return nil
-		}
-		resolutions := make([]channelModelResolution, 0, len(ranked))
-		seen := make(map[string]bool, len(ranked))
-		for _, candidate := range ranked {
-			model := candidate.profile.ModelID
-			if exactModel != "" && model != exactModel {
-				// 有精确/等价命中时只保留该行。
-				continue
+			candidate := ranked[0]
+			resolution.EffortChain = deriveEffortChain(candidate.effort, candidate.effortDecided, candidate.profile.SupportedEffortLevels)
+			if len(resolution.EffortChain) > 0 {
+				resolution.Effort = resolution.EffortChain[0]
+				resolution.EffortDecided = candidate.effortDecided
 			}
-			normalized := normalizeRoutingModelID(model)
-			if normalized == "" || seen[normalized] {
-				continue
-			}
-			if exactVetoed && normalized == normalizeRoutingModelID(requestModel) {
-				continue
-			}
-			seen[normalized] = true
-			res := channelModelResolution{
-				ActualModel:  model,
-				Supported:    true,
-				CandidateKey: routingCandidateKey(channelUID, model),
-			}
-			// effort 维：解析器已决档 + 相邻降档（模型声明多档时）。
-			// 意图 pin 由 executeFilter 的回填阶段（意图匹配后）覆盖，不在此展开。
-			res.EffortChain = deriveEffortChain(candidate.effort, candidate.effortDecided, candidate.profile.SupportedEffortLevels)
-			if len(res.EffortChain) > 0 {
-				res.Effort = res.EffortChain[0]
-				res.EffortDecided = candidate.effortDecided
-			}
-			if normalized != normalizeRoutingModelID(requestModel) {
-				res.MappedModel = model
-				res.MappingSource = "auto_resolve"
-				res.MappingReason = candidate.reasonSummary()
-				if exactVetoed {
-					res.MappingReason = "exact_vetoed: " + res.MappingReason
-				}
-			}
-			// 同名承接（normalized == 请求模型）：MappedModel 留空，由调用方用请求模型名补显示。
-			resolutions = append(resolutions, res)
-		}
-		if len(resolutions) > 0 {
-			return resolutions
 		}
 	}
-
-	// ── 显式/白名单渠道：从 ModelMapping 值 + 请求模型 redirect 目标出发，
-	// 逐个过 ExplainModelSupport 应用 SupportedModels 增删。
-	seen := make(map[string]bool)
-	resolutions := make([]channelModelResolution, 0, 2)
-	addResolution := func(actualModel, source, reason string) {
-		if actualModel == "" {
-			return
-		}
-		if supported, _ := upstream.ExplainModelSupport(actualModel); !supported {
-			return
-		}
-		normalized := normalizeRoutingModelID(actualModel)
-		if normalized == "" || seen[normalized] {
-			return
-		}
-		seen[normalized] = true
-		res := channelModelResolution{
-			ActualModel:  actualModel,
-			Supported:    true,
-			CandidateKey: routingCandidateKey(channelUID, actualModel),
-		}
-		if normalized != normalizeRoutingModelID(requestModel) {
-			res.MappedModel = actualModel
-			res.MappingSource = source
-			res.MappingReason = reason
-		}
-		resolutions = append(resolutions, res)
-	}
-
-	// 请求模型本身（显式 ModelMapping 已退役，候选枚举只含请求模型）。
-	addResolution(requestModel, "", "")
-
-	// fail-open：枚举为空但单数解析认为渠道 supported 时，回退到单模型行。
-	if len(resolutions) == 0 {
-		if single := r.resolveChannelModel(profile, upstream, upstreamModelCapabilities); single.Supported {
-			single.CandidateKey = routingCandidateKey(channelUID, single.ActualModel)
-			return []channelModelResolution{single}
-		}
-		return nil
-	}
-	return resolutions
+	return []channelModelResolution{resolution}
 }
 
 // buildChannelEntry 旧口径入口（无 key 维行）：全 key 最小成本 + 渠道聚合画像。
@@ -2047,7 +1836,6 @@ func (r *SmartRouter) buildChannelEntryForKey(
 	var modelPricing *config.ModelPricing
 	if model != "" {
 		resolved := config.ResolveMappedUpstreamCapability(model, model, upstream, upstreamModelCapabilities)
-		actualModel = resolved.ActualModel
 		if resolved.Known {
 			capability := resolved.Capability
 			modelProvider = capability.Provider
@@ -2873,15 +2661,9 @@ func (r *SmartRouter) collectChannelEntries(profile *RequestProfile) []channelSc
 			Priority: upstream.Priority,
 			Status:   status,
 		}
-		// 五元组展开与真实路径同构（模型 × 全量 key × effort 档）；预览标记后置处理。
-		before := len(entries)
+		// 五元组展开与真实路径同构（模型 × 全量 key × effort 档）。
 		entries = r.expandChannelCandidates(ch, &upstream, channelKind, scheduler.ChannelRouteRef{},
 			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, "")
-		for i := before; i < len(entries); i++ {
-			if entries[i].MappingSource == "auto_resolve" {
-				entries[i].MappingSource = "auto_resolve_preview"
-			}
-		}
 	}
 	return entries
 }

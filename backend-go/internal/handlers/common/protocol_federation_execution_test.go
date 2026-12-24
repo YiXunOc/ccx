@@ -43,12 +43,13 @@ func TestTryUpstreamAppliesFederatedExecutionModelBeforeProviderRequest(t *testi
 	defer server.Close()
 
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "k3-chat",
-		ChannelUID:  "ch_k3_chat",
-		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-k3"},
-		Status:      "active",
-		ServiceType: "openai",
+		Name:         "k3-chat",
+		ChannelUID:   "ch_k3_chat",
+		BaseURL:      server.URL,
+		APIKeys:      []string{"sk-k3"},
+		Status:       "active",
+		ServiceType:  "openai",
+		ModelMapping: map[string]string{"claude-sonnet-5": "kimi-k3"},
 	})
 	defer cleanup()
 
@@ -157,12 +158,13 @@ func TestTryUpstreamAppliesFederatedExecutionModelForResponsesToChat(t *testing.
 	defer server.Close()
 
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "gpt-chat",
-		ChannelUID:  "ch_gpt_chat",
-		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-gpt"},
-		Status:      "active",
-		ServiceType: "openai",
+		Name:         "gpt-chat",
+		ChannelUID:   "ch_gpt_chat",
+		BaseURL:      server.URL,
+		APIKeys:      []string{"sk-gpt"},
+		Status:       "active",
+		ServiceType:  "openai",
+		ModelMapping: map[string]string{"gpt-5.6-sol": "gpt-5.4-openai"},
 	})
 	defer cleanup()
 
@@ -261,12 +263,13 @@ func TestTryUpstreamStripsClientBudgetRemindersOnFederationRewrite(t *testing.T)
 
 	run := func(t *testing.T, kind scheduler.ChannelKind, requestBody []byte, wantGone, wantKept string) {
 		cfgManager, channelScheduler, kindMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-			Name:        "fed-target",
-			ChannelUID:  "ch_fed_target",
-			BaseURL:     server.URL,
-			APIKeys:     []string{"sk-fed"},
-			Status:      "active",
-			ServiceType: "openai",
+			Name:         "fed-target",
+			ChannelUID:   "ch_fed_target",
+			BaseURL:      server.URL,
+			APIKeys:      []string{"sk-fed"},
+			Status:       "active",
+			ServiceType:  "openai",
+			ModelMapping: map[string]string{"claude-sonnet-5": "kimi-k3", "gpt-5.6-sol": "kimi-k3"},
 		})
 		defer cleanup()
 

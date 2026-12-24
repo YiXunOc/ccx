@@ -74,7 +74,7 @@ func runQuotaSignalFailover(t *testing.T, setQuotaHeaders func(w http.ResponseWr
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 			if err == nil {
 				req.Header.Set("X-Test-Key", apiKey)
 			}

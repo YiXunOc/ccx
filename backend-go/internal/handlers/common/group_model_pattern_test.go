@@ -73,7 +73,7 @@ func TestGroupModelPatternMappedCrossProtocol(t *testing.T) {
 				if all {
 					rules = append(rules, config.DisabledGroupModelInfo{Key: "sk-b", Model: "*5.2"})
 				}
-				cm, cs, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "manual-pattern", ChannelUID: "ch-manual-pattern", BaseURL: server.URL, APIKeys: []string{"sk-a", "sk-b"}, Status: "active", ServiceType: "openai", AutoManaged: true})
+				cm, cs, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "manual-pattern", ChannelUID: "ch-manual-pattern", BaseURL: server.URL, APIKeys: []string{"sk-a", "sk-b"}, Status: "active", ServiceType: "openai", AutoManaged: true, ModelMapping: map[string]string{"claude-opus-4-8": "glm-5.2"}})
 				defer cleanup()
 				for _, rule := range rules {
 					if _, _, err := cm.DisableGroupModel("Messages", 0, rule.Key, rule.Model); err != nil {

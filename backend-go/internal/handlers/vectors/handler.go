@@ -80,8 +80,7 @@ func parseEmbeddingsRequest(c *gin.Context, bodyBytes []byte) (map[string]interf
 	}
 
 	model, _ := reqMap["model"].(string)
-	model = strings.TrimSpace(model)
-	if model == "" {
+	if strings.TrimSpace(model) == "" {
 		vectorsErrorResponse(c, http.StatusBadRequest, "model is required", "invalid_request_error", "missing_parameter")
 		return nil, "", 0, false
 	}

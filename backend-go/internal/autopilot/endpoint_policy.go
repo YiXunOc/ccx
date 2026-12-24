@@ -1086,7 +1086,7 @@ func resolveAutoModel(profile *KeyEndpointProfile, model string, req *RequestPro
 		return nil, "auto_resolve_disabled"
 	}
 	floor := BuildCapabilityFloorFromRequestProfile(req)
-	target, resolved, reason := resolver.ResolveModel(
+	target, resolved, reason := resolver.resolveExecutionModel(
 		model,
 		profile.ChannelUID,
 		profile.ChannelKind,

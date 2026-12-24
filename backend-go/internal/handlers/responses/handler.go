@@ -114,8 +114,14 @@ func handleMultiChannel(
 	cfg := cfgManager.GetConfig()
 	contextRequirement := common.BuildResponsesContextRequirement(bodyBytes, cfg.ContextRouting)
 	common.ApplyAgentModelProfile(contextRequirement, responsesReq.Model, cfg)
-	if isCompactionV2 && contextRequirement != nil {
-		contextRequirement.SkipWindowValidation = true
+	if isCompactionV2 {
+		if contextRequirement != nil {
+			contextRequirement.SkipWindowValidation = true
+		}
+		ctx := scheduler.WithCandidateRequestModels(c.Request.Context(), func(upstream *config.UpstreamConfig) []string {
+			return []string{compactModelSource(upstream, responsesReq.Model, needsLocalCompact(upstream))}
+		})
+		c.Request = c.Request.WithContext(ctx)
 	}
 	common.LogContextEstimate(c, "Responses", contextRequirement)
 	agentRole := ""
@@ -144,8 +150,8 @@ func handleMultiChannel(
 			metricsManager := channelScheduler.GetMetricsManagerForRoute(executionRoute)
 
 			if isCompactionV2 && needsLocalCompact(upstream) {
-				success, successKey, compactErr := tryLocalCompactV2WithAllKeys(c, upstream, executionRoute.Index, responsesReq.Model, cfgManager, channelScheduler, channelScheduler.GetChannelLogStoreForRoute(executionRoute), bodyBytes, envCfg, sessionManager, metricsManager)
-				result := common.MultiChannelAttemptResult{Attempted: true, SuccessKey: successKey, Route: executionRoute}
+				success, successKey, compactErr := tryLocalCompactV2WithAllKeys(c, upstream, executionRoute.Index, responsesReq.Model, cfgManager, channelScheduler, channelScheduler.GetChannelLogStoreForRoute(executionRoute), bodyBytes, envCfg, sessionManager, executionRoute)
+				result := common.MultiChannelAttemptResult{Attempted: common.CompactAttempted(c), SuccessKey: successKey, Route: executionRoute}
 				if success {
 					result.Handled = true
 					return result

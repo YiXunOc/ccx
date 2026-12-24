@@ -152,6 +152,20 @@ func TestBuildProviderRequestAppliesMappingAndHeaders(t *testing.T) {
 	}
 }
 
+func TestParseEmbeddingsRequestPreservesModelWhitespace(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	_, model, _, ok := parseEmbeddingsRequest(c, []byte(`{"model":" A ","input":"hello"}`))
+	if !ok {
+		t.Fatal("parseEmbeddingsRequest() rejected non-empty model")
+	}
+	if model != " A " {
+		t.Fatalf("model = %q, want original whitespace preserved", model)
+	}
+}
+
 func TestParseEmbeddingsRequestValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {

@@ -2,7 +2,6 @@ package chat
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -284,6 +283,7 @@ func TestChatHandler_BoundResponsesExecutesPhysicalRoute(t *testing.T) {
 	responsesPhysical.BaseURL = upstreamServer.URL
 	responsesPhysical.APIKeys = []string{"responses-key"}
 	responsesPhysical.ServiceType = "responses"
+	responsesPhysical.ModelMapping = map[string]string{"alias": "mapped-model"}
 
 	cfg := config.Config{
 		ChatUpstream:      []config.UpstreamConfig{chatNative, chatNative},
@@ -312,12 +312,6 @@ func TestChatHandler_BoundResponsesExecutesPhysicalRoute(t *testing.T) {
 	defer chatMetrics.Stop()
 	defer responsesMetrics.Stop()
 	sch := scheduler.NewChannelScheduler(cm, metrics.NewMetricsManager(), responsesMetrics, metrics.NewMetricsManager(), chatMetrics, metrics.NewMetricsManager(), session.NewTraceAffinityManager(), nil)
-	sch.SetModelSupportResolverProvider(func(_ context.Context, _ scheduler.ChannelKind, _ *config.UpstreamConfig, model string) (bool, string, string, string) {
-		if model == "alias" {
-			return true, "mapped-model", "test_resolver", ""
-		}
-		return true, model, "test_resolver", ""
-	})
 	r := gin.New()
 	r.POST("/v1/chat/completions", Handler(&config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1024 * 1024}, cm, sch))
 
@@ -330,6 +324,9 @@ func TestChatHandler_BoundResponsesExecutesPhysicalRoute(t *testing.T) {
 	}
 	if gotModel != "mapped-model" {
 		t.Fatalf("model=%q, want mapped-model", gotModel)
+	}
+	if got := w.Header().Get("X-CCX-Mapping-Source"); got != "manual_mapping" {
+		t.Fatalf("mapping source=%q, want manual_mapping", got)
 	}
 	var response map[string]interface{}
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {

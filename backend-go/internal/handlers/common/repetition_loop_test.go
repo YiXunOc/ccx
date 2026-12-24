@@ -359,7 +359,7 @@ func TestTryUpstreamWithAllKeysRepetitionLoopForcedCircuit(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"gpt-5.5"}`))
 		},
 		func(apiKey string) {},
 		nil,

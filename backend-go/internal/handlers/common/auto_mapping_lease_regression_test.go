@@ -16,7 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestAutoMappedPhysicalLegacyCircuitPreventsOutbound(t *testing.T) {
+func TestManualMappedPhysicalLegacyCircuitPreventsOutbound(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var outbound atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,7 +26,7 @@ func TestAutoMappedPhysicalLegacyCircuitPreventsOutbound(t *testing.T) {
 	defer server.Close()
 	cm, sch, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
 		Name: "auto", ChannelUID: "auto-legacy", BaseURL: server.URL,
-		APIKeys: []string{"sk-physical"}, Status: "active", ServiceType: "openai", AutoManaged: true,
+		APIKeys: []string{"sk-physical"}, Status: "active", ServiceType: "openai", AutoManaged: true, ModelMapping: map[string]string{"alias": "physical"},
 	})
 	defer cleanup()
 	up := &cm.GetConfig().Upstream[0]
@@ -61,7 +61,7 @@ func TestAutoMappedPhysicalLegacyCircuitPreventsOutbound(t *testing.T) {
 
 // Automatic mapping resolves only after key selection; both gate and accounting
 // must follow the physical request, not the ingress alias.
-func TestAutoMappedTransientCircuitUsesPhysicalModel(t *testing.T) {
+func TestManualMappedTransientCircuitUsesPhysicalModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var outbound atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +72,7 @@ func TestAutoMappedTransientCircuitUsesPhysicalModel(t *testing.T) {
 	defer server.Close()
 	cm, sch, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
 		Name: "auto", ChannelUID: "auto-physical", BaseURL: server.URL,
-		APIKeys: []string{"sk-physical"}, Status: "active", ServiceType: "openai", AutoManaged: true,
+		APIKeys: []string{"sk-physical"}, Status: "active", ServiceType: "openai", AutoManaged: true, ModelMapping: map[string]string{"alias": "physical"},
 	})
 	defer cleanup()
 	up := &cm.GetConfig().Upstream[0]

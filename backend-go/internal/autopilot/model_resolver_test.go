@@ -755,7 +755,7 @@ func TestResolveModel_AllFilteredOut_ReturnsFalse(t *testing.T) {
 	}
 }
 
-func TestResolveModel_FindsBestMatch(t *testing.T) {
+func TestResolveModel_RejectsSameFamilyReplacement(t *testing.T) {
 	profiles := []ModelProfile{
 		makeModelProfile("claude-sonnet-4-6", ModelFamilyClaude, QualityTierHigh, 200000,
 			true, false, true, true, 80),
@@ -767,18 +767,12 @@ func TestResolveModel_FindsBestMatch(t *testing.T) {
 	floor := CapabilityFloor{MinQualityTier: QualityTierHigh}
 	target, resolved, reason := resolver.ResolveModel(
 		"claude-sonnet-5", "ch_test", "messages", "metrics_test", floor)
-	if !resolved {
-		t.Error("expected resolved=true")
-	}
-	if target.Model != "claude-sonnet-4-6" {
-		t.Errorf("expected same-family claude-sonnet-4-6, got %s", target.Model)
-	}
-	if reason == "" {
-		t.Error("expected non-empty reason")
+	if resolved || target.Model != "claude-sonnet-5" || reason != "exact_model_required" {
+		t.Fatalf("unexpected model resolution: %+v, %v, %q", target, resolved, reason)
 	}
 }
 
-func TestResolveModel_CompshareInventoryFrontierByFloor(t *testing.T) {
+func TestRankEligibleModels_CompshareInventoryFrontierByFloor(t *testing.T) {
 	profiles := []ModelProfile{
 		makeModelProfile("glm-5.2", ModelFamilyGLM, QualityTierPremium, 1048576,
 			true, false, true, true, 0),
@@ -824,15 +818,15 @@ func TestResolveModel_CompshareInventoryFrontierByFloor(t *testing.T) {
 		},
 	}
 	for _, tt := range floors {
-		target, resolved, reason := resolver.ResolveModel(
-			"claude-sonnet-5", "ch_test", "messages", "metrics_test", tt.floor)
-		if !resolved || target.Model != tt.expected {
-			t.Fatalf("ResolveModel(%+v) = (%q, %v, %q), want %s", tt.floor, target.Model, resolved, reason, tt.expected)
+		eligible, _ := filterByCapabilityFloorWithQualityFallback(profiles, tt.floor, "claude-sonnet-5")
+		got := resolver.rankEligibleModels(eligible, "claude-sonnet-5", "ch_test", "messages", tt.floor)
+		if got.profile.ModelID != tt.expected {
+			t.Fatalf("frontier(%+v) = %q, want %s", tt.floor, got.profile.ModelID, tt.expected)
 		}
 	}
 }
 
-func TestResolveModel_GPT56RequiresPremiumReplacement(t *testing.T) {
+func TestResolveModel_GPT56RejectsEvenPremiumReplacement(t *testing.T) {
 	profiles := []ModelProfile{
 		makeModelProfile("glm-4.5", ModelFamilyGLM, QualityTierNormal, 128000,
 			false, false, true, true, 20),
@@ -849,8 +843,8 @@ func TestResolveModel_GPT56RequiresPremiumReplacement(t *testing.T) {
 
 	target, resolved, reason := resolver.ResolveModel(
 		"gpt-5.6-sol", "ch_test", "responses", "metrics_test", floor)
-	if !resolved || target.Model != "glm-5.2" {
-		t.Fatalf("ResolveModel() = (%q, %v, %q), want premium glm-5.2", target.Model, resolved, reason)
+	if resolved || target.Model != "gpt-5.6-sol" || reason != "exact_model_required" {
+		t.Fatalf("ResolveModel() = (%q, %v, %q), want original GPT model without resolution", target.Model, resolved, reason)
 	}
 }
 
@@ -882,7 +876,7 @@ func TestResolveModel_RecognizesDottedOpus48AndOpus5BeforeCapabilityFilter(t *te
 		request string
 		want    string
 	}{
-		{request: "claude-opus-4-8", want: "claude-opus-4.8"},
+		{request: "claude-opus-4.8", want: "claude-opus-4.8"},
 		{request: "claude-opus-5", want: "claude-opus-5"},
 	}
 	for _, tt := range tests {
@@ -917,7 +911,7 @@ func TestResolveModel_RefreshesLegacyAutoDiscoveryCapabilities(t *testing.T) {
 	resolver := NewModelResolver(store, cfgManager)
 
 	target, resolved, reason := resolver.ResolveModel(
-		"gpt-5.6-sol", "ch_test", "responses", "metrics_test",
+		"glm-5.2", "ch_test", "responses", "metrics_test",
 		CapabilityFloor{MinQualityTier: QualityTierPremium, NeedsReasoning: true, NeedsToolCalls: true})
 	if !resolved || target.Model != "glm-5.2" {
 		t.Fatalf("ResolveModel() = (%q, %v, %q), want refreshed glm-5.2 capabilities", target.Model, resolved, reason)
@@ -994,7 +988,7 @@ func TestResolveModel_RefreshesKimiK3VisionCapabilities(t *testing.T) {
 	resolver := NewModelResolver(store, cfgManager)
 
 	target, resolved, reason := resolver.ResolveModel(
-		"claude-opus-4-8", "ch_test", "messages", "metrics_test",
+		"k3", "ch_test", "messages", "metrics_test",
 		CapabilityFloor{
 			MinContextTokens: 200000,
 			MinQualityTier:   QualityTierPremium,
@@ -1012,7 +1006,7 @@ func TestResolveModel_RefreshesKimiK3VisionCapabilities(t *testing.T) {
 	}
 }
 
-func TestResolveModelAnyEndpoint_MapsWithoutExactModelMatch(t *testing.T) {
+func TestResolveModelAnyEndpoint_RejectsWithoutExactModelMatch(t *testing.T) {
 	profiles := []ModelProfile{
 		makeModelProfile("mimo-v2.5-pro", ModelFamilyMiMo, QualityTierHigh, 1000000,
 			true, false, true, true, 80),
@@ -1022,15 +1016,12 @@ func TestResolveModelAnyEndpoint_MapsWithoutExactModelMatch(t *testing.T) {
 	resolver := newTestResolver(t, profiles)
 
 	target, found, reason := resolver.ResolveModelAnyEndpoint("claude-sonnet-5", "ch_test", "messages")
-	if !found {
-		t.Fatalf("expected found=true, reason=%s", reason)
-	}
-	if target.Model == "" || target.Model == "claude-sonnet-5" {
-		t.Fatalf("expected request model to be target.Model to discovered model, got %q", target.Model)
+	if found || target.Model != "claude-sonnet-5" || reason != "exact_model_required" {
+		t.Fatalf("unexpected substitute: %+v, %v, %q", target, found, reason)
 	}
 }
 
-func TestResolveModel_MapsToDiscoveredProfile(t *testing.T) {
+func TestResolveModel_FindsExactDiscoveredProfile(t *testing.T) {
 	upstream := config.UpstreamConfig{
 		ChannelUID:  "ch_test",
 		AutoManaged: true,
@@ -1054,7 +1045,7 @@ func TestResolveModel_MapsToDiscoveredProfile(t *testing.T) {
 	resolver := NewModelResolver(store, cfgManager)
 
 	target, resolved, reason := resolver.ResolveModel(
-		"claude-sonnet-5", "ch_test", "messages", "metrics_test", CapabilityFloor{})
+		"mimo-v2.5-pro", "ch_test", "messages", "metrics_test", CapabilityFloor{})
 	if !resolved {
 		t.Fatalf("expected resolved=true, reason=%s", reason)
 	}
@@ -1086,7 +1077,7 @@ func TestResolveModel_ProbeSuccessFalse_Filtered(t *testing.T) {
 	resolver := newTestResolver(t, profiles)
 
 	_, resolved, reason := resolver.ResolveModel(
-		"claude-opus-4-8", "ch_test", "messages", "metrics_test", CapabilityFloor{})
+		"model-x", "ch_test", "messages", "metrics_test", CapabilityFloor{})
 	if resolved {
 		t.Error("expected resolved=false when all candidates have ProbeSuccess=false")
 	}
@@ -1217,10 +1208,8 @@ func TestResolveEffortVariants_PinnedEffortHonoredWhenSupported(t *testing.T) {
 	resolver := newTestResolverWithConfig(t, profiles, cfg)
 
 	floor := CapabilityFloor{PinnedEffort: EffortHigh}
-	// 使用自适应别名 "sonnet" 而非精确模型 ID，确保命中 Step 6 的排序/effort 展开路径
-	// 而不是 Step 5 的精确匹配短路（精确匹配不会经过 resolveEffortVariants）。
 	target, resolved, _ := resolver.ResolveModel(
-		"sonnet", "ch_test", "messages", "metrics_test", floor)
+		"claude-sonnet-5", "ch_test", "messages", "metrics_test", floor)
 	if !resolved {
 		t.Fatal("expected resolved=true")
 	}
@@ -1243,9 +1232,8 @@ func TestResolveEffortVariants_PinnedEffortUnsupportedKeepsPassthrough(t *testin
 	resolver := newTestResolverWithConfig(t, profiles, cfg)
 
 	floor := CapabilityFloor{PinnedEffort: EffortMax} // 模型不支持
-	// 同样使用自适应别名 "sonnet"，确保真正落入 resolveEffortVariants 的展开逻辑。
 	target, resolved, _ := resolver.ResolveModel(
-		"sonnet", "ch_test", "messages", "metrics_test", floor)
+		"claude-sonnet-5", "ch_test", "messages", "metrics_test", floor)
 	if !resolved {
 		t.Fatal("expected resolved=true")
 	}

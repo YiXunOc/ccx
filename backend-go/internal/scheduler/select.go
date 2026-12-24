@@ -172,7 +172,14 @@ func (s *ChannelScheduler) federateDefaultCandidates(ctx context.Context, reques
 				continue
 			}
 			actualModel := model
-			if upstream.ManualModel(model) != "" {
+			if models, _ := ctx.Value(candidateRequestModelsKey{}).(CandidateRequestModels); models != nil {
+				cfg := s.configManager.GetConfig()
+				source, target, ok := s.derivedCandidateModel(ctx, &cfg, sibling.Route, upstream, models)
+				if !ok {
+					continue
+				}
+				sibling.requestModel, actualModel = source, target
+			} else if upstream.ManualModel(model) != "" {
 				supported, resolvedModel, reason := s.resolveModelSupportWithActual(ctx, kind, upstream, model)
 				if !supported {
 					trace.skipChannel(sibling, "protocol_federation", "unsupported_model", reason)
@@ -196,6 +203,15 @@ func (s *ChannelScheduler) federateDefaultCandidates(ctx context.Context, reques
 					trace.skipChannel(sibling, "protocol_federation", "unsupported_model", reason)
 					continue
 				}
+			}
+			sourceModel := sibling.modelSource(model)
+			expectedModel := sourceModel
+			if target := upstream.ManualModel(sourceModel); target != "" {
+				expectedModel = target
+			}
+			if actualModel != expectedModel {
+				trace.skipChannel(sibling, "protocol_federation", "model_change_not_allowed", "")
+				continue
 			}
 			sibling.ActualModel = actualModel
 			if s.channelModelCircuitOpenByRoute(upstream, sibling.Route, actualModel) {
@@ -234,17 +250,30 @@ func (s *ChannelScheduler) SelectChannel(
 
 func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts SelectionOptions) (result *SelectionResult, selectionErr error) {
 	bindingSnapshot := s.configManager.GetConfig()
+	candidateModels, _ := ctx.Value(candidateRequestModelsKey{}).(CandidateRequestModels)
 	// A final fail-closed guard covers explicit overrides and every future candidate injection.
 	defer func() {
-		if result != nil && !protocolPreferenceAllows(&bindingSnapshot, result.Route, opts.Model, result.ExecutionModel) {
-			trace := result.Trace
-			if trace != nil {
-				trace.skipChannel(ChannelInfo{Route: result.Route, Index: result.ChannelIndex}, "protocol_binding_guard", "binding_conflict", "")
-				trace.Selected = nil
-				trace.setStage("protocol_binding_guard", 0)
+		if result != nil {
+			requestModel := opts.Model
+			if candidateModels != nil {
+				source, target, ok := s.derivedCandidateModel(ctx, &bindingSnapshot, result.Route, result.Upstream, candidateModels)
+				if !ok || result.ExecutionModel != target {
+					selectionErr = newSelectionTraceError(fmt.Errorf("selected endpoint no longer admits derived model"), result.Trace)
+					result = nil
+					return
+				}
+				requestModel = source
 			}
-			selectionErr = newSelectionTraceError(fmt.Errorf("protocolModelPreferences: selected endpoint conflicts with logical channel binding"), trace)
-			result = nil
+			if !protocolPreferenceAllows(&bindingSnapshot, result.Route, requestModel, result.ExecutionModel) {
+				trace := result.Trace
+				if trace != nil {
+					trace.skipChannel(ChannelInfo{Route: result.Route, Index: result.ChannelIndex}, "protocol_binding_guard", "binding_conflict", "")
+					trace.Selected = nil
+					trace.setStage("protocol_binding_guard", 0)
+				}
+				selectionErr = newSelectionTraceError(fmt.Errorf("protocolModelPreferences: selected endpoint conflicts with logical channel binding"), trace)
+				result = nil
+			}
 		}
 	}()
 	userID := opts.UserID
@@ -637,6 +666,37 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		// len(filtered)==0 时保留原列表，避免 SmartFilter bug 阻断全部调度
 		trace.setStage("smart_filter", len(activeChannels))
 		trace.setOrder("smart_filter", activeChannels)
+	}
+	// Model constraints also apply after SmartFilter and its soft fallback.
+	modelAllowed := make([]ChannelInfo, 0, len(activeChannels))
+	for _, ch := range activeChannels {
+		upstream := s.getUpstreamByRoute(normalizedChannelRoute(ch, kind))
+		if upstream == nil {
+			continue
+		}
+		expectedModel := model
+		if candidateModels != nil && ch.requestModel == "" {
+			source, target, ok := s.derivedCandidateModel(ctx, &bindingSnapshot, normalizedChannelRoute(ch, kind), upstream, candidateModels)
+			if !ok || (ch.ActualModel != "" && ch.ActualModel != target) {
+				trace.skipChannel(ch, "model_contract", "model_change_not_allowed", "")
+				continue
+			}
+			ch.requestModel, ch.ActualModel = source, target
+			expectedModel = target
+		} else if ch.requestModel != "" {
+			expectedModel = ch.ActualModel
+		} else if target := upstream.ManualModel(model); target != "" {
+			expectedModel = target
+		}
+		if ch.ActualModel != "" && ch.ActualModel != expectedModel {
+			trace.skipChannel(ch, "model_contract", "model_change_not_allowed", "")
+			continue
+		}
+		modelAllowed = append(modelAllowed, ch)
+	}
+	activeChannels = modelAllowed
+	if len(activeChannels) == 0 {
+		return nil, traceErr(fmt.Errorf("no channel preserves the requested model or its configured mapping"))
 	}
 	activeChannels = filterProtocolPreferences(&bindingSnapshot, activeChannels, kind, model)
 	if len(activeChannels) == 0 {
@@ -1677,6 +1737,7 @@ type ChannelInfo struct {
 	Status            string          `json:"status"`
 	CircuitOpen       bool            `json:"circuitOpen,omitempty"`
 	ActualModel       string          `json:"actualModel,omitempty"`
+	requestModel      string          // trusted, route-specific source for a derived operation
 	ProtocolFidelity  string          `json:"protocolFidelity,omitempty"`
 	ConversionPenalty float64         `json:"conversionPenalty,omitempty"`
 
@@ -1742,7 +1803,14 @@ func (s *ChannelScheduler) getActiveChannelsWithTrace(ctx context.Context, kind 
 		// 只选择 active 状态的渠道（suspended 也算在活跃序列中，但会被健康检查过滤）
 		if status != "disabled" {
 			// 过滤不支持当前模型的渠道
-			if model != "" {
+			if models, _ := ctx.Value(candidateRequestModelsKey{}).(CandidateRequestModels); models != nil {
+				source, target, ok := s.derivedCandidateModel(ctx, &cfg, ch.Route, &upstream, models)
+				if !ok {
+					trace.skipChannel(ch, "active_model_filter", "unsupported_derived_model", "")
+					continue
+				}
+				ch.requestModel, ch.ActualModel = source, target
+			} else if model != "" {
 				supported, actual, reason := s.resolveModelSupportWithActual(ctx, kind, &upstream, model)
 				if supported && actual != "" {
 					ch.ActualModel = actual
@@ -1790,6 +1858,9 @@ func (s *ChannelScheduler) resolveModelSupportWithActual(ctx context.Context, ki
 	if resolver != nil {
 		supported, actual, source, reason := resolver(ctx, kind, upstream, model)
 		if supported {
+			if actual != "" && actual != model {
+				return false, "", "model_change_not_allowed"
+			}
 			return true, actual, ""
 		}
 		if source == ModelSupportSourceAuthoritativeDeny {
@@ -1907,13 +1978,66 @@ func (s *ChannelScheduler) buildSmartFilterFromProvider(
 		return nil, nil
 	}
 
+	if sources, _ := ctx.Value(candidateRequestModelsKey{}).(CandidateRequestModels); sources != nil {
+		observers := make(map[string]CandidateSelectionObserver)
+		return func(ctx context.Context, channels []ChannelInfo) []ChannelInfo {
+				clear(observers)
+				groups := make(map[string][]ChannelInfo)
+				order := make([]string, 0, len(channels))
+				for _, ch := range channels {
+					source := ch.modelSource(model)
+					order = append(order, source)
+					groups[source] = append(groups[source], ch)
+				}
+				ranked := make(map[string][]ChannelInfo, len(groups))
+				for _, source := range order {
+					group, pending := groups[source]
+					if !pending {
+						continue
+					}
+					delete(groups, source)
+					filter, observer := provider(ctx, kind, source)
+					if filter != nil {
+						result, err := filter(group, func(ch ChannelInfo) *config.UpstreamConfig {
+							return s.getUpstreamByRoute(normalizedChannelRoute(ch, kind))
+						}, func(ch ChannelInfo, upstream *config.UpstreamConfig) bool {
+							return s.channelAvailableForCandidateFilter(ch, upstream, kind, source)
+						})
+						if err == nil {
+							group = result
+						} else {
+							observer = nil
+						}
+					}
+					ranked[source] = group
+					for _, ch := range group {
+						observers[ch.Route.ChannelUID] = observer
+					}
+				}
+				// Keep the inter-group order; scores for different sources are not comparable.
+				filtered := make([]ChannelInfo, 0, len(channels))
+				for _, source := range order {
+					if rows := ranked[source]; len(rows) != 0 {
+						filtered = append(filtered, rows[0])
+						ranked[source] = rows[1:]
+					}
+				}
+				return filtered
+			}, func(uid string) string {
+				if observer := observers[uid]; observer != nil {
+					return observer(uid)
+				}
+				return ""
+			}
+	}
+
 	filter, observer := provider(ctx, kind, model)
 	if filter == nil {
 		return nil, nil // off / kill switch
 	}
 
 	return func(ctx context.Context, channels []ChannelInfo) []ChannelInfo {
-		// SmartRouter 在评分、结果映射和硬约束阶段会多次读取同一渠道。
+		// SmartRouter 在评分、结果映射和硬约束阶段会多次读取同一渠道.
 		// 请求级缓存避免每次读取都通过 GetConfig 深拷贝整份配置。
 		// 缓存键必须使用物理路由身份（Route.Key）：协议联邦下 messages[0]
 		// 与 chat[0] 同索引但属不同物理渠道，按 ch.Index 缓存会返回错误上游，

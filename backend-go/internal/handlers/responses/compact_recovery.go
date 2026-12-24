@@ -3,7 +3,7 @@ package responses
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,13 +14,16 @@ import (
 	"github.com/BenedictKing/ccx/internal/keypool"
 	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/observability"
-	"github.com/BenedictKing/ccx/internal/scheduler"
 )
 
 // sendCompactAttempt qualifies the final outbound model/key, not a candidate.
 // The two leases are settled on the actual upstream result, independently of
 // any native-to-local fallback that follows this attempt.
-func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiKey, model string, manager *metrics.MetricsManager, env *config.EnvConfig, stream bool) (*http.Response, error, *compactError, func(bool)) {
+func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiKey, model string, route compactRoute, env *config.EnvConfig, stream bool) (*http.Response, error, *compactError, func(bool)) {
+	req = common.WithRequestModelConstraint(req, model)
+	if err := common.ValidateRequestModelConstraint(req); err != nil {
+		return nil, nil, compactModelMismatch(err), nil
+	}
 	if !keypool.IsModelAvailableForKey(upstream, apiKey, model) {
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
@@ -29,7 +32,8 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		correlationID = observability.NewCorrelationID()
 		req = req.WithContext(observability.WithCorrelation(req.Context(), correlationID))
 	}
-	keyLease, allowed := manager.AcquireKeyRecoveryLease(upstream.BaseURL, apiKey, compactMetricsService(upstream), correlationID, model)
+	manager := route.manager
+	keyLease, allowed := manager.AcquireKeyRecoveryLease(upstream.BaseURL, apiKey, route.metricsService, correlationID, model)
 	if !allowed {
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
@@ -66,8 +70,12 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		finish(false)
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
-	resp, err := common.SendRequest(req, upstream, env, stream, "Responses")
+	resp, err := common.SendRequest(req, upstream, env, stream, route.apiType)
 	if err != nil {
+		if errors.Is(err, common.ErrRequestModelMismatch) {
+			finish(false)
+			return nil, nil, compactModelMismatch(err), nil
+		}
 		if req.Context().Err() == nil && err != context.Canceled {
 			tracker.RecordTransientFailure(modelLease, err.Error())
 			manager.SettleKeyRecoveryLease(keyLease, false, metrics.FailureClassTransient)
@@ -122,27 +130,6 @@ func compactFailureClass(status int, retryAfter string, body []byte) metrics.Fai
 	return metrics.FailureClassNonRetryable
 }
 
-func compactOutboundModel(req *http.Request, upstream *config.UpstreamConfig, fallback string) string {
-	if upstream.CompactModel != "" {
-		fallback = upstream.CompactModel
-	}
-	var body struct {
-		Model string `json:"model"`
-	}
-	if req.GetBody != nil {
-		if copy, err := req.GetBody(); err == nil {
-			defer copy.Close()
-			_ = json.NewDecoder(copy).Decode(&body)
-		}
-	}
-	if body.Model != "" {
-		return body.Model
-	}
-	return fallback
-}
-
-func compactMetricsService(upstream *config.UpstreamConfig) string {
-	// The Responses route's normalized service identity is always "responses"
-	// for native providers; non-native providers keep their own service identity.
-	return scheduler.NormalizedMetricsServiceType(scheduler.ChannelKindResponses, upstream.ServiceType)
+func compactModelMismatch(err error) *compactError {
+	return &compactError{status: http.StatusBadRequest, body: []byte(`{"error":"compact 出站模型不匹配"}`), notSent: true, err: err}
 }

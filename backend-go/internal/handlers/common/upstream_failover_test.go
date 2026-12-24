@@ -433,7 +433,7 @@ func TestTryUpstreamWithAllKeysOverloadedCooldownSingleModelNoCircuit(t *testing
 					return upstream.APIKeys[0], nil
 				},
 				func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"gpt-5.5"}`))
 				},
 				func(apiKey string) {},
 				nil,
@@ -550,7 +550,7 @@ func TestTryUpstreamWithAllKeysLocalModerationCooldownNoCircuit(t *testing.T) {
 					return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 				},
 				func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+					return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"gpt-5.5"}`))
 				},
 				func(apiKey string) {},
 				nil,
@@ -641,7 +641,7 @@ func TestTryUpstreamWithAllKeysRecordsSelectionTrace(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"gpt-trace"}`))
 		},
 		func(apiKey string) {},
 		nil,
@@ -717,13 +717,14 @@ func TestTryUpstreamWithAllKeysLogsFinalRequestModelAndReasoningEffort(t *testin
 	defer server.Close()
 
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "auto-mapped-log-test",
-		ChannelUID:  "ch-auto-mapped-log",
-		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-auto-mapped"},
-		Status:      "active",
-		ServiceType: "openai",
-		AutoManaged: true,
+		Name:         "auto-mapped-log-test",
+		ChannelUID:   "ch-auto-mapped-log",
+		BaseURL:      server.URL,
+		APIKeys:      []string{"«redacted:sk-…»"},
+		Status:       "active",
+		ServiceType:  "openai",
+		AutoManaged:  true,
+		ModelMapping: map[string]string{"claude-opus-4-8": "glm-5.2"},
 	})
 	defer cleanup()
 
@@ -736,7 +737,7 @@ func TestTryUpstreamWithAllKeysLogsFinalRequestModelAndReasoningEffort(t *testin
 	upstream := &cfg.Upstream[0]
 	policy := &autopilot.EndpointAttemptPolicy{
 		ResolvedTargetForBinding: func(channelUID, baseURL, apiKey string) (*autopilot.ResolvedRouteTarget, string) {
-			if channelUID != upstream.ChannelUID || baseURL != server.URL || apiKey != "sk-auto-mapped" {
+			if channelUID != upstream.ChannelUID || baseURL != server.URL || apiKey != "«redacted:sk-…»" {
 				t.Fatalf("unexpected binding identity: channel=%q url=%q key=%q", channelUID, baseURL, apiKey)
 			}
 			return &autopilot.ResolvedRouteTarget{Model: "glm-5.2"}, ""
@@ -780,7 +781,7 @@ func TestTryUpstreamWithAllKeysLogsFinalRequestModelAndReasoningEffort(t *testin
 		WithEndpointAttemptPolicy(policy),
 	)
 
-	if !handled || successKey != "sk-auto-mapped" || failoverErr != nil || lastErr != nil {
+	if !handled || successKey != "«redacted:sk-…»" || failoverErr != nil || lastErr != nil {
 		t.Fatalf("unexpected failover result: handled=%v key=%q failoverErr=%v lastErr=%v", handled, successKey, failoverErr, lastErr)
 	}
 
@@ -790,7 +791,7 @@ func TestTryUpstreamWithAllKeysLogsFinalRequestModelAndReasoningEffort(t *testin
 	}
 
 	serviceType := scheduler.NormalizedMetricsServiceType(scheduler.ChannelKindMessages, upstream.ServiceType)
-	metricsKey := metrics.GenerateMetricsIdentityKey(server.URL, "sk-auto-mapped", serviceType)
+	metricsKey := metrics.GenerateMetricsIdentityKey(server.URL, "«redacted:sk-…»", serviceType)
 	logs := channelScheduler.GetChannelLogStore(scheduler.ChannelKindMessages).Get(metricsKey)
 	if len(logs) != 1 {
 		t.Fatalf("logs count = %d, want 1", len(logs))
@@ -816,8 +817,8 @@ func TestTryUpstreamWithAllKeysLogsFinalRequestModelAndReasoningEffort(t *testin
 	if got := w.Header().Get("X-CCX-Original-Model"); got != "claude-opus-4-8" {
 		t.Fatalf("X-CCX-Original-Model = %q, want claude-opus-4-8", got)
 	}
-	if got := w.Header().Get("X-CCX-Mapping-Source"); got != "auto_resolve" {
-		t.Fatalf("X-CCX-Mapping-Source = %q, want auto_resolve", got)
+	if got := w.Header().Get("X-CCX-Mapping-Source"); got != "manual_mapping" {
+		t.Fatalf("X-CCX-Mapping-Source = %q, want manual_mapping", got)
 	}
 }
 
@@ -843,13 +844,14 @@ func TestTryUpstreamWithAllKeysMappedModelSurvivesSystemNormalization(t *testing
 	defer server.Close()
 
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "auto-mapped-normalize-test",
-		ChannelUID:  "ch-auto-mapped-normalize",
-		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-auto-mapped-norm"},
-		Status:      "active",
-		ServiceType: "openai",
-		AutoManaged: true,
+		Name:         "auto-mapped-normalize-test",
+		ChannelUID:   "ch-auto-mapped-normalize",
+		BaseURL:      server.URL,
+		APIKeys:      []string{"«redacted:sk-…»"},
+		Status:       "active",
+		ServiceType:  "openai",
+		AutoManaged:  true,
+		ModelMapping: map[string]string{"claude-opus-4-8": "glm-5.2"},
 	})
 	defer cleanup()
 
@@ -902,7 +904,7 @@ func TestTryUpstreamWithAllKeysMappedModelSurvivesSystemNormalization(t *testing
 		WithEndpointAttemptPolicy(policy),
 	)
 
-	if !handled || successKey != "sk-auto-mapped-norm" || failoverErr != nil || lastErr != nil {
+	if !handled || successKey != "«redacted:sk-…»" || failoverErr != nil || lastErr != nil {
 		t.Fatalf("unexpected failover result: handled=%v key=%q failoverErr=%v lastErr=%v", handled, successKey, failoverErr, lastErr)
 	}
 
@@ -932,7 +934,7 @@ func TestTryUpstreamWithAllKeysToolCallEvidence(t *testing.T) {
 		wantModel, wantReason string
 	}{
 		{"unknown_keeps_override", nil, false, "glm-5.2", ""},
-		{"negative_override_only", []string{"glm-5.2"}, false, "claude-opus-4-8", "tool_call_unsupported"},
+		{"negative_override_only", []string{"glm-5.2"}, false, "", "tool_call_unsupported"},
 		{"negative_exhausts_single_key", []string{"glm-5.2", "claude-opus-4-8"}, false, "", "tool_call_unsupported"},
 		{"negative_skips_to_second_key", []string{"glm-5.2", "claude-opus-4-8"}, true, "glm-5.2", ""},
 	} {
@@ -968,13 +970,14 @@ func testToolCallOverrideEvidence(t *testing.T, negativeModels []string, secondK
 		keys = append(keys, "test-tool-evidence-second")
 	}
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "tool-whitelist-conflict-test",
-		ChannelUID:  "ch-tool-wl-conflict",
-		BaseURL:     server.URL,
-		APIKeys:     keys,
-		Status:      "active",
-		ServiceType: "openai",
-		AutoManaged: true,
+		Name:         "tool-whitelist-conflict-test",
+		ChannelUID:   "ch-tool-wl-conflict",
+		BaseURL:      server.URL,
+		APIKeys:      keys,
+		Status:       "active",
+		ServiceType:  "openai",
+		AutoManaged:  true,
+		ModelMapping: map[string]string{"claude-opus-4-8": "glm-5.2"},
 	})
 	defer cleanup()
 
@@ -1205,13 +1208,14 @@ func TestTryUpstreamWithAllKeysSkipsKeyModelDisabledMappedModel(t *testing.T) {
 	// sk-a 被限制调用映射后模型 glm-5.2（映射前模型 claude-opus-4-8 不在限制内，
 	// 选 Key 阶段查不出来）；sk-b 无限制。
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "auto-mapped-keymodel-test",
-		ChannelUID:  "ch-auto-mapped-keymodel",
-		BaseURL:     server.URL,
-		APIKeys:     []string{"sk-a", "sk-b"},
-		Status:      "active",
-		ServiceType: "openai",
-		AutoManaged: true,
+		Name:         "auto-mapped-keymodel-test",
+		ChannelUID:   "ch-auto-mapped-keymodel",
+		BaseURL:      server.URL,
+		APIKeys:      []string{"sk-a", "sk-b"},
+		Status:       "active",
+		ServiceType:  "openai",
+		AutoManaged:  true,
+		ModelMapping: map[string]string{"claude-opus-4-8": "glm-5.2"},
 		DisabledKeyModels: []config.DisabledKeyModelInfo{
 			{Key: "sk-a", Model: "glm-5.2", Reason: "model_not_found", RecoverAt: time.Now().Add(time.Hour).Format(time.RFC3339)},
 		},
@@ -1330,7 +1334,7 @@ func TestTryUpstreamWithAllKeysRetriesShortEmptyResponseOnSameKey(t *testing.T) 
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"glm-5.1"}`))
 		},
 		func(apiKey string) {},
 		func(url string) { urlFailures++ },
@@ -1432,7 +1436,7 @@ func TestTryUpstreamWithAllKeysMarksKeyFailedAfterRepeatedShortEmptyResponse(t *
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"glm-5.1"}`))
 		},
 		func(apiKey string) {},
 		func(url string) { urlFailures++ },
@@ -1538,7 +1542,7 @@ func TestTryUpstreamWithAllKeysRetriesAfterResponseHeaderTimeout(t *testing.T) {
 			return "", errors.New("no available key")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"glm-5.2"}`))
 			if err == nil {
 				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
@@ -1643,7 +1647,7 @@ func TestTryUpstreamWithAllKeysStopsOnClientCancellation(t *testing.T) {
 			return "", errors.New("no available key")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"glm-5.2"}`))
 			if err == nil {
 				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
@@ -1810,7 +1814,7 @@ func runAccountRateLimitFailover(
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 			if err == nil {
 				req.Header.Set("X-Test-Key", apiKey)
 			}
@@ -2016,7 +2020,7 @@ func TestTryUpstreamWithAllKeys_NilPolicy_UnchangedBehavior(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 		},
 		func(apiKey string) {},
 		nil,
@@ -2101,7 +2105,7 @@ func TestTryUpstreamWithAllKeys_ShadowPolicy_PreservesOrder(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 		},
 		func(apiKey string) {},
 		nil,
@@ -2247,7 +2251,7 @@ func TestTryUpstreamWithAllKeys_PanicPolicy_DoesNotBreakRequest(t *testing.T) {
 			return cfgManager.GetNextAPIKey(upstream, failedKeys, "Messages")
 		},
 		func(c *gin.Context, upstreamCopy *config.UpstreamConfig, apiKey string) (*http.Request, error) {
-			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{}`))
+			return http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamCopy.BaseURL, strings.NewReader(`{"model":"test-model"}`))
 		},
 		func(apiKey string) {},
 		nil,

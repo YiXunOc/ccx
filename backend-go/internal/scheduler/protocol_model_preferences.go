@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/keypool"
 )
 
 // The binding and route identity always come from the same request snapshot.
@@ -42,10 +43,44 @@ func protocolPreferenceAllows(cfg *config.Config, route ChannelRouteRef, request
 	return false
 }
 
+// derivedCandidateModel uses the same checks at candidate construction and
+// at the final guard. A fallback source never inherits an earlier target.
+func (s *ChannelScheduler) derivedCandidateModel(ctx context.Context, cfg *config.Config, route ChannelRouteRef, upstream *config.UpstreamConfig, sources CandidateRequestModels) (string, string, bool) {
+	for _, source := range sources(upstream) {
+		if target, ok := s.derivedModelTarget(ctx, cfg, route, upstream, source); ok {
+			return source, target, true
+		}
+	}
+	return "", "", false
+}
+
+// AdmitsDerivedModel rechecks a derived source before compact fallback, which
+// may execute a different model than the preferred source selected earlier.
+func (s *ChannelScheduler) AdmitsDerivedModel(ctx context.Context, route ChannelRouteRef, upstream *config.UpstreamConfig, source string) bool {
+	cfg := s.configManager.GetConfig()
+	_, ok := s.derivedModelTarget(ctx, &cfg, route, upstream, source)
+	return ok
+}
+
+func (s *ChannelScheduler) derivedModelTarget(ctx context.Context, cfg *config.Config, route ChannelRouteRef, upstream *config.UpstreamConfig, source string) (string, bool) {
+	supported, actual, _ := s.resolveModelSupportWithActual(ctx, ChannelKind(route.Kind), upstream, source)
+	if actual == "" {
+		actual = source
+	}
+	return actual, supported && protocolPreferenceAllows(cfg, route, source, actual) && len(keypool.CandidatesForModel(upstream, nil, actual)) > 0
+}
+
+func (ch ChannelInfo) modelSource(ingress string) string {
+	if ch.requestModel != "" {
+		return ch.requestModel
+	}
+	return ingress
+}
+
 func filterProtocolPreferences(cfg *config.Config, channels []ChannelInfo, kind ChannelKind, model string) []ChannelInfo {
 	out := make([]ChannelInfo, 0, len(channels))
 	for _, ch := range channels {
-		if protocolPreferenceAllows(cfg, normalizedChannelRoute(ch, kind), model, ch.ActualModel) {
+		if protocolPreferenceAllows(cfg, normalizedChannelRoute(ch, kind), ch.modelSource(model), ch.ActualModel) {
 			out = append(out, ch)
 		}
 	}
@@ -82,16 +117,17 @@ func (s *ChannelScheduler) addBoundProtocolCandidates(ctx context.Context, cfg *
 				continue
 			}
 			u := &us[ch.Index]
+			source := ch.modelSource(model)
 			actual := ch.ActualModel
 			if actual == "" {
-				actual = model
+				actual = source
 			}
 			bound := stringListContains(cfg.ProtocolsForLogicalModel(u.LogicalChannelUID, actual), string(target)) ||
-				stringListContains(cfg.ProtocolsForLogicalModel(u.LogicalChannelUID, model), string(target))
-			if !bound || !protocolPreferenceAllows(cfg, ch.Route, model, actual) || seen[ch.Route.Key()] || ch.Status != "active" || !channelHasSelectableKey(u) {
+				stringListContains(cfg.ProtocolsForLogicalModel(u.LogicalChannelUID, source), string(target))
+			if !bound || !protocolPreferenceAllows(cfg, ch.Route, source, actual) || seen[ch.Route.Key()] || ch.Status != "active" || !channelHasSelectableKey(u) {
 				continue
 			}
-			if supported, _ := s.resolveModelSupport(ctx, target, u, model); !supported {
+			if supported, _ := s.resolveModelSupport(ctx, target, u, source); !supported {
 				continue
 			}
 			ch.ActualModel = actual

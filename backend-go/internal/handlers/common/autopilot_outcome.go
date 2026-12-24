@@ -154,8 +154,24 @@ func recordAttemptCompleted(c *gin.Context, attemptUID, channelUID string, resul
 	})
 }
 
+const compactAttemptedKey = "ccx.compact.attempted"
+
+// SetCompactAttemptTelemetry records a compact dispatch that passed local admission.
+func SetCompactAttemptTelemetry(c *gin.Context, model string, attempted bool) {
+	if attempted {
+		c.Set(autopilotActualModelKey, model)
+		c.Set(compactAttemptedKey, true)
+	}
+}
+
+// CompactAttempted reports dispatch for the current routing attempt only.
+func CompactAttempted(c *gin.Context) bool {
+	return c.GetBool(compactAttemptedKey)
+}
+
 func resetAutopilotAttemptTelemetry(c *gin.Context) {
 	if c != nil {
+		c.Set(compactAttemptedKey, false)
 		c.Set(autopilotFirstByteAtKey, time.Time{})
 		c.Set(autopilotActualModelKey, "")
 		c.Set(autopilotActualEffortKey, "")

@@ -1180,7 +1180,7 @@ func TestModelSupportResolver_ResolverOverridesExplainModelSupport(t *testing.T)
 	// 注册 resolver：对 strict-claude 始终返回 supported=true
 	scheduler.SetModelSupportResolverProvider(func(_ context.Context, kind ChannelKind, upstream *config.UpstreamConfig, model string) (bool, string, string, string) {
 		if upstream.Name == "strict-claude" {
-			return true, "mapped-model", "auto_resolve", ""
+			return true, model, "model_profile_exact", ""
 		}
 		return false, "", "", "not handled by resolver"
 	})

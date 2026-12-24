@@ -1087,7 +1087,7 @@ func TestAssistPolicyRepairsLegacyMetricsKeyForAutoMapping(t *testing.T) {
 		channelUID   = "ch-legacy-metrics-key"
 		baseURL      = "https://open.bigmodel.cn/api/anthropic"
 		apiKey       = "legacy-glm-api-key"
-		requestModel = "claude-sonnet-5"
+		requestModel = "glm-5.2"
 		mappedModel  = "glm-5.2"
 	)
 	endpointUID := GenerateEndpointUID(channelUID, baseURL, KeyHashFromAPIKey(apiKey))
@@ -1137,7 +1137,7 @@ func TestAssistPolicyResolvesTargetForEveryKeyOnSharedBaseURL(t *testing.T) {
 	const (
 		channelUID   = "ch-shared-base-url"
 		baseURL      = "https://relay.example.com"
-		requestModel = "claude-fable-5"
+		requestModel = "kimi-k2.7-code"
 		mappedModel  = "kimi-k2.7-code"
 	)
 	apiKeys := []string{"sk-shared-first", "sk-shared-second"}

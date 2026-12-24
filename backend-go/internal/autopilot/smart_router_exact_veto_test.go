@@ -7,10 +7,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/config"
 )
 
-// ── 精确模型运行期否决 → 替代模型行展开 专项测试 ──
-//
-// 覆盖场景：精确模型在 ModelProfileStore 有画像，但被运行期负信号
-// （endpoint binding 判死 / 模型熔断）否决时，自适应意图渠道不短路、展开替代模型行。
+// 精确模型受运行期负信号否决时，不得展开任何替代模型。
 
 func vetoExactProfile() ModelProfile {
 	return ModelProfile{
@@ -72,8 +69,8 @@ func vetoRequestProfile(model string) *RequestProfile {
 	return &profile
 }
 
-// 精确模型画像命中但 binding 全部 dead → 否决短路，只产替代模型行。
-func TestExactVetoExpandsSubstituteRows(t *testing.T) {
+// 精确模型画像命中但 binding 全部 dead → 不产生替代候选。
+func TestExactVetoRejectsSubstituteRows(t *testing.T) {
 	cfg, modelStore := vetoTestConfig()
 	upsertProfiles(t, modelStore, vetoExactProfile(), vetoSubstituteProfile())
 	profileStore := newTestProfileStore(t)
@@ -88,20 +85,12 @@ func TestExactVetoExpandsSubstituteRows(t *testing.T) {
 	up := cfgManager.GetConfig().Upstream[0]
 	resolutions := router.resolveChannelModels(profile, &up, cfgManager.GetConfig().UpstreamModelCapabilities)
 
-	if len(resolutions) != 1 {
-		t.Fatalf("否决后展开行数 = %d, want 1（仅替代模型）: %+v", len(resolutions), resolutions)
-	}
-	res := resolutions[0]
-	if res.ActualModel != "claude-sonnet-5" {
-		t.Errorf("替代行 ActualModel = %q, want claude-sonnet-5", res.ActualModel)
-	}
-	if res.MappingSource != "auto_resolve" || !strings.HasPrefix(res.MappingReason, "exact_vetoed:") {
-		t.Errorf("替代行 MappingSource/Reason = %q/%q, want auto_resolve + exact_vetoed: 前缀",
-			res.MappingSource, res.MappingReason)
+	if len(resolutions) != 0 {
+		t.Fatalf("binding 否决后不应有替代候选: %+v", resolutions)
 	}
 }
 
-// 精确模型画像命中且 binding 健康 → 维持精确短路（回归保护）。
+// 精确模型画像命中且 binding 健康 → 维持精确短路。
 func TestExactHitHealthyBindingKeepsShortCircuit(t *testing.T) {
 	cfg, modelStore := vetoTestConfig()
 	upsertProfiles(t, modelStore, vetoExactProfile(), vetoSubstituteProfile())
@@ -126,8 +115,8 @@ func TestExactHitHealthyBindingKeepsShortCircuit(t *testing.T) {
 	}
 }
 
-// 非自适应协议（chat，exact_only）即使被否决也不展开，维持精确短路。
-func TestExactVetoNonAdaptiveIntentNoExpansion(t *testing.T) {
+// chat 的运行时否决也不能触发替代。
+func TestExactVetoChatDoesNotSubstitute(t *testing.T) {
 	cfg, modelStore := vetoTestConfig()
 	exact := vetoExactProfile()
 	exact.ChannelKind = "chat"
@@ -148,12 +137,12 @@ func TestExactVetoNonAdaptiveIntentNoExpansion(t *testing.T) {
 	up := cfgManager.GetConfig().Upstream[0]
 	resolutions := router.resolveChannelModels(&profile, &up, cfgManager.GetConfig().UpstreamModelCapabilities)
 
-	if len(resolutions) != 1 || resolutions[0].ActualModel != "claude-opus-4-8" {
+	if len(resolutions) != 0 {
 		t.Fatalf("非自适应意图被否决时不应展开, got %+v", resolutions)
 	}
 }
 
-// 模型熔断探针全部熔断 → keypool 候选为空 → 同样否决精确模型并展开替代行。
+// 模型熔断探针全部熔断 → keypool 候选为空 → 否决精确模型且不展开替代行。
 func TestExactVetoViaModelCircuitProbe(t *testing.T) {
 	cfg, modelStore := vetoTestConfig()
 	upsertProfiles(t, modelStore, vetoExactProfile(), vetoSubstituteProfile())
@@ -164,18 +153,18 @@ func TestExactVetoViaModelCircuitProbe(t *testing.T) {
 	defer cleanup()
 	router := NewSmartRouter(profileStore, nil, nil, cfgManager)
 	router.SetModelResolver(NewModelResolver(modelStore, cfgManager))
-	router.SetModelCircuitProbe(func(channelKind, channelUID, apiKey, model string) bool { return true })
+	router.SetModelCircuitProbe(func(channelKind, channelUID, apiKey, model string) bool { return model == "claude-opus-4-8" })
 
 	profile := vetoRequestProfile("claude-opus-4-8")
 	up := cfgManager.GetConfig().Upstream[0]
 	resolutions := router.resolveChannelModels(profile, &up, cfgManager.GetConfig().UpstreamModelCapabilities)
 
-	if len(resolutions) != 1 || resolutions[0].ActualModel != "claude-sonnet-5" {
-		t.Fatalf("熔断否决后展开 = %+v, want 仅 claude-sonnet-5", resolutions)
+	if len(resolutions) != 0 {
+		t.Fatalf("熔断否决后展开 = %+v, want 无替代候选", resolutions)
 	}
 }
 
-// 单数版 resolveChannelModel：精确命中 + 被否决 → 映射到最佳非精确候选。
+// 单数版 resolveChannelModel：仅计算授权模型，不把运行时否决解释为映射授权。
 func TestResolveChannelModelSingularExactVeto(t *testing.T) {
 	cfg, modelStore := vetoTestConfig()
 	upsertProfiles(t, modelStore, vetoExactProfile(), vetoSubstituteProfile())
@@ -191,14 +180,8 @@ func TestResolveChannelModelSingularExactVeto(t *testing.T) {
 	up := cfgManager.GetConfig().Upstream[0]
 	resolution := router.resolveChannelModel(profile, &up, cfgManager.GetConfig().UpstreamModelCapabilities)
 
-	if !resolution.Supported {
-		t.Fatalf("单数版否决后仍应 supported: %+v", resolution)
-	}
-	if resolution.ActualModel != "claude-sonnet-5" || resolution.MappedModel != "claude-sonnet-5" {
-		t.Errorf("单数版否决映射 = %+v, want ActualModel/MappedModel=claude-sonnet-5", resolution)
-	}
-	if !strings.HasPrefix(resolution.MappingReason, "exact_vetoed:") {
-		t.Errorf("单数版 MappingReason = %q, want exact_vetoed: 前缀", resolution.MappingReason)
+	if !resolution.Supported || resolution.ActualModel != profile.Model || resolution.MappedModel != "" {
+		t.Fatalf("单数版只应返回原模型身份: %+v", resolution)
 	}
 }
 

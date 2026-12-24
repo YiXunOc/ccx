@@ -30,12 +30,13 @@ type tryUpstreamHarness struct {
 func newCrossModelHarness(t *testing.T, serverURL string) *tryUpstreamHarness {
 	t.Helper()
 	cfgManager, channelScheduler, messagesMetrics, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name:        "gpt-chat",
-		ChannelUID:  "ch_gpt_chat",
-		BaseURL:     serverURL,
-		APIKeys:     []string{"sk-gpt"},
-		Status:      "active",
-		ServiceType: "openai",
+		Name:         "gpt-chat",
+		ChannelUID:   "ch_gpt_chat",
+		BaseURL:      serverURL,
+		APIKeys:      []string{"sk-gpt"},
+		Status:       "active",
+		ServiceType:  "openai",
+		ModelMapping: map[string]string{"gpt-5.6-sol": "gpt-5.6-openai"},
 	})
 	cfg := cfgManager.GetConfig()
 	return &tryUpstreamHarness{
@@ -87,13 +88,21 @@ func (h *tryUpstreamHarness) run(t *testing.T, requestBody []byte, extraOpts ...
 			_ = resp.Body.Close()
 			return nil, nil
 		},
-		"gpt-5.6-sol",
+		extractTestRequestModel(requestBody),
 		"",
 		0,
 		h.channelScheduler.GetChannelLogStoreForRoute(h.executionRoute),
 		opts...,
 	)
 	return handled, failoverErr, lastErr, w
+}
+
+func extractTestRequestModel(body []byte) string {
+	var request struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &request)
+	return request.Model
 }
 
 // openCircuitOn 快通道阈值（5 分钟内 2 次失败）触发指定模型的熔断 open。
@@ -118,7 +127,7 @@ func TestOverflowRedirectKeepsSelectedModelAgainstEndpointPolicy(t *testing.T) {
 	}))
 	defer server.Close()
 	cm, sch, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{
-		Name: "overflow", ChannelUID: "ch_overflow", Status: "active", ServiceType: "openai", BaseURL: server.URL, APIKeys: []string{"test"},
+		Name: "overflow", ChannelUID: "ch_overflow", Status: "active", ServiceType: "openai", BaseURL: server.URL, APIKeys: []string{"test"}, ModelMapping: map[string]string{"original": "selected-big"},
 	})
 	defer cleanup()
 	up := &cm.GetConfig().Upstream[0]
@@ -165,7 +174,7 @@ func TestOverflowRedirectPreservesEndpointFilteringAndKeyOrder(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer second.Close()
-	cm, sch, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "overflow", ChannelUID: "ch_overflow", Status: "active", ServiceType: "openai", BaseURL: first.URL, BaseURLs: []string{first.URL, second.URL}, APIKeys: []string{"test"}})
+	cm, sch, mm, cleanup := newTestFailoverDependencies(t, config.UpstreamConfig{Name: "overflow", ChannelUID: "ch_overflow", Status: "active", ServiceType: "openai", BaseURL: first.URL, BaseURLs: []string{first.URL, second.URL}, APIKeys: []string{"test"}, ModelMapping: map[string]string{"original": "selected-big"}})
 	defer cleanup()
 	up := &cm.GetConfig().Upstream[0]
 	policy := &autopilot.EndpointAttemptPolicy{
@@ -294,6 +303,7 @@ func TestTryUpstreamOverflowRedirectResponsesCrossModel(t *testing.T) {
 	defer h.cleanup()
 	// 密文剥离仅在 responses 执行路由上发生（跨协议组合本就走转换器）。
 	h.executionRoute = scheduler.ChannelRouteRef{Kind: string(scheduler.ChannelKindResponses), Index: 0, ChannelUID: "ch_gpt_chat"}
+	h.upstream.ModelMapping = map[string]string{"gpt-5.6-sol": "gpt-5.6-big"}
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

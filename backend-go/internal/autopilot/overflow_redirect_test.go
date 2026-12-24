@@ -221,23 +221,16 @@ func TestOverflowRedirectCandidatesProtocolProfileMismatch(t *testing.T) {
 		return mgr
 	}
 
-	// 渠道同时注册在 chat 池：chat 画像经 chat 路由成为跨协议候选
+	const original = "Chat-Only-Model"
+	// 同一个原模型可跨协议执行，但必须有该物理协议的画像。
 	mgr := newManagerWith(t, true)
-	candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, "gpt-5.6-sol", 600_000)
-	if len(candidates) != 1 || candidates[0].Route.Kind != "chat" || candidates[0].ActualModel != "chat-only-model" {
-		t.Fatalf("candidates = %+v, want chat 路由的 chat-only-model", candidates)
+	candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, original, 600_000)
+	if len(candidates) != 1 || candidates[0].Route.Kind != "chat" || candidates[0].ActualModel != original {
+		t.Fatalf("candidates = %+v, want chat 路由保留原模型 %q", candidates, original)
 	}
-
-	// 渠道仅在 responses 池注册：chat 画像不得作为 responses 路由的候选（协议错配）
 	mgr = newManagerWith(t, false)
-	if candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, "gpt-5.6-sol", 600_000); len(candidates) != 0 {
-		t.Fatalf("协议错配的画像不应成为候选, got %+v", candidates)
-	}
-
-	// 同名模型排除：请求模型 == 画像模型时跳过（即便协议不同）
-	mgr = newManagerWith(t, true)
-	if candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, "chat-only-model", 600_000); len(candidates) != 0 {
-		t.Fatalf("同名模型不应成为重定向目标, got %+v", candidates)
+	if got := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, original, 600_000); len(got) != 0 {
+		t.Fatalf("协议错配的画像不应成为候选, got %+v", got)
 	}
 }
 
@@ -277,29 +270,20 @@ func TestOverflowRedirectCandidatesDeterministicOrder(t *testing.T) {
 	for _, uid := range []string{"ch_a", "ch_b", "ch_c", "ch_d", "ch_e"} {
 		if err := mgr.modelProfileStore.Upsert(&ModelProfile{
 			ChannelUID: uid, ChannelID: 0, ChannelKind: "responses", ServiceType: "responses", MetricsKey: "mk",
-			ModelID: "model-" + uid, ContextTokens: 900_000, QualityTier: QualityTierHigh, ProbeSuccess: true, UpdatedAt: now,
+			ModelID: "gpt-5.6-sol", ContextTokens: 900_000, QualityTier: QualityTierHigh, ProbeSuccess: true, UpdatedAt: now,
 		}); err != nil {
 			t.Fatalf("seed %s: %v", uid, err)
 		}
 	}
 
-	var first []scheduler.ChannelInfo
 	for run := 0; run < 10; run++ {
 		candidates := mgr.OverflowRedirectCandidates(context.Background(), scheduler.ChannelKindResponses, "gpt-5.6-sol", 600_000)
 		if len(candidates) != 5 {
 			t.Fatalf("run %d: candidates = %d, want all 5 ranked routes", run, len(candidates))
 		}
-		if candidates[4].Route.ChannelUID != "ch_e" {
-			t.Fatalf("run %d: fifth route lost behind ranking: %+v", run, candidates)
-		}
-		if run == 0 {
-			first = candidates
-			continue
-		}
-		for i := range candidates {
-			if candidates[i].Route.ChannelUID != first[i].Route.ChannelUID {
-				t.Fatalf("run %d: 候选顺序不稳定: [%d]=%s, want %s（首轮顺序 %+v）",
-					run, i, candidates[i].Route.ChannelUID, first[i].Route.ChannelUID, first)
+		for i, want := range []string{"ch_a", "ch_b", "ch_c", "ch_d", "ch_e"} {
+			if candidates[i].Route.ChannelUID != want || candidates[i].ActualModel != "gpt-5.6-sol" {
+				t.Fatalf("run %d: [%d] = %+v, want %s with original model", run, i, candidates[i], want)
 			}
 		}
 	}

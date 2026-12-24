@@ -579,91 +579,37 @@ func TryUpstreamWithAllKeys(
 		}
 	}()
 
-	// 协议联邦：调度器已按 sibling 执行协议解析出真实模型，先落到请求体，
-	// 后续的能力判断、参数约束与 provider 请求构造都以该模型为准。
-	// originalModel 固定为改写前的请求模型：溢出重定向的后处理（密文剥离、
-	// 回显头）以"发生了跨模型改写"为触发条件，改写后 model 已等于
-	// executionModel，直接比较会恒假。
+	// Keep the ingress identity separate from this physical route's single-hop mapping.
 	originalModel := model
-	// The source is always the original ingress model, even when federation
-	// has already selected the mapped physical execution model.
-	if tryOpts.executionModel != "" && tryOpts.executionModel != model && upstream.ManualModel(model) == "" {
-		// Gemini selects the model in its URL path, not in a request-body model
-		// field. Its handler passes ExecutionModel to the URL builder separately.
-		if kind != scheduler.ChannelKindGemini {
-			rewritten, rewriteErr := sjson.SetBytes(requestBody, "model", tryOpts.executionModel)
-			if rewriteErr != nil {
-				RequestLogf(c, "[%s-Federation] 请求体模型改写失败: %v", apiType, rewriteErr)
-				return false, "", 0, nil, nil, fmt.Errorf("execution model rewrite failed: %w", rewriteErr)
-			}
-			requestBody = rewritten
-		}
-		// 跨模型改写后，客户端按原模型窗口注入的上下文预算提醒必然失真，
-		// 按请求协议剥离（统一语义见 providers/client_budget_reminders.go）。
-		// 转换路径后续会再剔一次，幂等无害；此处兜住直通执行协议的缺口。
+	manualTarget := upstream.ManualModel(originalModel)
+	redirectedModel := manualAttemptModel(upstream, originalModel)
+	if manualTarget == "" && tryOpts.executionModel != "" && tryOpts.executionModel != redirectedModel {
+		return false, "", 0, nil, nil, fmt.Errorf("%w: selection model %q differs from requested model %q", ErrRequestModelMismatch, tryOpts.executionModel, originalModel)
+	}
+	if manualTarget != "" {
+		RequestLogf(c, "[%s-ManualModel] channel=%s model %q -> %q", apiType, upstream.ChannelUID, originalModel, manualTarget)
+	}
+	parentRequest := c.Request
+	c.Request = c.Request.WithContext(ContextWithRequestModelConstraint(c.Request.Context(), redirectedModel))
+	defer func() { c.Request = parentRequest }()
+	if redirectedModel != originalModel {
 		switch kind {
 		case scheduler.ChannelKindMessages:
-			if stripped := providers.StripCCBudgetRemindersFromBody(requestBody); string(stripped) != string(requestBody) {
-				requestBody = stripped
-				RestoreRequestBody(c, requestBody)
-				c.Set("requestBodyBytes", requestBody)
-			}
+			requestBody = providers.StripCCBudgetRemindersFromBody(requestBody)
 		case scheduler.ChannelKindResponses:
-			if stripped := providers.StripCodexBudgetRemindersFromResponsesBody(requestBody); string(stripped) != string(requestBody) {
-				requestBody = stripped
-				RestoreRequestBody(c, requestBody)
-				c.Set("requestBodyBytes", requestBody)
-			}
+			requestBody = providers.StripCodexBudgetRemindersFromResponsesBody(requestBody)
 		}
-		RequestLogf(c, "[%s-Federation] 请求协议 %s 走执行协议 %s，模型改写: %s -> %s",
-			apiType, kind, executionKind, originalModel, tryOpts.executionModel)
-		model = tryOpts.executionModel
 	}
-
-	// 溢出跨协议/跨模型重定向（调度器注入的 OverflowRedirect 候选）：
-	// 执行模型已在联邦改写中落到请求体，这里补剥离与回显。responses 直连下
-	// 跨模型无法解密历史加密推理，剥离 encrypted_content 保留 summary
-	//（与 chat 转换器口径对齐）；跨协议组合本来就要走转换器，无需剥离。
-	if tryOpts.overflowRedirect && tryOpts.executionModel != "" && tryOpts.executionModel != originalModel {
+	if tryOpts.overflowRedirect && redirectedModel != originalModel {
 		if executionKind == scheduler.ChannelKindResponses {
-			if stripped := stripResponsesEncryptedContent(requestBody); string(stripped) != string(requestBody) {
-				requestBody = stripped
-				RestoreRequestBody(c, requestBody)
-				c.Set("requestBodyBytes", requestBody)
-			}
+			requestBody = stripResponsesEncryptedContent(requestBody)
 		}
-		c.Header("X-CCX-Model-Redirect", originalModel+" -> "+tryOpts.executionModel)
-		RequestLogf(c, "[%s-Overflow] 上下文溢出重定向生效: %s -> %s（执行协议 %s）",
-			apiType, originalModel, tryOpts.executionModel, executionKind)
+		c.Header("X-CCX-Model-Redirect", originalModel+" -> "+redirectedModel)
 	}
-
-	// 渠道-模型熔断的模型键绑定改写后的执行模型：跨模型执行（联邦 sibling/
-	// 溢出重定向）时失败记账按执行模型写入（下方 recordModelCircuitFailure
-	// 传的 model 已是改写后值），读侧闭包若固定原始模型会错放或错杀具体 Key。
-	// 普通请求 model 未被改写，行为与固定原始模型一致。
-	// Per-key circuit and persistent restrictions must be evaluated against the
-	// model we actually send, not the client's alias.
-	circuitModel := model
-	if target := upstream.ManualModel(originalModel); target != "" {
-		circuitModel = target
-	}
+	circuitModel := redirectedModel
 	modelCircuit := modelCircuitChecker(metricsManager, circuitModel)
-
-	// 五元组调度 pin 的明文 key：身份反查一次（key 已被移除/轮换时为空 = 不锁定）。
 	pinnedAPIKey := autopilot.ResolvePinnedAPIKey(upstream, tryOpts.executionKeyIdentity)
-
-	// 请求模型直接进入尝试流程。endpoint 级自动映射会在选定 Key 后再覆盖本次尝试的模型：
-	// 显式 ModelMapping 已退役，模型承接与映射由 autopilot ModelResolver 画像映射
-	// 在选模阶段统一决策。
-	redirectedModel := model
-	if target := upstream.ManualModel(originalModel); target != "" {
-		redirectedModel = manualAttemptModel(upstream, originalModel)
-		RequestLogf(c, "[%s-ManualModel] channel=%s model %q -> %q", apiType, upstream.ChannelUID, originalModel, target)
-	}
-	capabilityRequestModel := model
-	if target := upstream.ManualModel(originalModel); target != "" {
-		capabilityRequestModel = target
-	}
+	capabilityRequestModel := redirectedModel
 
 	// 历史图片轮次限制：替换历史图片为占位符，避免不必要的 vision 回退
 	if kind != scheduler.ChannelKindImages {
@@ -694,25 +640,18 @@ func TryUpstreamWithAllKeys(
 					log.Printf("[Autopilot-EndpointPolicy] endpointPolicyProviderHook panic: %v", r)
 				}
 			}()
-			endpointPolicy = endpointPolicyProviderHook(c, model, upstream)
+			endpointPolicy = endpointPolicyProviderHook(c, redirectedModel, upstream)
 		}()
 	}
-	if upstream.ManualModel(originalModel) != "" {
-		endpointPolicy = nil // manual target takes precedence over automatic model/endpoint choices
-	} else if tryOpts.overflowRedirect && endpointPolicy != nil {
-		// Preserve endpoint/Key filtering and ordering; only the per-Key model
-		// override is unsafe after overflow selected a capacity-checked model.
+	if manualTarget != "" && endpointPolicy != nil {
+		// Lock the model while retaining endpoint admission and ordering.
 		lockedPolicy := *endpointPolicy
 		lockedPolicy.ResolvedTargetForBinding = nil
 		lockedPolicy.ResolvedTargetByEndpointUID = nil
 		lockedPolicy.ResolvedModelByEndpointUID = nil
 		endpointPolicy = &lockedPolicy
 	}
-	// The auto target is per binding and unresolved until after selecting a key.
-	// Do not reject an ingress alias here; the final physical model is gated below.
-	if endpointPolicy != nil && (endpointPolicy.ResolvedTargetForBinding != nil || endpointPolicy.ResolvedTargetByEndpointUID != nil || endpointPolicy.ResolvedModelByEndpointUID != nil) {
-		modelCircuit = modelCircuitChecker(metricsManager, "")
-	}
+
 	urlResults = applyPolicyToURLs(endpointPolicy, urlResults, apiType, c)
 	trial := softTrialFromContext(c.Request.Context())
 
@@ -882,6 +821,12 @@ func TryUpstreamWithAllKeys(
 						mappingFailReason = ""
 					}
 				}
+				if target != nil && target.Model != "" && target.Model != redirectedModel {
+					lastError = fmt.Errorf("%w: endpoint model %q differs from allowed model %q", ErrRequestModelMismatch, target.Model, redirectedModel)
+					failedKeys[apiKey] = true
+					RequestLogf(c, "[%s-ModelContract] 拒绝端点模型覆盖: %v", apiType, lastError)
+					continue
+				}
 				if target != nil && target.Model != "" {
 					// override 目标可能来自 policy 构建期预解析缓存，未经过本次请求
 					// 的模型过滤；只有同一路由×模型明确工具调用负向实测时才拒绝。
@@ -916,7 +861,6 @@ func TryUpstreamWithAllKeys(
 					if rewritten, rewriteOk := atomicModelRewrite(attemptBody, target); rewriteOk {
 						attemptBody = rewritten
 						attemptModel = target.Model
-						appliedMappedModel = target.Model
 						resolvedAttemptTarget = target
 						RestoreRequestBody(c, attemptBody)
 						c.Set("requestBodyBytes", attemptBody)
@@ -946,13 +890,17 @@ func TryUpstreamWithAllKeys(
 				}
 			}
 
+			if resolvedAttemptTarget == nil && tryOpts.executionEffort != "" {
+				resolvedAttemptTarget = &autopilot.ResolvedRouteTarget{Model: redirectedModel, Effort: autopilot.EffortLevel(tryOpts.executionEffort), EffortDecided: true}
+			}
 			// 工具能力负面实测必须与本次真正发送的 key、协议、模型完全匹配。
-			// 映射目标被拒后可能回退原始模型；仅在回退模型也被实测拒绝时跳过 key。
+			// 已配置目标不可用时跳过当前 Key，保持本次模型约束。
 			if BodyHasTools(attemptBody) {
 				if cache := config.SharedChannelCompatCache(); cache != nil {
 					routeIdentity := config.ToolRouteIdentity(upstream, string(executionKind))
 					keyHash := autopilot.KeyHashFromAPIKey(apiKey)
 					if state, ok := cache.Trait(routeIdentity, keyHash, attemptModel, config.TraitNoToolCallSupport); ok && state.Enabled {
+						c.Set("mappingFailReason", "tool_call_unsupported")
 						failedKeys[apiKey] = true
 						logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "tool_call_capability", "measured_unsupported")
 						continue
@@ -1180,13 +1128,21 @@ func TryUpstreamWithAllKeys(
 				*req = *observability.WithConvertedBytes(req, compatResult.Body)
 				RequestLogf(c, "[%s-MessagesCompat] 应用 thinking 适配: model=%s reason=%s", apiType, compatModel, compatResult.Reason)
 			}
+			req = WithRequestModelConstraint(req, redirectedModel)
+			if err := ValidateRequestModelConstraint(req); err != nil {
+				if req.Body != nil { _ = req.Body.Close() }
+				lastError = err
+				failedKeys[apiKey] = true
+				RequestLogf(c, "[%s-ModelContract] 拒绝出站模型: %v", apiType, err)
+				continue
+			}
 			originalReasoningEffort := extractReasoningEffortForLog(requestBody)
 			actualAttemptModel, actualReasoningEffort := extractActualRequestLogDetails(req)
 			if trial != nil && !trial.matches(upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort) {
 				return false, "", 0, nil, nil, nil
 			}
 			if actualAttemptModel == "" {
-				actualAttemptModel = attemptModel
+				actualAttemptModel = redirectedModel
 			}
 			c.Set(autopilotActualModelKey, actualAttemptModel)
 			c.Set(autopilotActualEffortKey, actualReasoningEffort)
@@ -1216,8 +1172,8 @@ func TryUpstreamWithAllKeys(
 			}
 
 			actualOriginalModel := ""
-			if actualAttemptModel != model {
-				actualOriginalModel = model
+			if actualAttemptModel != originalModel {
+				actualOriginalModel = originalModel
 			}
 
 			// 本次真实出站前按执行模型获取恢复名额；候选查询仅只读，
@@ -1459,8 +1415,29 @@ func TryUpstreamWithAllKeys(
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
-				finishPayloadAttempt(c, payloadObserver, err, 0, payloadWriteBefore)
 				lastError = err
+				if errors.Is(err, ErrRequestModelMismatch) {
+					status := 0
+					if resp != nil {
+						status = resp.StatusCode
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+					}
+					finishPayloadAttempt(c, payloadObserver, err, status, payloadWriteBefore)
+					releaseModelAttempt()
+					releaseKeyLease()
+					if status == 0 {
+						metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
+					} else {
+						metricsManager.RecordRequestFinalizeFailureWithClass(currentBaseURL, apiKey, metricsServiceType, requestID, metrics.FailureClassNonRetryable)
+					}
+					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
+					CompleteLog(channelLogStore, metricsKey, logRequestID, status, false, err.Error(), isRetryAttempt)
+					recordAttemptCompleted(c, logRequestID, upstream.ChannelUID, "model_change_denied", status, time.Since(attemptStartedAt).Milliseconds())
+					return false, "", 0, nil, nil, err
+				}
+				finishPayloadAttempt(c, payloadObserver, err, 0, payloadWriteBefore)
 				// 竞速败出：被赢家取消（SendRequest 阶段），不计失败不 failover。
 				if isRacingSuperseded(c, err) {
 					metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
@@ -2002,7 +1979,7 @@ func TryUpstreamWithAllKeys(
 			// 每次 attempt 覆盖/清除，防止映射失败的 attempt failover 后残留旧值。
 			// 竞速场景分支响应头经分支 writer 隔离（racingBranchWriter），无并发写
 			// 竞争；claim 败者的头随 Discard 丢弃，不会并入真实客户端 writer。
-			writeEchoMappingHeaders(c, cfgManager, appliedMappedModel, actualAttemptModel, model)
+			writeEchoMappingHeaders(c, cfgManager, appliedMappedModel, actualAttemptModel, originalModel)
 			// 当前分支的只读结构化流观测身份；每次 attempt 重设，避免 failover 串号。
 			c.Set("ccx.stream_observation_attempt", logRequestID)
 			c.Set("ccx.stream_observation_channel", upstream.ChannelUID)

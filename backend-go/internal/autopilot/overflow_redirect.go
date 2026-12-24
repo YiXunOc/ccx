@@ -8,24 +8,8 @@ import (
 	"github.com/BenedictKing/ccx/internal/scheduler"
 )
 
-// 溢出跨协议重定向（逃生阀兜底层，完全跨协议版）。
-//
-// 触发条件：请求输入超过请求协议内所有候选的已知窗口（含试探档），选路以
-// ContextCapacityError 失败。调度器在容量错误分支询问本 provider，我们把
-// 其他协议渠道上能承载该输入的模型作为候选注入（ChannelInfo 带 Route 与
-// ActualModel），后续可用性/评分/优先级遍历与发送层协议转换全部复用既有机制
-// （联邦 sibling 同款路径），实现 responses↔chat↔messages↔gemini 全池逃生。
-//
-// 选型口径（用户拍板"全池按质量档自动选"）：四类协议渠道池内枚举全部画像，
-// 按 有效窗口 ≥ 输入 + 探测成功 过滤，同协议优先（避免不必要的转换损耗），
-// 其后质量档降序。跨协议候选经发送层做协议转换，responses 直连的跨模型组合
-// 由发送层统一剥离历史 encrypted_content。
-
-// OverflowRedirectCandidates enumerates all ranked route/model candidates. The
-// scheduler applies execution-policy gates before choosing a physical route.
-
-// OverflowRedirectCandidates 返回可承载 inputTokens 的跨协议/跨模型重定向候选。
-// 返回空切片表示无合适替代（调用方沿用容量错误语义）。
+// OverflowRedirectCandidates 枚举可用于重试的物理路由，模型只允许原值或该渠道的手动目标。
+// 调度器负责下游可执行性和已失败路由校验；这里保留同协议优先以及质量排序。
 func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind scheduler.ChannelKind, requestModel string, inputTokens int) []scheduler.ChannelInfo {
 	if m == nil || m.modelProfileStore == nil || inputTokens <= 0 || requestModel == "" {
 		return nil
@@ -86,38 +70,25 @@ func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind sc
 		tier   QualityTier
 		native bool
 	}
-	// Candidate identity stays route + model: another model on the same route
-	// may survive execution-policy checks after a higher-ranked model fails.
-	type candidateKey struct {
-		route scheduler.ChannelRouteKey
-		model string
-	}
 	best := make([]redirectCandidate, 0)
-	seen := make(map[candidateKey]bool)
+	seen := make(map[scheduler.ChannelRouteKey]bool)
 	for _, pool := range pools {
+		if !pool.upstream.SupportsModel(requestModel) {
+			continue
+		}
+		target, _ := routingModelTarget(requestModel, &pool.upstream)
 		for _, p := range m.modelProfileStore.ListActiveByChannel(pool.upstream.ChannelUID) {
 			if !p.ProbeSuccess {
 				continue
 			}
-			// 同名模型刚被证明装不下，重定向到它没有意义
-			if p.ModelID == requestModel {
+			if normalizeRoutingModelID(p.ModelID) != normalizeRoutingModelID(target) || p.ChannelKind != string(pool.kind) {
 				continue
 			}
-			// 协议画像匹配：ListActiveByChannel 返回渠道下全部协议的画像，
-			// 执行路由按 pool.kind 构造，窗口按画像自身协议查询，两者必须一致，
-			// 否则会出现"以 chat 路由执行 responses 窗口口径"的错配候选。
-			if p.ChannelKind != string(pool.kind) {
-				continue
-			}
-			// 容量由真实上游请求判断；溢出重定向候选不使用本地窗口画像过滤。
 			route := scheduler.ChannelRouteRef{Kind: string(pool.kind), Index: pool.index, ChannelUID: pool.upstream.ChannelUID}
-			key := candidateKey{route: route.Key(), model: p.ModelID}
-			if seen[key] {
+			if seen[route.Key()] {
 				continue
 			}
-			// 全部检查通过后才写 seen：窗口不足等被拒的组合不得占用去重名额，
-			// 否则第一个窗口不足的渠道会把其他渠道的同名模型也挡在门外。
-			seen[key] = true
+			seen[route.Key()] = true
 			best = append(best, redirectCandidate{
 				info: scheduler.ChannelInfo{
 					Route:            route,
@@ -125,7 +96,7 @@ func (m *Manager) OverflowRedirectCandidates(ctx context.Context, requestKind sc
 					Name:             pool.upstream.Name,
 					Priority:         pool.index,
 					Status:           pool.upstream.Status,
-					ActualModel:      p.ModelID,
+					ActualModel:      target,
 					OverflowRedirect: true,
 				},
 				tier:   p.QualityTier,

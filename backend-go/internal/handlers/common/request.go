@@ -241,6 +241,13 @@ func SendRequest(req *http.Request, upstream *config.UpstreamConfig, envCfg *con
 
 // SendRequestWithLifecycleTrace 发送 HTTP 请求到上游，并可记录连接取得与首个响应字节时间。
 func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamConfig, envCfg *config.EnvConfig, isStream bool, apiType string, lifecycleTrace *RequestLifecycleTrace) (*http.Response, error) {
+	if err := ValidateRequestModelConstraint(req); err != nil {
+		// Match Client.Do's body ownership even when the guard prevents dispatch.
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
 	trial := softTrialFromContext(req.Context())
 	if trial != nil {
 		if !trial.sent || trial.transportUsed {
@@ -297,6 +304,22 @@ func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamC
 		trialClient := *client
 		trialClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		client = &trialClient
+	} else if _, bound := req.Context().Value(requestModelConstraintKey{}).(string); bound {
+		constrainedClient := *client
+		previousCheck := client.CheckRedirect
+		constrainedClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if err := ValidateRequestModelConstraint(next); err != nil {
+				return err
+			}
+			if previousCheck != nil {
+				return previousCheck(next, via)
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return nil
+		}
+		client = &constrainedClient
 	}
 	req = withLifecycleTrace(req, lifecycleTrace)
 	observability.FromContext(req.Context()).Request(req)
@@ -351,9 +374,17 @@ func logRequestDetails(req *http.Request, envCfg *config.EnvConfig, apiType stri
 			requestLogToFileFromRequest(req, "[%s-Request-Body] 实际请求体: [multipart/form-data omitted]", apiType)
 			return
 		}
-		bodyBytes, err := io.ReadAll(req.Body)
+		bodyReader := io.Reader(req.Body)
+		buffered, cached := req.Body.(*bufferedModelBody)
+		if cached {
+			clone := *buffered.Reader
+			bodyReader = &clone
+		}
+		bodyBytes, err := io.ReadAll(bodyReader)
 		if err == nil {
-			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			if !cached {
+				req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			}
 			requestLogToConsoleFromRequest(req, "[%s-Request-Body] 实际请求体:\n%s", apiType, MaskForLog(utils.FormatJSONBytesForLog(bodyBytes, consoleJSONTextLimit)))
 			requestLogToFileFromRequest(req, "[%s-Request-Body] 实际请求体:\n%s", apiType, MaskForLog(utils.FormatJSONBytesRaw(bodyBytes)))
 		}

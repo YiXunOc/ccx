@@ -14,7 +14,6 @@ import (
 	"github.com/BenedictKing/ccx/internal/converters"
 	"github.com/BenedictKing/ccx/internal/errutil"
 	"github.com/BenedictKing/ccx/internal/handlers/common"
-	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/providers"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/BenedictKing/ccx/internal/types"
@@ -269,10 +268,10 @@ type TaskTemplateStore interface {
 }
 
 func buildLocalCompactRequestBody(originalBody []byte, stream bool, sessionManager *session.SessionManager, upstream *config.UpstreamConfig, templateStore TaskTemplateStore) ([]byte, error) {
-	return buildLocalCompactRequestBodyWithLogTag(originalBody, stream, sessionManager, "", upstream, templateStore)
+	return buildLocalCompactRequestBodyWithLogTag(originalBody, stream, sessionManager, "", compactModelTarget(upstream, extractCompactRequestModel(originalBody), true), templateStore)
 }
 
-func buildLocalCompactRequestBodyWithLogTag(originalBody []byte, stream bool, sessionManager *session.SessionManager, logTag string, upstream *config.UpstreamConfig, templateStore TaskTemplateStore) ([]byte, error) {
+func buildLocalCompactRequestBodyWithLogTag(originalBody []byte, stream bool, sessionManager *session.SessionManager, logTag, targetModel string, templateStore TaskTemplateStore) ([]byte, error) {
 	var originalReq types.ResponsesRequest
 	if err := json.Unmarshal(originalBody, &originalReq); err != nil {
 		return nil, fmt.Errorf("解析 compact 请求失败: %w", err)
@@ -309,13 +308,6 @@ func buildLocalCompactRequestBodyWithLogTag(originalBody []byte, stream bool, se
 		maxTokens = originalReq.MaxTokens
 	}
 
-	// 选择 compact 模型
-	compactModel := originalReq.Model
-	if upstream != nil && upstream.CompactModel != "" {
-		compactModel = upstream.CompactModel
-		common.LogWithTag(logTag, "[Compact-Local] 使用配置的 compact_model: %s (原始: %s)", compactModel, originalReq.Model)
-	}
-
 	// 解析模板：优先使用用户配置的本地任务模板，未命中回退默认硬编码提示词。
 	// 零模板（templateStore == nil 或无匹配模板）时行为与改动前字节级一致。
 	instructions := localCompactSystemPrompt
@@ -329,7 +321,7 @@ func buildLocalCompactRequestBodyWithLogTag(originalBody []byte, stream bool, se
 	}
 
 	compactReq := map[string]interface{}{
-		"model":             compactModel,
+		"model":             targetModel,
 		"instructions":      instructions,
 		"input":             []interface{}{map[string]interface{}{"type": "message", "role": "user", "content": []interface{}{map[string]interface{}{"type": "input_text", "text": transcript}}}},
 		"stream":            stream,
@@ -365,12 +357,11 @@ func getTaskTemplateStoreFromContext(c *gin.Context) TaskTemplateStore {
 func tryLocalCompactWithKey(
 	c *gin.Context,
 	upstream *config.UpstreamConfig,
-	apiKey string,
+	apiKey, targetModel string,
 	bodyBytes []byte,
 	envCfg *config.EnvConfig,
-	cfgManager *config.ConfigManager,
 	sessionManager *session.SessionManager,
-	manager *metrics.MetricsManager,
+	route compactRoute,
 ) (bool, *compactError) {
 	// 解析原始请求判断 stream
 	var originalReq types.ResponsesRequest
@@ -379,17 +370,17 @@ func tryLocalCompactWithKey(
 	}
 
 	stream := originalReq.Stream
-	common.RequestLogf(c, "[Compact-Local] 使用本地 compact: serviceType=%s model=%s stream=%v", upstream.ServiceType, originalReq.Model, stream)
+	common.RequestLogf(c, "[Compact-Local] serviceType=%s originalModel=%s model=%s stream=%v", upstream.ServiceType, originalReq.Model, targetModel, stream)
 
 	// 构建本地 compact 请求体（注入用户配置的本地任务模板）
 	templateStore := getTaskTemplateStoreFromContext(c)
-	localBody, err := buildLocalCompactRequestBodyWithLogTag(bodyBytes, stream, sessionManager, common.RequestLogTag(c), upstream, templateStore)
+	localBody, err := buildLocalCompactRequestBodyWithLogTag(bodyBytes, stream, sessionManager, common.RequestLogTag(c), targetModel, templateStore)
 	if err != nil {
 		return false, &compactError{status: 400, body: []byte(fmt.Sprintf(`{"error":"%s"}`, err.Error())), shouldFailover: false, notSent: true, err: err}
 	}
 
 	// 通过 provider 转换并构建上游请求
-	// （CompactModel 走同一请求模型，渠道级 ModelMapping 已退役，无需临时副本防二次映射）
+	// 模型已按本次渠道解析，provider 只做协议转换。
 	provider := &providers.ResponsesProvider{SessionManager: sessionManager}
 	req, _, err := provider.ConvertBodyToProviderRequest(c, upstream, apiKey, localBody, "/v1/responses")
 	if err != nil {
@@ -398,7 +389,8 @@ func tryLocalCompactWithKey(
 	req = common.WithRequestLogContext(req, c)
 
 	// 发送请求
-	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, compactOutboundModel(req, upstream, originalReq.Model), manager, envCfg, stream)
+	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, targetModel, route, envCfg, stream)
+	common.SetCompactAttemptTelemetry(c, targetModel, denied == nil && (resp != nil || err != nil))
 	if finish != nil {
 		defer finish(false)
 	}
@@ -417,7 +409,7 @@ func tryLocalCompactWithKey(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(resp.Body)
 		respBody = utils.DecompressGzipIfNeeded(resp, respBody)
-		shouldFailover, _ := common.ShouldRetryWithNextKeyWithLogTag(resp.StatusCode, respBody, "Responses", common.RequestLogTag(c))
+		shouldFailover, _ := common.ShouldRetryWithNextKeyWithLogTag(resp.StatusCode, respBody, route.apiType, common.RequestLogTag(c))
 		return false, &compactError{status: resp.StatusCode, body: respBody, shouldFailover: shouldFailover}
 	}
 
