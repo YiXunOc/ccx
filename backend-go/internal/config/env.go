@@ -9,6 +9,9 @@ import (
 )
 
 type EnvConfig struct {
+	FailedRequestLog       bool // Persist failed proxy requests to a private JSONL file.
+	FailedRequestBodyLimit int  // Maximum captured request bytes.
+
 	Port                 int
 	BindHost             string
 	Env                  string
@@ -68,6 +71,9 @@ func NewEnvConfig() *EnvConfig {
 	}
 
 	return &EnvConfig{
+		FailedRequestLog:       getEnv("CCX_FAILED_REQUEST_LOG", "false") == "true",
+		FailedRequestBodyLimit: clampInt(getEnvAsInt("CCX_FAILED_REQUEST_BODY_MAX_MB", 8), 1, 32) << 20,
+
 		Port:                 getEnvAsInt("PORT", 3000),
 		BindHost:             strings.TrimSpace(getEnv("BIND_HOST", "")),
 		Env:                  env,

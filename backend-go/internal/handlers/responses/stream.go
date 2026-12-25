@@ -594,6 +594,7 @@ func handleStreamSuccess(
 
 	// 空响应：Header 未发送，可安全重试
 	if preflightEmpty {
+		common.SetFailedStreamDetail(c, preflightDiagnostic)
 		logResponsesStreamOutcome(c, "preflight", "terminal=empty", false, preflightEventCounts)
 		common.RequestLogf(c, "[Responses-EmptyResponse] 上游返回空响应 (缓冲行数: %d, 诊断: %s)，触发重试", len(bufferedLines), preflightDiagnostic)
 		stopScan() // 通知 scanner goroutine 退出
@@ -786,6 +787,14 @@ func handleStreamSuccess(
 				}
 			}
 			if !syntheticTerminal && !strings.HasPrefix(failureSummary, "terminal=none ") {
+				if common.HasFailedRequestLog(c) {
+					if upstreamErr, ok := detectResponsesStreamError(event, responsesStreamTerminalType(event)); ok {
+						common.SetFailedStreamTerminal(c, "upstream_stream_failed", common.NewUpstreamStreamFailure(responsesStreamTerminalType(event), upstreamErr.Type, upstreamErr.Code, upstreamErr.Message))
+					} else if responsesStreamTerminalType(event) == "response.incomplete" && !strings.Contains(failureSummary, "incompleteReason=max_output_tokens") {
+						common.SetFailedStreamTerminal(c, "stream_incomplete", nil)
+						common.SetFailedStreamDetail(c, failureSummary)
+					}
+				}
 				logResponsesStreamOutcome(c, "postcommit", failureSummary+" write="+writeOutcome, true, postCommitEventCounts)
 			}
 		}
@@ -1085,6 +1094,9 @@ streamEnd:
 			reason = "malformed_tool"
 		}
 		logResponsesStreamOutcome(c, "postcommit", "terminal=missing reason="+reason, true, postCommitEventCounts)
+		common.SetFailedStreamTerminal(c, "stream_incomplete", scanErr)
+		common.SetFailedStreamDetail(c, reason)
+		common.MarkDiagnosticSyntheticTerminal(c)
 		syntheticTerminal = true
 	}
 

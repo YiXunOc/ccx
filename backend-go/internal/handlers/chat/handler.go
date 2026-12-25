@@ -44,6 +44,7 @@ func Handler(
 		var reqMap map[string]interface{}
 		if len(bodyBytes) > 0 {
 			if err := json.Unmarshal(bodyBytes, &reqMap); err != nil {
+				common.MarkFailedRequestTerminal(c, "invalid_json", err)
 				c.JSON(400, gin.H{
 					"error": gin.H{
 						"message": fmt.Sprintf("Invalid request body: %v", err),

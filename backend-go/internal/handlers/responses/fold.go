@@ -139,7 +139,17 @@ func handleFoldedResponsesStreamSuccess(
 			}
 		}
 	}
-	openRound := func(body map[string]interface{}) (*http.Response, []byte, error) {
+	continuationRound := 1
+	openRound := func(body map[string]interface{}) (_ *http.Response, _ []byte, roundErr error) {
+		continuationRound++
+		if common.HasFailedRequestLog(c) {
+			defer func() {
+				if roundErr != nil {
+					common.SetFailedStreamDetail(c, fmt.Sprintf("fold continuation round %d", continuationRound))
+					common.SetFailedStreamTerminal(c, "stream_incomplete", roundErr)
+				}
+			}()
+		}
 		bodyBytes, err := utils.MarshalJSONNoEscape(body)
 		if err != nil {
 			return nil, nil, err

@@ -1130,7 +1130,9 @@ func TryUpstreamWithAllKeys(
 			}
 			req = WithRequestModelConstraint(req, redirectedModel)
 			if err := ValidateRequestModelConstraint(req); err != nil {
-				if req.Body != nil { _ = req.Body.Close() }
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
 				lastError = err
 				failedKeys[apiKey] = true
 				RequestLogf(c, "[%s-ModelContract] 拒绝出站模型: %v", apiType, err)
@@ -1412,6 +1414,7 @@ func TryUpstreamWithAllKeys(
 				trial.sent = true
 			}
 			attemptStartedAt = time.Now()
+			diagnosticAttempt := startFailedAttempt(c, captureCtx)
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
@@ -1425,6 +1428,7 @@ func TryUpstreamWithAllKeys(
 						}
 					}
 					finishPayloadAttempt(c, payloadObserver, err, status, payloadWriteBefore)
+					finishFailedAttempt(c, diagnosticAttempt, "upstream_model_mismatch", status, attemptStartedAt, err, nil, payloadObserver, apiKey)
 					releaseModelAttempt()
 					releaseKeyLease()
 					if status == 0 {
@@ -1446,6 +1450,9 @@ func TryUpstreamWithAllKeys(
 					CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, racing.ErrRacingSuperseded.Error(), isRetryAttempt)
 					RequestLogf(c, "[Racing] 分支败出（%s SendRequest 阶段，key=%s）", apiType, utils.MaskAPIKey(apiKey))
 					return false, "", 0, nil, nil, err
+				}
+				if !isClientSideError(err) {
+					finishFailedAttempt(c, diagnosticAttempt, failedAttemptKind(err, false), 0, attemptStartedAt, err, nil, payloadObserver, apiKey)
 				}
 				// 区分客户端取消和真实渠道故障（统一口径）
 				if isClientSideError(err) {
@@ -1530,6 +1537,9 @@ func TryUpstreamWithAllKeys(
 				finishPayloadAttempt(c, payloadObserver, payloadReadErr, resp.StatusCode, payloadWriteBefore)
 				_ = resp.Body.Close()
 				respBodyBytes = utils.DecompressGzipIfNeeded(resp, respBodyBytes)
+				if diagnosticAttempt.Sequence != 0 && !racingClaimedByOtherBranch(c) && c.Request.Context().Err() == nil {
+					finishFailedAttempt(c, diagnosticAttempt, "upstream_http_error", resp.StatusCode, attemptStartedAt, payloadReadErr, respBodyBytes, payloadObserver, apiKey)
+				}
 
 				// 全局无候选容量拒绝属于请求错误，不进入限流、Key/模型/渠道健康反馈。
 				// 客户端取消或竞速败出时仍结清本次出站，但不向已提交的 writer 写第二个响应。
@@ -1948,6 +1958,7 @@ func TryUpstreamWithAllKeys(
 				// 记账只会让反复发送此类请求的客户端把健康渠道打成熔断。
 				// 记录渠道日志
 				CompleteLog(channelLogStore, metricsKey, logRequestID, clientStatusCode, false, channelErrorInfo, isRetryAttempt)
+				MarkFailedRequestTerminal(c, "upstream_http_error", nil)
 				c.Data(clientStatusCode, "application/json", respBodyBytes)
 				return true, "", 0, nil, nil, nil
 			}
@@ -2065,6 +2076,14 @@ func TryUpstreamWithAllKeys(
 					channelScheduler.UpdateConversationStatus(kind, streamingUserID, "active")
 				}
 				lastError = err
+				diagnosticKind := failedAttemptKind(err, c.Writer.Written() && isStream)
+				if diagnosticAttempt.Sequence != 0 && !isClientSideError(err) && diagnosticKind != "output_limit" {
+					diagnosticErr := err
+					if diagnostic := getFailedStreamTerminal(c); diagnostic.cause != nil {
+						diagnosticErr = errors.Join(err, diagnostic.cause)
+					}
+					finishFailedAttempt(c, diagnosticAttempt, diagnosticKind, resp.StatusCode, attemptStartedAt, diagnosticErr, nil, payloadObserver, apiKey)
+				}
 				// 区分客户端错误和渠道故障；errors.As 匹配 rejected，防止未来
 				// provider 闭包包装后静默落入「真实渠道故障」分支被逐 Key 重放。
 				var rejected *UpstreamRequestRejectedError
@@ -2094,6 +2113,7 @@ func TryUpstreamWithAllKeys(
 					RequestLogf(c, "[%s-RequestRejected] 上游以流内错误拒绝请求 (Key: %s): %s", apiType, utils.MaskAPIKey(apiKey), rejected.Error())
 					// 预检阶段 SSE 头未写：先按客户端协议写出错误体再返回，兑现
 					// handled=true 的「已向客户端写回响应」契约，避免终态错误空 200。
+					MarkFailedRequestTerminal(c, "upstream_request_rejected", nil)
 					RespondUpstreamRequestRejected(c, apiType, rejected)
 					return true, "", 0, nil, usage, err
 				} else if errors.Is(err, ErrEmptyStreamResponse) || errors.Is(err, ErrUpstreamStreamFailure) || errors.Is(err, ErrStreamReadFailure) || errors.Is(err, ErrInvalidResponseBody) || errors.Is(err, ErrEmptyNonStreamResponse) || errors.Is(err, ErrStreamFirstContentTimeout) || errors.Is(err, ErrStreamStalled) {
@@ -2183,9 +2203,23 @@ func TryUpstreamWithAllKeys(
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
 					RequestLogf(c, "[%s-Key] 警告: 响应处理失败: %v", apiType, err)
 				}
+				if !isClientSideError(err) {
+					MarkFailedRequestTerminal(c, diagnosticKind, nil)
+				}
 				return true, "", 0, nil, usage, err
 			}
 
+			if diagnosticAttempt.Sequence != 0 && !racingClaimedByOtherBranch(c) && c.Request.Context().Err() == nil {
+				diagnostic := getFailedStreamTerminal(c)
+				if diagnostic.kind != "" {
+					finishFailedAttempt(c, diagnosticAttempt, diagnostic.kind, resp.StatusCode, attemptStartedAt, diagnostic.cause, nil, payloadObserver, apiKey)
+					if diagnostic.kind != "output_limit" {
+						MarkFailedRequestTerminal(c, diagnostic.kind, nil)
+					}
+				} else {
+					finishFailedAttempt(c, diagnosticAttempt, "success", resp.StatusCode, attemptStartedAt, nil, nil, nil, apiKey)
+				}
+			}
 			if markURLSuccess != nil {
 				markURLSuccess(currentBaseURL)
 			}

@@ -49,6 +49,7 @@ func Handler(
 		var geminiReq types.GeminiRequest
 		if len(bodyBytes) > 0 {
 			if err := json.Unmarshal(bodyBytes, &geminiReq); err != nil {
+				common.MarkFailedRequestTerminal(c, "invalid_json", err)
 				c.JSON(400, types.GeminiError{
 					Error: types.GeminiErrorDetail{
 						Code:    400,
@@ -749,6 +750,7 @@ func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, 
 
 // handleAllKeysFailed 处理所有 Key 失败的情况
 func handleAllKeysFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	common.MarkFailedRequestExhausted(c, failoverErr, lastError)
 	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Gemini") {
 		return
 	}

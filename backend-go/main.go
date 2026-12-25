@@ -454,6 +454,19 @@ func main() {
 		log.Fatalf("初始化日志系统失败: %v", err)
 	}
 
+	var failedRequestLog *logger.FailedRequestLog
+	if envCfg.FailedRequestLog {
+		if logger.IsLogDisabled(paths.LogDir) {
+			log.Print("[FailedRequestLog] disabled by LOG_DIR")
+		} else if strings.EqualFold(filepath.Clean(envCfg.LogFile), "failed-requests.jsonl") {
+			log.Print("[FailedRequestLog] disabled: destination is the ordinary log file")
+		} else if sink, err := logger.NewFailedRequestLog(paths.LogDir); err != nil {
+			log.Print("[FailedRequestLog] could not initialize private log file")
+		} else {
+			failedRequestLog = sink
+		}
+	}
+
 	cfgManager, err := config.NewConfigManager(paths.ConfigPath, paths.BackupDir)
 	if err != nil {
 		log.Fatalf("初始化配置管理器失败: %v", err)
@@ -1866,8 +1879,12 @@ func main() {
 		apiGroup.GET("/channels/provider-templates", handlers.GetProviderTemplates())
 	}
 
+	withFailedRequestLog := func(protocol string, next gin.HandlerFunc) gin.HandlerFunc {
+		return common.WithFailedRequestLog(failedRequestLog, envCfg.FailedRequestBodyLimit, protocol, next)
+	}
+
 	// 代理端点 - Messages API
-	messagesHandler := messages.Handler(envCfg, cfgManager, channelScheduler)
+	messagesHandler := withFailedRequestLog("messages", messages.Handler(envCfg, cfgManager, channelScheduler))
 	r.POST("/v1/messages", messagesHandler)
 	r.POST("/:routePrefix/v1/messages", messagesHandler)
 
@@ -1885,12 +1902,12 @@ func main() {
 	r.GET("/:routePrefix/v1/models/:model", modelsDetailHandler)
 
 	// 代理端点 - Responses API
-	responsesHandler := responses.Handler(envCfg, cfgManager, sessionManager, channelScheduler)
+	responsesHandler := withFailedRequestLog("responses", responses.Handler(envCfg, cfgManager, sessionManager, channelScheduler))
 	r.POST("/v1/responses", responsesHandler)
 	r.POST("/:routePrefix/v1/responses", responsesHandler)
 
 	// Responses WebSocket: 支持 Codex 原生 response.create over WebSocket。
-	responsesWebSocketHandler := responses.WebSocketHandler(envCfg, cfgManager, sessionManager, channelScheduler)
+	responsesWebSocketHandler := responses.WebSocketHandlerWithFailedRequestLog(envCfg, cfgManager, sessionManager, channelScheduler, failedRequestLog)
 	r.GET("/v1/responses", responsesWebSocketHandler)
 	r.GET("/:routePrefix/v1/responses", responsesWebSocketHandler)
 
@@ -1914,12 +1931,12 @@ func main() {
 	// 代理端点 - Gemini API (原生协议)
 	// 使用通配符捕获 model:action 格式，如 gemini-pro:generateContent
 	// 路径格式：/v1beta/models/{model}:generateContent (Gemini 原生格式)
-	geminiHandler := gemini.Handler(envCfg, cfgManager, channelScheduler)
+	geminiHandler := withFailedRequestLog("gemini", gemini.Handler(envCfg, cfgManager, channelScheduler))
 	r.POST("/v1beta/models/*modelAction", geminiHandler)
 	r.POST("/:routePrefix/v1beta/models/*modelAction", geminiHandler)
 
 	// 代理端点 - Chat Completions API (OpenAI 兼容)
-	chatHandler := chat.Handler(envCfg, cfgManager, channelScheduler)
+	chatHandler := withFailedRequestLog("chat", chat.Handler(envCfg, cfgManager, channelScheduler))
 	r.POST("/v1/chat/completions", chatHandler)
 	r.POST("/:routePrefix/v1/chat/completions", chatHandler)
 
@@ -2052,6 +2069,14 @@ func main() {
 			log.Printf("[Server-Shutdown] 警告: 服务器关闭时发生错误: %v", err)
 		} else {
 			log.Println("[Server-Shutdown] 服务器已安全关闭")
+		}
+
+		if failedRequestLog != nil {
+			logCtx, logCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := failedRequestLog.Close(logCtx); err != nil {
+				log.Print("[FailedRequestLog] shutdown drain timed out")
+			}
+			logCancel()
 		}
 
 		// 停止远程预置更新器（取消进行中的 HTTP 请求并等待 worker 退出）。

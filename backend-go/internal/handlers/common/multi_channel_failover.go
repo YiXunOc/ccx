@@ -383,6 +383,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	if lastFailoverError == nil && lastError == nil {
 		lastError = capacityError
 	}
+	MarkFailedRequestExhausted(c, lastFailoverError, lastError)
 	handleAllFailed(c, lastFailoverError, lastError)
 	if pendingOutcome != nil {
 		notifyRoutingOutcome(pendingOutcome.selection, buildRoutingOutcome(

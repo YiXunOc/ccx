@@ -110,11 +110,13 @@ func ReadRequestBody(c *gin.Context, maxBodySize int64) ([]byte, error) {
 	limitedReader := io.LimitReader(c.Request.Body, maxBodySize+1)
 	bodyBytes, err := io.ReadAll(limitedReader)
 	if err != nil {
+		captureFailedRequestBody(c, bodyBytes, "request_read_error", err)
 		c.JSON(400, gin.H{"error": "Failed to read request body"})
 		return nil, err
 	}
 
 	if int64(len(bodyBytes)) > maxBodySize {
+		captureFailedRequestBody(c, bodyBytes, "request_too_large", fmt.Errorf("request body exceeds %d bytes", maxBodySize))
 		_, _ =
 			// 排空剩余请求体，避免 keep-alive 连接污染
 			io.Copy(io.Discard, c.Request.Body)
@@ -125,17 +127,20 @@ func ReadRequestBody(c *gin.Context, maxBodySize int64) ([]byte, error) {
 	if encoding := c.Request.Header.Get("Content-Encoding"); encoding != "" {
 		decompressed, decompressErr := utils.DecompressBytesByEncoding(bodyBytes, encoding)
 		if decompressErr != nil {
+			captureFailedRequestBody(c, bodyBytes, "request_decompress_error", decompressErr)
 			c.JSON(400, gin.H{"error": fmt.Sprintf("Failed to decompress request body: %v", decompressErr)})
 			return nil, decompressErr
 		}
 		bodyBytes = decompressed
 		c.Request.Header.Del("Content-Encoding")
 		if int64(len(bodyBytes)) > maxBodySize {
+			captureFailedRequestBody(c, bodyBytes, "request_too_large", fmt.Errorf("decompressed request body exceeds %d bytes", maxBodySize))
 			c.JSON(413, gin.H{"error": fmt.Sprintf("Request body too large after decompression, maximum size is %d MB", maxBodySize/1024/1024)})
 			return nil, fmt.Errorf("request body too large after decompression")
 		}
 	}
 
+	captureFailedRequestBody(c, bodyBytes, "captured", nil)
 	// 恢复请求体供后续使用
 	c.Request = c.Request.WithContext(observability.WithClientBytes(c.Request.Context(), len(bodyBytes)))
 	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))

@@ -58,6 +58,7 @@ type Observer struct {
 	emit            func(Summary)
 	finished        bool
 	requestObserved bool
+	diagnosticsOnly bool
 }
 
 func NewObserver(mode string, ctx Context, emit func(Summary)) *Observer {
@@ -66,6 +67,14 @@ func NewObserver(mode string, ctx Context, emit func(Summary)) *Observer {
 	}
 	return &Observer{mode: mode, summary: NewSummary(ctx), emit: emit}
 }
+
+// NewDiagnosticObserver omits the optional request-body replay measurement.
+func NewDiagnosticObserver(ctx Context) *Observer {
+	return &Observer{summary: NewSummary(ctx), diagnosticsOnly: true}
+}
+
+func (o *Observer) DiagnosticsOnly() bool { return o != nil && o.diagnosticsOnly }
+
 func Bind(req *http.Request, o *Observer) *http.Request {
 	if req == nil {
 		return nil
@@ -89,7 +98,7 @@ func (o *Observer) Request(req *http.Request) {
 	}
 	o.requestObserved = true
 	o.mu.Unlock()
-	if req.GetBody != nil {
+	if !o.diagnosticsOnly && req.GetBody != nil {
 		r, err := req.GetBody()
 		if err != nil || r == nil {
 			replayError = "get_body_error"
@@ -266,6 +275,9 @@ func (o *Observer) DownstreamData(data string) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if _, seen := o.summary.DownstreamEventCounts[kind]; !seen && len(o.summary.DownstreamEventCounts) >= 64 {
+		kind = "other"
+	}
 	if o.summary.DownstreamEventCounts[kind] < 10000 {
 		o.summary.DownstreamEventCounts[kind]++
 	}

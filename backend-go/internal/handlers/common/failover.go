@@ -869,6 +869,7 @@ func handleMessagesCompatError(c *gin.Context, err error) bool {
 // lastError: 最后一个错误
 // apiType: API 类型（用于错误消息）
 func HandleAllChannelsFailed(c *gin.Context, lastFailoverError *FailoverError, lastError error, apiType string) {
+	MarkFailedRequestExhausted(c, lastFailoverError, lastError)
 	if strings.EqualFold(apiType, "Messages") && handleMessagesCompatError(c, lastError) {
 		return
 	}
@@ -937,6 +938,7 @@ func respondContextCapacityExceeded(c *gin.Context, capErr *scheduler.ContextCap
 
 // HandleAllKeysFailed 处理所有密钥都失败的情况（单渠道模式）
 func HandleAllKeysFailed(c *gin.Context, lastFailoverError *FailoverError, lastError error, apiType string) {
+	MarkFailedRequestExhausted(c, lastFailoverError, lastError)
 	if strings.EqualFold(apiType, "Messages") && handleMessagesCompatError(c, lastError) {
 		return
 	}

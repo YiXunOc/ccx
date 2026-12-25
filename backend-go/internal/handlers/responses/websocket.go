@@ -14,6 +14,8 @@ import (
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/errutil"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/middleware"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
@@ -41,7 +43,21 @@ func WebSocketHandler(
 	sessionManager *session.SessionManager,
 	channelScheduler *scheduler.ChannelScheduler,
 ) gin.HandlerFunc {
-	httpHandler := Handler(envCfg, cfgManager, sessionManager, channelScheduler)
+	return WebSocketHandlerWithFailedRequestLog(envCfg, cfgManager, sessionManager, channelScheduler, nil)
+}
+
+func WebSocketHandlerWithFailedRequestLog(
+	envCfg *config.EnvConfig,
+	cfgManager *config.ConfigManager,
+	sessionManager *session.SessionManager,
+	channelScheduler *scheduler.ChannelScheduler,
+	sink *logger.FailedRequestLog,
+) gin.HandlerFunc {
+	limit := 0
+	if sink != nil && envCfg != nil {
+		limit = envCfg.FailedRequestBodyLimit
+	}
+	httpHandler := common.WithFailedRequestLog(sink, limit, "responses", Handler(envCfg, cfgManager, sessionManager, channelScheduler))
 	bridgeRouter := gin.New()
 	bridgeRouter.POST("/v1/responses", httpHandler)
 	bridgeRouter.POST("/:routePrefix/v1/responses", httpHandler)
@@ -76,13 +92,14 @@ func WebSocketHandler(
 				return
 			}
 			if _, err := parseWebSocketResponseCreatePayload(payload); err != nil {
+				common.CaptureFailedWebSocketFrame(sink, limit, c, payload, http.StatusBadRequest, err)
 				_ = writeWebSocketError(conn, http.StatusBadRequest, "invalid_request", err.Error())
 				continue
 			}
 
 			// 下游保持 Codex 原生 responses_websockets 协议；上游统一走 HTTP/SSE bridge，
 			// 这样原生 Responses 渠道也能复用 518n-2 continuation folding。
-			serveResponsesWebSocketBridgeLoop(c, conn, bridgeRouter, payload)
+			serveResponsesWebSocketBridgeLoop(c, conn, bridgeRouter, payload, sink, limit)
 			return
 		}
 	})
@@ -155,6 +172,8 @@ func serveResponsesWebSocketBridgeLoop(
 	conn *websocket.Conn,
 	bridgeRouter http.Handler,
 	firstPayload []byte,
+	sink *logger.FailedRequestLog,
+	limit int,
 ) {
 	payload := firstPayload
 	for {
@@ -173,9 +192,11 @@ func serveResponsesWebSocketBridgeLoop(
 			payload = nextPayload
 		}
 
+		original := payload
 		requestBody, warmup, err := normalizeWebSocketResponseCreatePayload(payload)
 		payload = nil
 		if err != nil {
+			common.CaptureFailedWebSocketFrame(sink, limit, c, original, http.StatusBadRequest, err)
 			_ = writeWebSocketError(conn, http.StatusBadRequest, "invalid_request", err.Error())
 			continue
 		}
@@ -186,7 +207,10 @@ func serveResponsesWebSocketBridgeLoop(
 			continue
 		}
 
-		if err := serveResponseCreateOverWebSocket(c, conn, bridgeRouter, requestBody); err != nil {
+		if sink == nil {
+			original = nil
+		}
+		if err := serveResponseCreateOverWebSocket(c, conn, bridgeRouter, requestBody, original); err != nil {
 			if isWebSocketClosed(err) {
 				return
 			}
@@ -199,10 +223,14 @@ func serveResponseCreateOverWebSocket(
 	parent *gin.Context,
 	conn *websocket.Conn,
 	httpHandler http.Handler,
-	requestBody []byte,
+	requestBody, originalFrame []byte,
 ) error {
+	ctx := parent.Request.Context()
+	if originalFrame != nil {
+		ctx = common.WithFailedWebSocketBody(ctx, originalFrame)
+	}
 	req, err := http.NewRequestWithContext(
-		parent.Request.Context(),
+		ctx,
 		http.MethodPost,
 		parent.Request.URL.RequestURI(),
 		bytes.NewReader(requestBody),

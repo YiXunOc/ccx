@@ -833,6 +833,7 @@ func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, 
 
 // handleAllKeysFailed 处理所有 Key 失败的情况
 func handleAllKeysFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	common.MarkFailedRequestExhausted(c, failoverErr, lastError)
 	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Chat") {
 		return
 	}

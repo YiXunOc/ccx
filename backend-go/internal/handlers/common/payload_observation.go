@@ -32,12 +32,17 @@ func startPayloadAttempt(c *gin.Context, envCfg *config.EnvConfig, ctx observabi
 	if envCfg == nil || req == nil {
 		return req, nil
 	}
-	observer := observability.NewObserver(envCfg.PayloadCaptureMode, ctx, func(summary observability.Summary) {
-		data, err := observability.MarshalSummary(summary)
-		if err == nil {
-			RequestLogf(c, "[PayloadSummary] %s", data)
-		}
-	})
+	var observer *observability.Observer
+	if observability.ParseCaptureMode(envCfg.PayloadCaptureMode) == observability.CaptureModeOff && c != nil && failedRequestFromGin(c) != nil {
+		observer = observability.NewDiagnosticObserver(ctx)
+	} else {
+		observer = observability.NewObserver(envCfg.PayloadCaptureMode, ctx, func(summary observability.Summary) {
+			data, err := observability.MarshalSummary(summary)
+			if err == nil {
+				RequestLogf(c, "[PayloadSummary] %s", data)
+			}
+		})
+	}
 	if observer != nil && c != nil && c.Request != nil {
 		c.Request = observability.Bind(c.Request, observer)
 		req = observability.Bind(req, observer)
@@ -172,6 +177,9 @@ func finishPayloadAttempt(c *gin.Context, o *observability.Observer, err error, 
 		written -= before
 	}
 	o.Finish(outcome, err != nil || status < 200 || status >= 300, c.Writer.Written(), written)
+	if o.DiagnosticsOnly() {
+		return
+	}
 	if status >= 200 && status < 300 && (err != nil || o.Snapshot().Terminal == "response.failed" || o.Snapshot().Terminal == "response.incomplete" || o.Snapshot().Terminal == "error") {
 		s := o.Snapshot()
 		terminal := s.Terminal
