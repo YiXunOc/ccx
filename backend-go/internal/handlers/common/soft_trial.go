@@ -16,6 +16,13 @@ import (
 const softTrialBudget = 8 * time.Second
 const softTrialFallbackReserve = 15 * time.Second
 
+type softTrialBudgetContextKey struct{}
+
+// WithSoftTrialBudgetForTest overrides only the pre-commit timer for this request.
+func WithSoftTrialBudgetForTest(ctx context.Context, budget time.Duration) context.Context {
+	return context.WithValue(ctx, softTrialBudgetContextKey{}, budget)
+}
+
 type softTrialContextKey struct{}
 
 const skippedTrialKey = "ccx.routing.skipped_trial"
@@ -144,16 +151,17 @@ func chooseSoftTrial(rows []scheduler.ChannelInfo) int {
 }
 
 type softTrialAttempt struct {
-	budget    time.Duration
-	target    *scheduler.LatencyRecheckCandidate
-	reserve   func() bool
-	sent      bool
-	reserved  bool
-	received  bool
-	parent    context.Context
-	committed bool
-	outcome   string
-	commit    func() bool
+	budget              time.Duration
+	target              *scheduler.LatencyRecheckCandidate
+	reserve             func() bool
+	sent                bool
+	reserved            bool
+	received            bool
+	firstContentPending bool
+	parent              context.Context
+	committed           bool
+	outcome             string
+	commit              func() bool
 }
 
 func (t *softTrialAttempt) matches(channelUID, baseURL, apiKey, protocol, model, effort string) bool {
@@ -173,7 +181,17 @@ func softTrialFromContext(ctx context.Context) *softTrialAttempt {
 // client cancellation. An unsent trial remains a neutral admission miss.
 func classifySoftTrialCancellation(ctx context.Context, err error) error {
 	trial := softTrialFromContext(ctx)
-	if trial == nil || !trial.sent || !errors.Is(err, context.Canceled) || ctx.Err() == nil || trial.parent == nil || trial.parent.Err() != nil {
+	if trial == nil || !trial.sent || ctx.Err() == nil || trial.parent == nil {
+		return err
+	}
+	// A cancelled body read may surface as a stream error rather than ctx.Err().
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrUpstreamStreamFailure) && !errors.Is(err, ErrStreamReadFailure) {
+		return err
+	}
+	if trial.parent.Err() != nil {
+		return context.Canceled
+	}
+	if trial.received && !trial.firstContentPending {
 		return err
 	}
 	return context.DeadlineExceeded
@@ -182,6 +200,9 @@ func classifySoftTrialCancellation(ctx context.Context, err error) error {
 // The timer only owns the pre-commit phase. After commitment the stream runs
 // under the original request's cancellation/deadline, not the trial timer.
 func runSoftTrial(c *gin.Context, selection *scheduler.SelectionResult, trial *softTrialAttempt, attempt TrySelectedChannelFunc) MultiChannelAttemptResult {
+	if budget, ok := c.Request.Context().Value(softTrialBudgetContextKey{}).(time.Duration); ok && budget > 0 {
+		trial.budget = budget
+	}
 	parent := c.Request.Context()
 	trial.parent = parent
 	ctx, cancel := context.WithCancel(parent)

@@ -85,6 +85,29 @@ func TestSoftTrialBudgetCancelClassifiedAtHTTPBoundary(t *testing.T) {
 	}
 }
 
+func TestSoftTrialFlushedHeaderReadErrorPreservesParentCancel(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	trial := &softTrialAttempt{parent: parent, sent: true, received: true, firstContentPending: true}
+	ctx, cancelTrial := context.WithCancel(context.WithValue(parent, softTrialContextKey{}, trial))
+	defer cancelTrial()
+	cancelParent()
+	for _, err := range []error{ErrUpstreamStreamFailure, ErrStreamReadFailure, context.Canceled} {
+		if got := classifySoftTrialCancellation(ctx, err); !isClientSideError(got) {
+			t.Fatalf("parent cancellation counted against upstream: %v -> %v", err, got)
+		}
+	}
+}
+
+func TestSoftTrialReadErrorAfterFirstContentIsNotBudgetTimeout(t *testing.T) {
+	parent := context.Background()
+	trial := &softTrialAttempt{parent: parent, sent: true, received: true}
+	ctx, cancel := context.WithCancel(context.WithValue(parent, softTrialContextKey{}, trial))
+	cancel()
+	if got := classifySoftTrialCancellation(ctx, ErrUpstreamStreamFailure); !errors.Is(got, ErrUpstreamStreamFailure) {
+		t.Fatalf("post-content read error must remain distinct: %v", got)
+	}
+}
+
 func TestSoftTrialBudgetCancelIsNotClientCancel(t *testing.T) {
 	parent := context.Background()
 	trial := &softTrialAttempt{parent: parent, sent: true}

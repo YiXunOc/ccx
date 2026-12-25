@@ -2054,6 +2054,7 @@ func TryUpstreamWithAllKeys(
 			}
 			usage, err = handleSuccess(c, resp, upstreamCopy, apiKey, attemptBody)
 			if trial != nil {
+				trial.firstContentPending = !GetStreamTimeoutObserver(c).HasFirstContent()
 				err = classifySoftTrialCancellation(c.Request.Context(), err)
 			}
 			if isStream && errors.Is(c.Request.Context().Err(), context.Canceled) && (trial == nil || trial.parent == nil || trial.parent.Err() != nil) && (err == nil || errors.Is(err, ErrStreamPostCommitIncomplete)) {
@@ -2074,6 +2075,10 @@ func TryUpstreamWithAllKeys(
 			if isStream {
 				if err == nil && !racingSuperseded && req.Context().Err() == nil && c.Request.Context().Err() == nil {
 					RecordLatencyObservationFromSuccess(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort)
+				} else if trial != nil && trial.sent && trial.parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) && trial.firstContentPending && !c.Writer.Written() {
+					parentBranch := c.Copy()
+					parentBranch.Request = c.Request.WithContext(trial.parent)
+					recordPrecontentTimeout(parentBranch, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort, int(trial.budget.Milliseconds()))
 				} else if !racingSuperseded && errors.Is(err, ErrStreamFirstContentTimeout) && !c.Writer.Written() && req.Context().Err() == nil {
 					wait := ResolveStreamPreflightTimeouts(upstreamCopy, metricsManager.GetCircuitBreakerConfig()).FirstContentTimeoutMs
 					recordPrecontentTimeout(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort, wait)
