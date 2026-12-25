@@ -90,3 +90,20 @@ func TestLatencyRecheckFailureSlotsAndNeutralCompletion(t *testing.T) {
 		t.Fatal("completed attempt refunded spend")
 	}
 }
+func TestLatencyRecheckSingleInflight(t *testing.T) {
+	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.json"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Close()
+	cm.ReloadFromMemory(&config.Config{AutopilotRouting: config.AutopilotRoutingConfig{LatencyRecheckDailyBudgetUSD: 1}})
+	s := NewChannelScheduler(cm, nil, nil, nil, nil, nil, nil, nil)
+	at := time.Now()
+	if !s.ReserveLatencyRecheck("first", 0.01, at) || s.ReserveLatencyRecheck("second", 0.01, at) {
+		t.Fatal("concurrent trial escaped cap")
+	}
+	s.FinishLatencyRecheck("first", true, at, at)
+	if !s.ReserveLatencyRecheck("second", 0.01, at) {
+		t.Fatal("completed reservation kept slot")
+	}
+}

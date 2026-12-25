@@ -48,6 +48,8 @@ func (r *failedRequest) cleanJSON(body []byte, extra string) (json.RawMessage, s
 				key := r.clean(k, extra)
 				if diagnosticSensitiveField(k) {
 					out[key] = "[redacted]"
+				} else if diagnosticBinaryField(k, x) {
+					out[key] = "[binary omitted]"
 				} else {
 					out[key] = scrub(v)
 				}
@@ -61,4 +63,18 @@ func (r *failedRequest) cleanJSON(body []byte, extra string) (json.RawMessage, s
 		return nil, "encode_failed"
 	}
 	return result, "captured"
+}
+
+// Some protocols carry binary data as plain base64 instead of a data URI.
+func diagnosticBinaryField(key string, object map[string]any) bool {
+	switch strings.ToLower(key) {
+	case "b64_json":
+		return true
+	case "data":
+		_, mime := object["mimeType"]
+		_, media := object["media_type"]
+		typ, _ := object["type"].(string)
+		return mime || media || typ == "base64"
+	}
+	return false
 }

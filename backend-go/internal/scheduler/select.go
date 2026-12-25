@@ -73,9 +73,6 @@ func stringListContains(values []string, target string) bool {
 // 仅 chat/responses 具备协议转换发送层，新增协议须在此显式登记。
 var protocolFederationExecutionKinds = []string{"chat", "responses"}
 
-// protocolFederationConversionPenalty 是协议转换候选在评分中的固定惩罚。
-const protocolFederationConversionPenalty = 0.35
-
 // protocolFederationApplicable 报告该请求协议是否参与协议联邦。
 // 联邦是默认 Autopilot 路径的常开行为：messages/responses 逻辑请求可由
 // 同一托管账号的 chat/responses 物理路由承接；同账号与 AutoManaged 是
@@ -138,8 +135,7 @@ func (s *ChannelScheduler) protocolFederationSiblings(accountUID string, request
 			Name:              sibling.Upstream.Name,
 			Priority:          priority,
 			Status:            status,
-			ProtocolFidelity:  "converted",
-			ConversionPenalty: protocolFederationConversionPenalty,
+			ProtocolFidelity: "converted",
 		})
 	}
 	return result
@@ -305,6 +301,9 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	// 这样 handler 不需要感知 SmartRouter，由 main.go 统一注册。
 	var candidateSelectionObserver CandidateSelectionObserver
 	if !bindingSnapshot.AutopilotRouting.KillSwitch && opts.SmartFilter == nil {
+		if opts.LatencyTrialSampled {
+			ctx = context.WithValue(ctx, latencyTrialSampledContextKey{}, true)
+		}
 		opts.SmartFilter, candidateSelectionObserver = s.buildSmartFilterFromProvider(ctx, kind, model)
 	}
 
@@ -316,6 +315,8 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		executionKind := kind
 		executionModel := ""
 		executionKeyIdentity := ""
+		executionEndpointUID := ""
+		measuredPin := false
 		executionEffort := ""
 		overflowRedirect := false
 		if upstream != nil {
@@ -330,6 +331,8 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 				executionKind = ChannelKind(route.Kind)
 				executionModel = ch.ActualModel
 				executionKeyIdentity = ch.PinnedKeyIdentity
+				executionEndpointUID = ch.PinnedEndpointUID
+				measuredPin = ch.MeasuredPin
 				executionEffort = ch.PinnedEffort
 				overflowRedirect = ch.OverflowRedirect
 				break
@@ -339,6 +342,8 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		result.CandidateCount = candidateCount
 		result.ExecutionModel = executionModel
 		result.ExecutionKeyIdentity = executionKeyIdentity
+		result.ExecutionEndpointUID = executionEndpointUID
+		result.MeasuredPin = measuredPin
 		result.ExecutionEffort = executionEffort
 		result.OverflowRedirect = overflowRedirect
 		if !opts.DryRun && candidateSelectionObserver != nil {
@@ -770,6 +775,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	if userID != "" {
 		compositeKey := traceAffinityKey(kind, affinityUserID, opts.ContextRequirement)
 		if preferredRoute, ok := s.traceAffinity.GetPreferredRoute(compositeKey, string(kind)); ok {
+			opts.LatencyRecheck = nil // keep an existing session on its normal affinity path
 			if bindingSnapshot.AutopilotRouting.AffinityPriorityEnabled {
 				for i, ch := range activeChannels {
 					route := normalizedChannelRoute(ch, kind)
@@ -998,6 +1004,12 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 			}
 			if !outputFallback[route.Key()] {
 				recheckEligible = append(recheckEligible, ch)
+				// Alternatives inherit all final route gates, not extra failover slots.
+				for _, target := range ch.RecheckAlternatives {
+					alt := ch
+					alt.LatencyRecheck = target
+					recheckEligible = append(recheckEligible, alt)
+				}
 				continue
 			}
 		}
@@ -1017,6 +1029,10 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		result := finish(s.getUpstreamByRoute(normalizedChannelRoute(ch, kind)), ch.Index, reason)
 		if reason == LatencyRecheckReason {
 			result.LatencyRecheck = ch.LatencyRecheck
+			if target := ch.LatencyRecheck; target != nil && target.KeyIdentity != "" {
+				result.ExecutionKeyIdentity = target.KeyIdentity
+				result.ExecutionEffort = target.Effort
+			}
 		}
 		return result, nil
 	}
@@ -1719,6 +1735,8 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 		selected := s.selectionResultWithRecord(ChannelKind(bestChannel.Route.Kind), bestUpstream, bestChannel.Index, "fallback", record)
 		selected.ExecutionModel = bestChannel.ActualModel
 		selected.ExecutionKeyIdentity = bestChannel.PinnedKeyIdentity
+		selected.ExecutionEndpointUID = bestChannel.PinnedEndpointUID
+		selected.MeasuredPin = bestChannel.MeasuredPin
 		selected.ExecutionEffort = bestChannel.PinnedEffort
 		selected.OverflowRedirect = bestChannel.OverflowRedirect
 		return selected, nil
@@ -1745,9 +1763,12 @@ type ChannelInfo struct {
 	// PinnedKeyIdentity 是选中候选行的 key 身份（KeyUID 或 "kh_"+hash），
 	// 执行层把它对应明文 key 提到首次尝试位，其余 key 仍按原顺序兜底。
 	PinnedKeyIdentity string `json:"pinnedKeyIdentity,omitempty"`
+	PinnedEndpointUID string `json:"-"`
 	// PinnedEffort 是选中候选行的思考档位（autopilot 已决档；空 = passthrough）。
-	PinnedEffort   string                   `json:"pinnedEffort,omitempty"`
-	LatencyRecheck *LatencyRecheckCandidate `json:"-"`
+	PinnedEffort        string                     `json:"pinnedEffort,omitempty"`
+	LatencyRecheck      *LatencyRecheckCandidate   `json:"-"`
+	RecheckAlternatives []*LatencyRecheckCandidate `json:"-"`
+	MeasuredPin         bool                       `json:"-"`
 	// OverflowRedirect 标记该候选来自上下文溢出重定向注入（跨协议/跨模型兜底）。
 	OverflowRedirect bool `json:"overflowRedirect,omitempty"`
 }

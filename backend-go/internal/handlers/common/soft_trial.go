@@ -18,13 +18,15 @@ const softTrialFallbackReserve = 15 * time.Second
 
 type softTrialContextKey struct{}
 
-func allowSoftTrial(c *gin.Context, body []byte, correlation string) bool {
+const skippedTrialKey = "ccx.routing.skipped_trial"
+
+func allowSoftTrial(c *gin.Context, body []byte, correlation string, percent int) bool {
 	if c.Writer.Written() || c.Param("routePrefix") != "" || c.GetHeader("X-Channel") != "" || c.GetHeader("X-Routing-Scenario") != "" || c.GetHeader("Idempotency-Key") != "" || c.GetHeader("X-Idempotency-Key") != "" {
 		return false
 	}
 	// Use only the gateway-generated correlation ID, not a user-provided header.
 	h := sha256.Sum256([]byte(correlation))
-	if (int(h[0])*256 + int(h[1])) >= 655 {
+	if (int(h[0])*256 + int(h[1])) >= 65536*percent/100 {
 		return false
 	}
 	if d, ok := c.Request.Context().Deadline(); ok && time.Until(d) < softTrialBudget+softTrialFallbackReserve {
@@ -34,39 +36,107 @@ func allowSoftTrial(c *gin.Context, body []byte, correlation string) bool {
 	if !ok || !profile.Streaming || profile.Operation != "completion" || profile.HasImage || profile.HasDocument || profile.ToolUseNeed || profile.EstTokens <= 0 || profile.EstTokens > 1024 {
 		return false
 	}
-	// Conservative v1: stateless, short, plain Responses input only. Reject tool,
-	// history, explicit cache/session, background and unknown side-effect fields.
-	var fields map[string]json.RawMessage
-	if len(body) > 8192 || json.Unmarshal(body, &fields) != nil {
+	for _, header := range []string{"Session_id", "Conversation_id", "X-Claude-Code-Session-Id", "X-Session-Id", "X-Conversation-Id", "X-Client-Request-Id"} {
+		if c.GetHeader(header) != "" {
+			return false
+		}
+	}
+	return c.Request.URL.RawQuery == "" && trialBodyAllowed(body, profile.ChannelKind, false)
+}
+
+// Accept only known, bounded side-effect-free wire shapes. A converted request
+// must independently pass this contract even when ingress was eligible.
+func trialBodyAllowed(body []byte, kind string, wire bool) bool {
+	var f map[string]json.RawMessage
+	if len(body) > 8192 || json.Unmarshal(body, &f) != nil || string(f["stream"]) != "true" || string(f["store"]) != "false" {
 		return false
 	}
-	for k := range fields {
+	var limit int
+	var model string
+	if json.Unmarshal(f["model"], &model) != nil || model == "" {
+		return false
+	}
+	for k := range f {
 		switch k {
-		case "model", "input", "instructions", "stream", "store", "max_output_tokens", "reasoning":
+		case "model", "stream", "store":
+		case "input", "max_output_tokens", "instructions", "reasoning":
+			if kind != "responses" {
+				return false
+			}
+		case "messages", "max_tokens", "max_completion_tokens", "reasoning_effort":
+			if kind != "chat" {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	if string(fields["store"]) != "false" {
-		return false
+	if v := f["reasoning"]; v != nil {
+		var r map[string]string
+		if json.Unmarshal(v, &r) != nil || len(r) != 1 || r["effort"] == "" {
+			return false
+		}
+	}
+	if v := f["reasoning_effort"]; v != nil {
+		var effort string
+		if json.Unmarshal(v, &effort) != nil || autopilot.NormalizeEffortLevel(effort) == "" {
+			return false
+		}
 	}
 	var input string
-	var limit int
-	return json.Unmarshal(fields["input"], &input) == nil && input != "" && json.Unmarshal(fields["max_output_tokens"], &limit) == nil && limit > 0 && limit <= 256
+	switch kind {
+	case "responses":
+		if json.Unmarshal(f["max_output_tokens"], &limit) != nil {
+			return false
+		}
+		if v := f["instructions"]; v != nil && json.Unmarshal(v, &input) != nil {
+			return false
+		}
+		input = ""
+		if json.Unmarshal(f["input"], &input) != nil {
+			var items []map[string]json.RawMessage
+			if !wire || json.Unmarshal(f["input"], &items) != nil || len(items) != 1 || len(items[0]) != 3 || string(items[0]["type"]) != `"message"` || string(items[0]["role"]) != `"user"` {
+				return false
+			}
+			var blocks []map[string]string
+			if json.Unmarshal(items[0]["content"], &blocks) != nil || len(blocks) != 1 || len(blocks[0]) != 2 || blocks[0]["type"] != "input_text" {
+				return false
+			}
+			input = blocks[0]["text"]
+		}
+	case "chat":
+		max := f["max_tokens"]
+		if max == nil {
+			max = f["max_completion_tokens"]
+		} else if f["max_completion_tokens"] != nil {
+			return false
+		}
+		var messages []map[string]string
+		if json.Unmarshal(max, &limit) != nil || json.Unmarshal(f["messages"], &messages) != nil || len(messages) != 1 || len(messages[0]) != 2 || messages[0]["role"] != "user" {
+			return false
+		}
+		input = messages[0]["content"]
+	default:
+		return false
+	}
+	return input != "" && limit > 0 && limit <= 256
 }
 
 func chooseSoftTrial(rows []scheduler.ChannelInfo) int {
+	if len(rows) < 2 {
+		return -1
+	}
 	base := rows[0].LatencyRecheck
-	if base == nil || !(base.ComparisonCostUSD > 0) || rows[0].Route.Kind != string(scheduler.ChannelKindResponses) {
+	if base == nil || !(base.ComparisonCostUSD > 0) {
 		return -1
 	}
 	best := -1
 	for i := 1; i < len(rows); i++ {
 		v := rows[i].LatencyRecheck
-		if v == nil || !v.Eligible || !(v.CostUSD > 0 && v.ExpectedCostUSD > 0 && v.ExpectedCostUSD <= base.ComparisonCostUSD) || v.Model != base.Model || v.Effort != base.Effort || rows[i].Route.Kind != string(scheduler.ChannelKindResponses) || rows[i].Route.ChannelUID == rows[0].Route.ChannelUID {
+		if v == nil || !v.Eligible || !(v.CostUSD > 0 && v.ExpectedCostUSD > 0 && v.ExpectedCostUSD <= base.ComparisonCostUSD) || v.Model != base.Model || v.Effort != base.Effort || (v.Protocol != "" && rows[i].Route.Kind != v.Protocol) || (rows[i].Route.ChannelUID == rows[0].Route.ChannelUID && (base.KeyHash == "" || base.KeyHash == v.KeyHash)) {
 			continue
 		}
-		if best < 0 || v.LastObserved.Before(rows[best].LatencyRecheck.LastObserved) {
+		if best < 0 || v.SampleWeight < rows[best].LatencyRecheck.SampleWeight || (v.SampleWeight == rows[best].LatencyRecheck.SampleWeight && v.LastObserved.Before(rows[best].LatencyRecheck.LastObserved)) {
 			best = i
 		}
 	}
@@ -74,19 +144,20 @@ func chooseSoftTrial(rows []scheduler.ChannelInfo) int {
 }
 
 type softTrialAttempt struct {
-	budget        time.Duration
-	target        *scheduler.LatencyRecheckCandidate
-	reserve       func() bool
-	sent          bool
-	transportUsed bool
-	parent        context.Context
-	committed     bool
-	outcome       string
-	commit        func() bool
+	budget    time.Duration
+	target    *scheduler.LatencyRecheckCandidate
+	reserve   func() bool
+	sent      bool
+	reserved  bool
+	received  bool
+	parent    context.Context
+	committed bool
+	outcome   string
+	commit    func() bool
 }
 
 func (t *softTrialAttempt) matches(channelUID, baseURL, apiKey, protocol, model, effort string) bool {
-	if t.target == nil || protocol != string(scheduler.ChannelKindResponses) || model != t.target.Model {
+	if t.target == nil || (t.target.Protocol != "" && protocol != t.target.Protocol) || model != t.target.Model {
 		return false
 	}
 	keyHash := autopilot.KeyHashFromAPIKey(apiKey)
@@ -96,6 +167,16 @@ func (t *softTrialAttempt) matches(channelUID, baseURL, apiKey, protocol, model,
 func softTrialFromContext(ctx context.Context) *softTrialAttempt {
 	t, _ := ctx.Value(softTrialContextKey{}).(*softTrialAttempt)
 	return t
+}
+
+// A sent trial cancelled by its own budget is an upstream timeout, not a
+// client cancellation. An unsent trial remains a neutral admission miss.
+func classifySoftTrialCancellation(ctx context.Context, err error) error {
+	trial := softTrialFromContext(ctx)
+	if trial == nil || !trial.sent || !errors.Is(err, context.Canceled) || ctx.Err() == nil || trial.parent == nil || trial.parent.Err() != nil {
+		return err
+	}
+	return context.DeadlineExceeded
 }
 
 // The timer only owns the pre-commit phase. After commitment the stream runs

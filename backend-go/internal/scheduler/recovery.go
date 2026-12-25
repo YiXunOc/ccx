@@ -22,6 +22,9 @@ const LatencyRecheckReason = "latency_recheck_trial"
 
 // LatencyRecheckCandidate is request-local, never serialized.
 type LatencyRecheckCandidate struct {
+	Protocol          string
+	KeyIdentity       string
+	SampleWeight      float64
 	EndpointUID       string
 	KeyHash           string
 	Model             string
@@ -43,7 +46,9 @@ type SelectionResult struct {
 	// ExecutionKeyIdentity / ExecutionEffort 是 autopilot 五元组候选行的执行 pin：
 	// 选中行的 key 身份与思考档位，执行层将其作为首次尝试首选（其余 key 兜底轮转）。
 	// 为空表示调度未锁定（非 autopilot 路径或候选无 key/effort 维），走原行为。
+	MeasuredPin          bool `json:"-"`
 	ExecutionKeyIdentity string
+	ExecutionEndpointUID string
 	ExecutionEffort      string
 	LatencyRecheck       *LatencyRecheckCandidate `json:"-"`
 	// OverflowRedirect 标记本次选择来自上下文溢出跨协议/跨模型重定向注入：
@@ -91,6 +96,14 @@ func WithCandidateRequestModels(ctx context.Context, models CandidateRequestMode
 	return context.WithValue(ctx, candidateRequestModelsKey{}, models)
 }
 
+type latencyTrialSampledContextKey struct{}
+
+// LatencyTrialSampled reports the outer failover owner's per-request sampling
+// decision; ordinary routing must not construct trial candidates without it.
+func LatencyTrialSampled(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(latencyTrialSampledContextKey{}) == true
+}
+
 // SelectionOptions 描述一次渠道选择所需的上下文。
 type SelectionOptions struct {
 	UserID             string
@@ -113,6 +126,9 @@ type SelectionOptions struct {
 	// active 模式：返回评分排序后的候选列表（改变调度顺序）。
 	// nil 时行为完全不变。
 	SmartFilter func(ctx context.Context, channels []ChannelInfo) []ChannelInfo
+	// A request may be scored without being sampled for an extra latency trial.
+	// The outer failover owner sets this only for its single sampled opportunity.
+	LatencyTrialSampled bool
 	// LatencyRecheck may choose an alternate from the fully admitted ordinary candidates.
 	LatencyRecheck func([]ChannelInfo) int
 }

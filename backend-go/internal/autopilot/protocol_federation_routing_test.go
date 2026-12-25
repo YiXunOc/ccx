@@ -173,8 +173,8 @@ func TestFederationTraceRecordsRequestAndExecutionKind(t *testing.T) {
 	if sibling.ExecutionKind != "chat" {
 		t.Fatalf("ExecutionKind = %q, want chat", sibling.ExecutionKind)
 	}
-	if sibling.ProtocolFidelity != "converted" || sibling.ConversionPenalty != 0.35 {
-		t.Fatalf("fidelity/penalty not traced: %#v", sibling)
+	if sibling.ProtocolFidelity != "converted" || sibling.ConversionPenalty != 0 {
+		t.Fatalf("conversion attribution must not carry a score penalty: %#v", sibling)
 	}
 	if sibling.MappedModel != "fed-sibling-model" || sibling.MappingSource != "manual_mapping" {
 		t.Fatalf("sibling execution model attribution missing: %#v", sibling)
@@ -220,13 +220,18 @@ func TestFederationAllowsPremiumSiblingForComplexWorkWithoutPenaltyBlock(t *test
 	}
 }
 
-func TestFederationConversionPenaltyCanOutweighQualityGain(t *testing.T) {
-	result, _ := runFederationFilter(t, federationComplexProfile(), 5)
-	if len(result) == 0 {
-		t.Fatal("no candidates returned")
+func TestFederationConversionPenaltyNeverChangesRanking(t *testing.T) {
+	withPenalty, _ := runFederationFilter(t, federationComplexProfile(), 5)
+	withoutPenalty, _ := runFederationFilter(t, federationComplexProfile(), 0)
+	if len(withPenalty) == 0 || len(withoutPenalty) == 0 || withPenalty[0].Route.Key() != withoutPenalty[0].Route.Key() {
+		t.Fatalf("protocol-only penalty changed ordering: with=%v without=%v", withPenalty, withoutPenalty)
 	}
-	if result[0].Route.Kind != "messages" {
-		t.Fatalf("large conversion penalty ignored: %#v", result[0].Route)
+}
+
+func TestFederationConversionPenaltyDoesNotOutweighQualityGain(t *testing.T) {
+	result, _ := runFederationFilter(t, federationComplexProfile(), 5)
+	if len(result) == 0 || result[0].Route.Kind != "chat" {
+		t.Fatalf("protocol conversion changed merit ranking: %#v", result)
 	}
 }
 

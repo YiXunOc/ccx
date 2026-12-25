@@ -192,7 +192,7 @@ func handleMultiChannel(
 			return common.MultiChannelAttemptResult{
 				Route:             executionRoute,
 				Handled:           handled,
-				Attempted:         true,
+				Attempted:         common.RoutingAttemptDispatched(c),
 				SuccessKey:        successKey,
 				SuccessBaseURLIdx: successBaseURLIdx,
 				FailoverError:     failoverErr,

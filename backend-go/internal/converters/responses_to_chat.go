@@ -512,6 +512,10 @@ func ConvertChatRequestToResponsesRequest(chatBody []byte) []byte {
 		})
 	}
 
+	// Preserve explicit non-storage across conversion. Never opt callers into storage.
+	if root.Get("store").Type == gjson.False && root.Get("store").Exists() {
+		out, _ = sjson.Set(out, "store", false)
+	}
 	// max_tokens / max_completion_tokens → max_output_tokens
 	if maxTokens := root.Get("max_tokens"); maxTokens.Exists() {
 		out, _ = sjson.Set(out, "max_output_tokens", maxTokens.Int())

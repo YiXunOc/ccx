@@ -11,27 +11,29 @@ import (
 // 它只描述调度器已经做出的判断，不参与选择决策；调用方可用于日志、
 // 诊断接口或测试断言。
 type SelectionTrace struct {
-	Kind        ChannelKind               `json:"kind"`
-	Model       string                    `json:"model,omitempty"`
-	RoutePrefix string                    `json:"routePrefix,omitempty"`
-	ChannelName string                    `json:"channelName,omitempty"`
-	AgentRole   string                    `json:"agentRole,omitempty"`
-	Stages      []SelectionTraceStage     `json:"stages,omitempty"`
-	Candidates  []SelectionTraceCandidate `json:"candidates,omitempty"`
-	Orders      []SelectionTraceOrder     `json:"orders,omitempty"`
-	Selected    *SelectionTraceSelection  `json:"selected,omitempty"`
-	LatencyTrial *LatencyTrialTrace `json:"latencyTrial,omitempty"`
+	Kind         ChannelKind               `json:"kind"`
+	Model        string                    `json:"model,omitempty"`
+	RoutePrefix  string                    `json:"routePrefix,omitempty"`
+	ChannelName  string                    `json:"channelName,omitempty"`
+	AgentRole    string                    `json:"agentRole,omitempty"`
+	Stages       []SelectionTraceStage     `json:"stages,omitempty"`
+	Candidates   []SelectionTraceCandidate `json:"candidates,omitempty"`
+	Orders       []SelectionTraceOrder     `json:"orders,omitempty"`
+	Selected     *SelectionTraceSelection  `json:"selected,omitempty"`
+	LatencyTrial *LatencyTrialTrace        `json:"latencyTrial,omitempty"`
 }
 
 // LatencyTrialTrace contains no credentials or request content.
 type LatencyTrialTrace struct {
-	TargetUID string `json:"targetUid"`
-	Attempted bool `json:"attempted"`
-	Succeeded bool `json:"succeeded"`
-	Fallback bool `json:"fallback"`
-	Committed bool `json:"committed"`
-	Reason string `json:"reason"`
-	CorrelationID string `json:"correlationId,omitempty"`
+	Reserved         bool   `json:"reserved"`
+	ResponseReceived bool   `json:"responseReceived"`
+	TargetUID        string `json:"targetUid"`
+	Attempted        bool   `json:"attempted"`
+	Succeeded        bool   `json:"succeeded"`
+	Fallback         bool   `json:"fallback"`
+	Committed        bool   `json:"committed"`
+	Reason           string `json:"reason"`
+	CorrelationID    string `json:"correlationId,omitempty"`
 }
 
 // SelectionTraceStage 记录某个过滤阶段后的候选数量。

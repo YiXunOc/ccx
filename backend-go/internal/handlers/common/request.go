@@ -98,6 +98,7 @@ func (b *LimitedLogBuffer) String() string {
 
 // RequestLifecycleTrace 用于记录上游 HTTP 请求生命周期关键节点。
 type RequestLifecycleTrace struct {
+	OnDispatch          func()
 	OnConnected         func()
 	OnFirstResponseByte func()
 }
@@ -255,10 +256,9 @@ func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamC
 	}
 	trial := softTrialFromContext(req.Context())
 	if trial != nil {
-		if !trial.sent || trial.transportUsed {
+		if !trial.reserved || trial.sent {
 			return nil, fmt.Errorf("soft trial outbound allowance exhausted")
 		}
-		trial.transportUsed = true
 	}
 	clientManager := httpclient.GetManager()
 
@@ -328,7 +328,18 @@ func SendRequestWithLifecycleTrace(req *http.Request, upstream *config.UpstreamC
 	}
 	req = withLifecycleTrace(req, lifecycleTrace)
 	observability.FromContext(req.Context()).Request(req)
-	return client.Do(req)
+	if trial != nil {
+		trial.sent = true
+	}
+	if lifecycleTrace != nil && lifecycleTrace.OnDispatch != nil {
+		lifecycleTrace.OnDispatch()
+	}
+	resp, err := client.Do(req)
+	if trial != nil {
+		trial.received = resp != nil
+		err = classifySoftTrialCancellation(req.Context(), err)
+	}
+	return resp, err
 }
 
 func withLifecycleTrace(req *http.Request, lifecycleTrace *RequestLifecycleTrace) *http.Request {

@@ -205,7 +205,7 @@ func handleVectorsFailover(
 
 			return common.MultiChannelAttemptResult{
 				Handled:           handled,
-				Attempted:         true,
+				Attempted:         common.RoutingAttemptDispatched(c),
 				SuccessKey:        successKey,
 				SuccessBaseURLIdx: successBaseURLIdx,
 				FailoverError:     failoverErr,
@@ -420,6 +420,7 @@ func vectorsErrorResponse(c *gin.Context, statusCode int, message, errorType, co
 }
 
 func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	common.MarkFailedRequestExhausted(c, failoverErr, lastError)
 	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Vectors") {
 		return
 	}

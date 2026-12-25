@@ -2,7 +2,6 @@ package autopilot
 
 import (
 	"math"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +11,7 @@ const (
 	latencyEvidenceHalfLife = 5 * time.Minute
 	latencyEvidenceMaxAge   = 30 * time.Minute
 	latencyNeutralPrior     = 4.0
+	latencyMaxIdentities    = 10000
 )
 
 type LatencyOutcome string
@@ -82,9 +82,10 @@ type latencySample struct {
 
 // LatencyEstimator is bounded to a recent in-memory observation window. It never stores prompts or credentials.
 type LatencyEstimator struct {
-	mu      sync.RWMutex
-	cfg     LatencyEstimatorConfig
-	samples map[LatencyIdentity][]latencySample
+	mu        sync.RWMutex
+	cfg       LatencyEstimatorConfig
+	samples   map[LatencyIdentity][]latencySample
+	lastSweep time.Time
 }
 
 func NewLatencyEstimator(cfg LatencyEstimatorConfig) *LatencyEstimator {
@@ -123,6 +124,25 @@ func (e *LatencyEstimator) Observe(identity LatencyIdentity, cohort LatencyCohor
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.lastSweep.IsZero() || observation.At.Sub(e.lastSweep) >= e.cfg.MaxAge {
+		for id, points := range e.samples {
+			if age := observation.At.Sub(points[len(points)-1].at); age > e.cfg.MaxAge && age >= 0 {
+				delete(e.samples, id)
+			}
+		}
+		e.lastSweep = observation.At
+	}
+	if _, exists := e.samples[identity]; !exists && len(e.samples) >= latencyMaxIdentities {
+		var oldest LatencyIdentity
+		var oldestAt time.Time
+		for id, points := range e.samples {
+			at := points[len(points)-1].at
+			if oldestAt.IsZero() || at.Before(oldestAt) {
+				oldest, oldestAt = id, at
+			}
+		}
+		delete(e.samples, oldest)
+	}
 	old := e.samples[identity]
 	kept := make([]latencySample, 0, len(old)+1)
 	for _, sample := range old {
@@ -149,35 +169,29 @@ func (e *LatencyEstimator) CohortBaseline(cohort LatencyCohort, now time.Time) (
 		now = time.Now()
 	}
 	e.mu.RLock()
-	latencies := make([]int64, 0)
-	for identity, samples := range e.samples {
-		if !latencyIdentityMatchesCohort(identity, cohort) {
+	byChannel := make(map[string][]int64)
+	for id, points := range e.samples {
+		if !latencyIdentityMatchesCohort(id, cohort) {
 			continue
 		}
-		var mass, logLatency float64
-		for _, sample := range samples {
-			age := now.Sub(sample.at)
-			if age < 0 || age > e.cfg.MaxAge || sample.outcome != LatencyOutcomeSuccess || sample.latencyMs <= 0 {
-				continue
-			}
-			weight := math.Exp2(-age.Seconds() / e.cfg.HalfLife.Seconds())
-			mass += weight
-			logLatency += weight * math.Log(float64(sample.latencyMs))
-		}
-		if mass >= 5 {
-			latencies = append(latencies, int64(math.Round(math.Exp(logLatency/mass))))
+		value, weight, _ := e.recentContentEstimate(points, now)
+		if value > 0 && weight >= 5 {
+			byChannel[id.ChannelUID] = append(byChannel[id.ChannelUID], value)
 		}
 	}
 	e.mu.RUnlock()
-	if len(latencies) < 2 {
+	if len(byChannel) < 2 {
 		return 0, false
 	}
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	middle := len(latencies) / 2
-	if len(latencies)%2 == 1 {
-		return latencies[middle], true
+	return balancedLatencyMedian(byChannel), true
+}
+
+func balancedLatencyMedian(byChannel map[string][]int64) int64 {
+	medians := make([]int64, 0, len(byChannel))
+	for _, values := range byChannel {
+		medians = append(medians, latencyMedian(values))
 	}
-	return (latencies[middle-1] + latencies[middle]) / 2, true
+	return latencyMedian(medians)
 }
 
 func validLatencyCohort(cohort LatencyCohort) bool {

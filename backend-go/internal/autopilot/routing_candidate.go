@@ -298,7 +298,7 @@ func (r *SmartRouter) expandChannelCandidates(
 				applyResolutionIdentity(&entry, channelUID, executionKind, res, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
 				entry.Route = route
 				entry.ProtocolFidelity = ch.ProtocolFidelity
-				entry.EndpointUID = GenerateEndpointUID(channelUID, upstream.BaseURL, key.KeyHash)
+				entry.EndpointUID = GenerateEndpointUID(channelUID, latencyBaseURL(upstream, key.APIKey), key.KeyHash)
 				entry.ConversionPenalty = ch.ConversionPenalty
 				r.applyModelQualityTier(&entry)
 				channelRows++

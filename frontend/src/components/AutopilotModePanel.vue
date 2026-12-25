@@ -113,17 +113,6 @@
             {{ t('autopilot.modePanel.racingHint') }}
           </div>
           <v-switch
-            v-model="localConfig.channelPreferenceEnabled"
-            :label="t('autopilot.modePanel.channelPreference')"
-            color="primary"
-            density="compact"
-            hide-details
-            class="mt-3"
-          />
-          <div class="text-caption text-medium-emphasis mt-1">
-            {{ t('autopilot.modePanel.channelPreferenceHint') }}
-          </div>
-          <v-switch
             v-model="localConfig.rateLimitDiscoveryEnabled"
             :label="t('autopilot.modePanel.rateLimitDiscovery')"
             color="primary"
@@ -156,6 +145,35 @@
           <div class="text-caption text-medium-emphasis mt-1">
             {{ t('autopilot.modePanel.affinityPriorityHint') }}
           </div>
+          <div class="mt-4">
+            <div v-if="config.requestLogCollectionActive" data-testid="request-log-status" role="status">
+              {{ t('autopilot.modePanel.requestLogsActive') }}
+            </div>
+            <template v-else>
+              <div v-if="config.requestLogCollectionEnabled" role="status" class="text-warning">
+                {{ t('autopilot.modePanel.requestLogsUnavailable') }}
+              </div>
+              <v-btn data-testid="request-log-enable" variant="tonal" :disabled="saving" @click="confirmRequestLogs = true">
+                {{ t('autopilot.modePanel.requestLogsEnable') }}
+              </v-btn>
+            </template>
+          </div>
+          <v-dialog v-if="confirmRequestLogs" v-model="confirmRequestLogs" max-width="520">
+            <v-card>
+              <v-card-title>{{ t('autopilot.modePanel.requestLogsEnable') }}</v-card-title>
+              <v-card-text>
+                <p>{{ t('autopilot.modePanel.requestLogsConfirm') }}</p>
+                <div class="d-flex justify-end ga-2 mt-4">
+                  <v-btn data-testid="request-log-cancel" variant="text" @click="confirmRequestLogs = false">
+                    {{ t('autopilot.modePanel.requestLogsCancel') }}
+                  </v-btn>
+                  <v-btn data-testid="request-log-confirm" color="warning" :disabled="saving" @click="enableRequestLogs">
+                    {{ t('autopilot.modePanel.requestLogsEnable') }}
+                  </v-btn>
+                </div>
+              </v-card-text>
+            </v-card>
+          </v-dialog>
         </div>
 
         <!-- 保存按钮 -->
@@ -183,7 +201,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import type { RoutingScenario, ScenarioPresetView, SmartRoutingConfig } from '@/services/api-types'
 
@@ -194,9 +212,17 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:config': [config: SmartRoutingConfig]
+  'enable-request-logs': []
 }>()
 
 const { t } = useI18n()
+const confirmRequestLogs = ref(false)
+
+function enableRequestLogs() {
+  if (props.saving || props.config.requestLogCollectionActive) return
+  confirmRequestLogs.value = false
+  emit('enable-request-logs')
+}
 
 // 本地可编辑副本（深拷贝，避免直接修改 props）
 const localConfig = reactive<SmartRoutingConfig>(cloneConfig(props.config))
@@ -211,7 +237,6 @@ watch(() => props.config, (newCfg) => {
   localConfig.scenarioPresets = newCfg.scenarioPresets
   localConfig.l2ProbeEnabled = newCfg.l2ProbeEnabled
   localConfig.racingEnabled = newCfg.racingEnabled ?? false
-  localConfig.channelPreferenceEnabled = newCfg.channelPreferenceEnabled ?? true
   localConfig.affinityPriorityEnabled = newCfg.affinityPriorityEnabled ?? false
   localConfig.rateLimitDiscoveryEnabled = newCfg.rateLimitDiscoveryEnabled
   localConfig.keyAutoWeightEnabled = newCfg.keyAutoWeightEnabled ?? true
@@ -276,7 +301,6 @@ const hasChanges = computed(() => {
   return localConfig.costPreference !== props.config.costPreference
     || (localConfig.scenario ?? 'auto') !== (props.config.scenario ?? 'auto')
     || (localConfig.racingEnabled ?? false) !== (props.config.racingEnabled ?? false)
-    || (localConfig.channelPreferenceEnabled ?? true) !== (props.config.channelPreferenceEnabled ?? true)
     || (localConfig.affinityPriorityEnabled ?? false) !== (props.config.affinityPriorityEnabled ?? false)
     || localConfig.rateLimitDiscoveryEnabled !== props.config.rateLimitDiscoveryEnabled
     || (localConfig.keyAutoWeightEnabled ?? true) !== (props.config.keyAutoWeightEnabled ?? true)
@@ -295,7 +319,6 @@ function resetConfig() {
   localConfig.costPreference = props.config.costPreference
   localConfig.scenario = props.config.scenario ?? 'auto'
   localConfig.racingEnabled = props.config.racingEnabled ?? false
-  localConfig.channelPreferenceEnabled = props.config.channelPreferenceEnabled ?? true
   localConfig.affinityPriorityEnabled = props.config.affinityPriorityEnabled ?? false
   localConfig.rateLimitDiscoveryEnabled = props.config.rateLimitDiscoveryEnabled
   localConfig.keyAutoWeightEnabled = props.config.keyAutoWeightEnabled ?? true
@@ -312,7 +335,6 @@ function cloneConfig(src: SmartRoutingConfig): SmartRoutingConfig {
     scenarioPresets: src.scenarioPresets ? [...src.scenarioPresets] : undefined,
     l2ProbeEnabled: src.l2ProbeEnabled,
     racingEnabled: src.racingEnabled,
-    channelPreferenceEnabled: src.channelPreferenceEnabled ?? true,
     affinityPriorityEnabled: src.affinityPriorityEnabled ?? false,
     rateLimitDiscoveryEnabled: src.rateLimitDiscoveryEnabled,
     keyAutoWeightEnabled: src.keyAutoWeightEnabled ?? true,

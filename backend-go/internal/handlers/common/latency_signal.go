@@ -124,6 +124,26 @@ func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, ap
 	})
 }
 
+func recordPrecontentTimeout(c *gin.Context, channelUID, baseURL, apiKey, protocol, model, effort string, waitMs int) {
+	if c == nil || waitMs <= 0 || !RoutingAttemptDispatched(c) || c.Request.Context().Err() != nil {
+		return
+	}
+	o := GetStreamTimeoutObserver(c)
+	if o == nil || o.HasFirstContent() {
+		return
+	}
+	p, ok := autopilot.RequestProfileFromContext(c.Request.Context())
+	if !ok {
+		return
+	}
+	kh := autopilot.KeyHashFromAPIKey(apiKey)
+	id, co, ok := autopilot.StreamingLatencyIdentity(&p, channelUID, protocol, autopilot.GenerateEndpointUID(channelUID, baseURL, kh), kh, model, effort)
+	if !ok {
+		return
+	}
+	recordLatencyObservation(id, co, autopilot.LatencyObservation{At: time.Now().UTC(), WaitBudgetMs: int64(waitMs), Outcome: autopilot.LatencyOutcomeQualifiedTimeout})
+}
+
 // 主分支 apiKey 用 selection 的 key 身份 pin 反查；反查不到即跳过本信号——
 // 不得 fallback 到 APIKeys[0] 把慢证据记到未参与请求的 keyHash 上
 // （败出豁免点还会用精确 attempt key 记一次更准的）。

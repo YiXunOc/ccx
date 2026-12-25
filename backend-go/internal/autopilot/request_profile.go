@@ -29,6 +29,7 @@ type RequestProfile struct {
 	SeverityClassNeed    bool        // 是否为格式约束型安全分类请求（</severity> 停止序列），需规避实测不遵循格式的渠道×模型
 	EmbeddingDimension   int         // vectors handler 的硬约束；未知时为 0
 	Streaming            bool        // 客户端本次 wire request 显式 stream=true
+	LatencyTrialSampled  bool        // 外层本请求已命中有界复测抽样；不影响普通评分
 	ClientEffort         EffortLevel // 客户端显式声明的思考等级；空=未声明
 	ClientEffortExplicit bool        // 客户端是否显式设置了思考等级（区分"显式无"和"未声明"）
 

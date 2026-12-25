@@ -24,9 +24,11 @@ func TestSoftTrialResponsesHTTP(t *testing.T) {
 		name     string
 		status   int
 		reason   string
+		backup   bool
 		disabled bool
 	}{
 		{name: "success", status: 200}, {name: "overload", status: 503}, {name: "rate_limit", status: 429},
+		{name: "single_key_backup_url", status: 503, backup: true},
 		{name: "incomplete", status: 200, reason: "upstream_error"}, {name: "output_limit", status: 200, reason: "max_output_tokens"},
 		{name: "disabled", status: 200, disabled: true},
 	} {
@@ -47,7 +49,15 @@ func TestSoftTrialResponsesHTTP(t *testing.T) {
 				}
 				fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\",\"output\":[%s]}}\n\n", item)
 			}
-			normal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { normalHits.Add(1); writeStream(w, "NORMAL_OK", "") }))
+			normal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				normalHits.Add(1)
+				if tc.backup {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"error":{"message":"temporary upstream failure","type":"server_error"}}`)
+					return
+				}
+				writeStream(w, "NORMAL_OK", "")
+			}))
 			defer normal.Close()
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				trialHits.Add(1)
@@ -61,10 +71,16 @@ func TestSoftTrialResponsesHTTP(t *testing.T) {
 				writeStream(w, "TRIAL_OK", tc.reason)
 			}))
 			defer target.Close()
+			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeStream(w, "BACKUP_OK", "") }))
+			defer backup.Close()
 			cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{LatencyRecheckDailyBudgetUSD: 0.1}, ResponsesUpstream: []config.UpstreamConfig{
 				{Name: "normal", ChannelUID: "ch_normal", BaseURL: normal.URL, ServiceType: "responses", APIKeys: []string{"fixture-normal"}, Priority: 1, Status: "active"},
 				{Name: "target", ChannelUID: "ch_target", BaseURL: target.URL, ServiceType: "responses", APIKeys: []string{"fixture-target", "fixture-target2"}, Priority: 2, Status: "active"},
 			}}
+			if tc.backup {
+				cfg.ResponsesUpstream[1].APIKeys = []string{"fixture-target"}
+				cfg.ResponsesUpstream[1].BaseURLs = []string{target.URL, backup.URL}
+			}
 			if tc.disabled {
 				cfg.AutopilotRouting.LatencyRecheckDailyBudgetUSD = 0
 			}
@@ -107,6 +123,9 @@ func TestSoftTrialResponsesHTTP(t *testing.T) {
 			wantBody, wantSample, wantNormal := "NORMAL_OK", "ch_normal", int32(1)
 			if status == 200 {
 				wantBody, wantSample, wantNormal = "TRIAL_OK", "ch_target", 0
+			}
+			if tc.backup {
+				wantBody, wantSample, wantNormal = "BACKUP_OK", "ch_target", 1
 			}
 			wantTrial := int32(1)
 			if tc.disabled {

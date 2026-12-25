@@ -26,14 +26,14 @@ import (
 func newFailedResponsesFixture(t *testing.T, upstreamURL string) (*logger.FailedRequestLog, string, *config.EnvConfig, *config.ConfigManager, *scheduler.ChannelScheduler) {
 	t.Helper()
 	dir := t.TempDir()
-	sink, err := logger.NewFailedRequestLog(dir)
+	sink, err := logger.NewRequestLog(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sink.Close(context.Background()) })
 	cm := setupResponsesTestConfigManager(t, []config.UpstreamConfig{{Name: "fixture", ServiceType: "responses", BaseURL: upstreamURL, APIKeys: []string{"upstream-fixture-key"}}})
 	s := scheduler.NewChannelScheduler(cm, metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), session.NewTraceAffinityManager(), nil)
-	return sink, filepath.Join(dir, "failed-requests.jsonl"), &config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1 << 20, FailedRequestBodyLimit: 1 << 20}, cm, s
+	return sink, filepath.Join(dir, "request-logs.jsonl"), &config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1 << 20, FailedRequestBodyLimit: 1 << 20}, cm, s
 }
 
 func TestFailedRequestPostCommitEOF(t *testing.T) {
@@ -44,7 +44,7 @@ func TestFailedRequestPostCommitEOF(t *testing.T) {
 	defer upstream.Close()
 	sink, path, env, cm, s := newFailedResponsesFixture(t, upstream.URL)
 	r := gin.New()
-	r.POST("/v1/responses", common.WithFailedRequestLog(sink, 1<<20, "responses", Handler(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s)))
+	r.POST("/v1/responses", common.WithRequestLog(func() *logger.FailedRequestLog { return sink }, 1<<20, "responses", Handler(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s)))
 	w := performResponsesHandlerRequest(t, r, `{"model":"gpt-5","stream":true,"input":"post commit fixture"}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "partial output") || !strings.Contains(w.Body.String(), "response.incomplete") {
 		t.Fatalf("unexpected stream: status=%d body=%s", w.Code, w.Body.String())
@@ -79,9 +79,10 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 	}))
 	defer upstream.Close()
 	sink, path, env, cm, s := newFailedResponsesFixture(t, upstream.URL)
+	var active atomic.Pointer[logger.FailedRequestLog]
 	r := gin.New()
 	done := make(chan struct{})
-	handler := WebSocketHandlerWithFailedRequestLog(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s, sink)
+	handler := WebSocketHandlerWithRequestLog(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s, active.Load)
 	r.GET("/:routePrefix/v1/responses", func(c *gin.Context) { defer close(done); handler(c) })
 	server := httptest.NewServer(r)
 	defer server.Close()
@@ -91,6 +92,12 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	// Wait for a local warmup to complete on the same connection while disabled.
+	if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "gpt-5", "generate": false}); err != nil {
+		t.Fatal(err)
+	}
+	_ = readWebSocketJSONUntilType(t, conn, "response.completed")
+	active.Store(sink)
 	for _, v := range []string{"frame-A", "frame-B"} {
 		if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "gpt-5", "input": v, "client_metadata": map[string]string{"fixture": v}}); err != nil {
 			t.Fatal(err)
@@ -154,7 +161,7 @@ func TestFailedRequestEmptyStream(t *testing.T) {
 			}))
 			defer upstream.Close()
 			dir := t.TempDir()
-			sink, err := logger.NewFailedRequestLog(dir)
+			sink, err := logger.NewRequestLog(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,12 +170,12 @@ func TestFailedRequestEmptyStream(t *testing.T) {
 			s := scheduler.NewChannelScheduler(cm, metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), metrics.NewMetricsManager(), session.NewTraceAffinityManager(), nil)
 			env := &config.EnvConfig{ProxyAccessKey: "secret-key", MaxRequestBodySize: 1 << 20}
 			r := gin.New()
-			r.POST("/v1/responses", common.WithFailedRequestLog(sink, 1<<20, "responses", Handler(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s)))
+			r.POST("/v1/responses", common.WithRequestLog(func() *logger.FailedRequestLog { return sink }, 1<<20, "responses", Handler(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s)))
 			w := performResponsesHandlerRequest(t, r, `{"model":"gpt-5","stream":true,"input":[{"role":"user","content":"keep original conversation"}],"api_key":"body-fixture-key"}`)
 			if err := sink.Close(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			data, err := os.ReadFile(filepath.Join(dir, "failed-requests.jsonl"))
+			data, err := os.ReadFile(filepath.Join(dir, "request-logs.jsonl"))
 			if err != nil {
 				t.Fatalf("diagnostic missing (http=%d, calls=%d): %v", w.Code, calls.Load(), err)
 			}
@@ -187,7 +194,7 @@ func TestFailedRequestEmptyStream(t *testing.T) {
 			}
 			text := string(data)
 			if recoverStream {
-				if w.Code != 200 || record.Outcome != "recovered" || strings.Contains(text, "keep original conversation") {
+				if w.Code != 200 || record.Outcome != "recovered" || !strings.Contains(text, "keep original conversation") {
 					t.Fatalf("recovery contract: http=%d outcome=%s", w.Code, record.Outcome)
 				}
 			} else if record.Outcome != "failed" || !strings.Contains(text, "keep original conversation") || !strings.Contains(text, "diagnostic upstream failure") {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/copilot"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/httpclient"
 	"github.com/BenedictKing/ccx/internal/keypool"
 	"github.com/BenedictKing/ccx/internal/middleware"
@@ -1141,8 +1142,10 @@ func requestModelsWithKey(ctx context.Context, client *http.Client, candidateURL
 			utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
 		}
 
+		finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, channelType, "", apiKey)
 		resp, err := client.Do(req)
 		if err != nil {
+			finishLog(0, err, nil)
 			log.Printf("[%s-Models] 请求失败: channel=%s, key=%s, url=%s, error=%v",
 				channelType, upstream.Name, utils.MaskAPIKey(apiKey), candidateURL, err)
 			continue
@@ -1151,6 +1154,7 @@ func requestModelsWithKey(ctx context.Context, client *http.Client, candidateURL
 		if resp.StatusCode == http.StatusOK {
 			body, err := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			finishLog(resp.StatusCode, err, nil)
 			if err != nil {
 				log.Printf("[%s-Models] 读取响应失败: channel=%s, error=%v", channelType, upstream.Name, err)
 				continue
@@ -1160,6 +1164,7 @@ func requestModelsWithKey(ctx context.Context, client *http.Client, candidateURL
 			return body, true
 		}
 
+		finishLog(resp.StatusCode, nil, nil)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			log.Printf("[%s-Models] 上游认证失败: channel=%s, key=%s, status=%d, url=%s",
 				channelType, upstream.Name, utils.MaskAPIKey(apiKey), resp.StatusCode, candidateURL)

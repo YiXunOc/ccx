@@ -71,13 +71,13 @@ func TestFailedRequestOtherStreamingProtocols(t *testing.T) {
 			case "gemini":
 				handler = gemini.Handler(env, cm, s)
 			}
-			sink, err := logger.NewFailedRequestLog(dir)
+			sink, err := logger.NewRequestLog(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer sink.Close(context.Background())
 			r := gin.New()
-			r.POST(test.route, common.WithFailedRequestLog(sink, 1<<20, test.protocol, handler))
+			r.POST(test.route, common.WithRequestLog(func() *logger.FailedRequestLog { return sink }, 1<<20, test.protocol, handler))
 			req := httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(test.body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Api-Key", "fixture-proxy-key")
@@ -86,7 +86,7 @@ func TestFailedRequestOtherStreamingProtocols(t *testing.T) {
 			if err = sink.Close(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			row, err := os.ReadFile(filepath.Join(dir, "failed-requests.jsonl"))
+			row, err := os.ReadFile(filepath.Join(dir, "request-logs.jsonl"))
 			if err != nil {
 				t.Fatal(err)
 			}

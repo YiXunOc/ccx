@@ -132,7 +132,6 @@ func (s *ChannelScheduler) addBoundProtocolCandidates(ctx context.Context, cfg *
 			}
 			ch.ActualModel = actual
 			ch.ProtocolFidelity = "converted"
-			ch.ConversionPenalty = protocolFederationConversionPenalty
 			channels = append(channels, ch)
 			seen[ch.Route.Key()] = true
 		}

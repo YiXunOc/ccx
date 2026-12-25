@@ -28,7 +28,12 @@
         :config="config"
         :saving="saving"
         @update:config="handleConfigUpdate"
+        @enable-request-logs="enableRequestLogs"
       />
+
+      <v-alert v-if="requestLogError" class="mt-3" type="error" role="alert">
+        {{ requestLogError }}
+      </v-alert>
 
       <!-- 路由诊断（dry-run，不发送真实上游请求） -->
       <AutopilotDiagnosePanel class="mt-6" />
@@ -94,6 +99,7 @@ const traces = ref<TraceSummary[]>([])
 const tracesPartial = ref(false)
 const loading = ref(true)
 const saving = ref(false)
+const requestLogError = ref('')
 const tracesLoading = ref(false)
 
 // 详情对话框状态
@@ -103,15 +109,16 @@ const selectedTraceUid = ref('')
 async function fetchAll() {
   loading.value = true
   try {
-    const [cfg, stats, traceResp] = await Promise.all([
-      api.getSmartRoutingConfig(),
+    config.value = await api.getSmartRoutingConfig()
+    const [stats, traceResp] = await Promise.allSettled([
       api.getAutopilotTraceStats(),
       api.getAutopilotTraces({ limit: 50 }),
     ])
-    config.value = cfg
-    traceStats.value = stats
-    traces.value = traceResp.traces
-    tracesPartial.value = traceResp.partial ?? false
+    if (stats.status === 'fulfilled') traceStats.value = stats.value
+    if (traceResp.status === 'fulfilled') {
+      traces.value = traceResp.value.traces
+      tracesPartial.value = traceResp.value.partial ?? false
+    }
   } catch (e) {
     console.error('[Autopilot-View] 加载失败:', e)
   } finally {
@@ -153,9 +160,6 @@ async function handleConfigUpdate(updated: SmartRoutingConfig) {
     if ((updated.racingEnabled ?? false) !== (current.racingEnabled ?? false)) {
       payload.racingEnabled = updated.racingEnabled ?? false
     }
-    if ((updated.channelPreferenceEnabled ?? true) !== (current.channelPreferenceEnabled ?? true)) {
-      payload.channelPreferenceEnabled = updated.channelPreferenceEnabled ?? true
-    }
     if ((updated.affinityPriorityEnabled ?? false) !== (current.affinityPriorityEnabled ?? false)) {
       payload.affinityPriorityEnabled = updated.affinityPriorityEnabled ?? false
     }
@@ -176,6 +180,24 @@ async function handleConfigUpdate(updated: SmartRoutingConfig) {
     config.value = resp
   } catch (e) {
     console.error('[Autopilot-View] 配置保存失败:', e)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function enableRequestLogs() {
+  if (saving.value || config.value?.requestLogCollectionActive) return
+  saving.value = true
+  requestLogError.value = ''
+  try {
+    const updated = await api.updateSmartRoutingConfig({ requestLogCollectionEnabled: true })
+    config.value = config.value ? {
+      ...config.value,
+      requestLogCollectionEnabled: updated.requestLogCollectionEnabled,
+      requestLogCollectionActive: updated.requestLogCollectionActive,
+    } : updated
+  } catch {
+    requestLogError.value = t('autopilot.modePanel.requestLogsError')
   } finally {
     saving.value = false
   }

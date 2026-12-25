@@ -61,9 +61,9 @@ const VBtnStub = defineComponent({
     disabled: { type: Boolean, default: false },
   },
   emits: ['click'],
-  setup(props, { emit, slots }) {
+  setup(props, { emit, slots, attrs }) {
     return () => h('button', {
-      class: props.color === 'primary' ? 'save-button' : 'reset-button',
+      class: attrs['data-testid'] ? undefined : props.color === 'primary' ? 'save-button' : 'reset-button',
       disabled: props.disabled,
       onClick: () => emit('click'),
     }, slots.default?.())
@@ -84,7 +84,6 @@ function config(overrides: Partial<SmartRoutingConfig> = {}): SmartRoutingConfig
     costPreference: 'balanced',
     scenario: 'auto',
     racingEnabled: true,
-    channelPreferenceEnabled: true,
     affinityPriorityEnabled: false,
     rateLimitDiscoveryEnabled: true,
     ...overrides,
@@ -101,6 +100,7 @@ function mountPanel(value: SmartRoutingConfig) {
         VCard: passthroughStub,
         VCardText: passthroughStub,
         VCardTitle: passthroughStub,
+        VDialog: passthroughStub,
         VIcon: passthroughStub,
         VSelect: VSelectStub,
         VSwitch: VSwitchStub,
@@ -199,27 +199,20 @@ describe('AutopilotModePanel KillSwitch', () => {
     })
   })
 
-  it('渠道偏好字段缺失时默认开启，并可随整卡保存为 false', async () => {
-    const wrapper = mountPanel(config({ channelPreferenceEnabled: undefined }))
+  it('不显示旧协议评分开关，保存其他设置时不再提交旧字段', async () => {
+    const wrapper = mountPanel(Object.assign(config(), { channelPreferenceEnabled: false }))
 
-    expect(wrapper.get('.channel-preference-control').attributes('data-model')).toBe('true')
-    expect(wrapper.get('.save-button').attributes('disabled')).toBeDefined()
-
-    await wrapper.get('.channel-preference-control').trigger('click')
-    expect(wrapper.emitted('update:config')).toBeUndefined()
-    expect(wrapper.get('.save-button').attributes('disabled')).toBeUndefined()
-
+    expect(wrapper.find('.channel-preference-control').exists()).toBe(false)
+    await wrapper.get('.racing-control').trigger('click')
     await wrapper.get('.save-button').trigger('click')
-    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0].channelPreferenceEnabled).toBe(false)
+    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0]).not.toHaveProperty('channelPreferenceEnabled')
   })
 
-  it('渠道偏好显式 false 正确回显，重置后仍为 false', async () => {
-    const wrapper = mountPanel(config({ channelPreferenceEnabled: false }))
-
-    expect(wrapper.get('.channel-preference-control').attributes('data-model')).toBe('false')
-    await wrapper.get('.channel-preference-control').trigger('click')
-    await wrapper.get('.reset-button').trigger('click')
-    expect(wrapper.get('.channel-preference-control').attributes('data-model')).toBe('false')
+  it('三种语言不再包含旧协议评分开关文案', () => {
+    for (const messages of [zhCN, en, id]) {
+      expect(messages).not.toHaveProperty('autopilot.modePanel.channelPreference')
+      expect(messages).not.toHaveProperty('autopilot.modePanel.channelPreferenceHint')
+    }
   })
 
   it('亲和优先开关缺省关闭，开启后随整卡保存并能回显和重置', async () => {
@@ -318,17 +311,24 @@ describe('AutopilotModePanel KillSwitch', () => {
     }
   })
 
-  it('三种语言包含渠道偏好文案并说明环境变量强制来源', () => {
-    const preferenceKey = 'autopilot.modePanel.channelPreference'
-    const preferenceHintKey = 'autopilot.modePanel.channelPreferenceHint'
-    for (const messages of [zhCN, en, id]) {
-      expect(messages[preferenceKey]).toBeTruthy()
-      expect(messages[preferenceHintKey]).toBeTruthy()
-    }
-
+  it('三种语言说明环境变量强制急停来源', () => {
     const key = 'autopilot.modePanel.killSwitchForced'
     expect(zhCN[key]).toContain('AUTOPILOT_KILL_SWITCH')
     expect(en[key]).toContain('AUTOPILOT_KILL_SWITCH')
     expect(id[key]).toContain('AUTOPILOT_KILL_SWITCH')
   })
+})
+
+it('confirms a one-way log opt-in and removes the action once active', async () => {
+  const wrapper = mountPanel(config())
+  await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
+  expect(wrapper.emitted('enable-request-logs')).toBeUndefined()
+  await wrapper.get('[data-testid="request-log-cancel"]').trigger('click')
+  expect(wrapper.find('[data-testid="request-log-confirm"]').exists()).toBe(false)
+  await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
+  await wrapper.get('[data-testid="request-log-confirm"]').trigger('click')
+  expect(wrapper.emitted('enable-request-logs')).toHaveLength(1)
+  await wrapper.setProps({ config: config({ requestLogCollectionEnabled: true, requestLogCollectionActive: true }) })
+  expect(wrapper.find('[data-testid="request-log-enable"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="request-log-status"]').text()).toContain('requestLogsActive')
 })

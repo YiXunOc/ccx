@@ -123,14 +123,6 @@ func NewSmartRouter(
 	}
 }
 
-// isChannelPreferenceEnabled 返回协议偏好评分是否启用。
-func (r *SmartRouter) isChannelPreferenceEnabled() bool {
-	if r == nil || r.configManager == nil {
-		return true
-	}
-	return r.configManager.GetAutopilotRouting().IsChannelPreferenceEnabled()
-}
-
 // isLogicalChannelIdentityEnabled 返回是否应在候选/trace/dry-run 中透传 LogicalChannel 身份。
 func (r *SmartRouter) isLogicalChannelIdentityEnabled() bool {
 	if r == nil || r.configManager == nil {
@@ -374,14 +366,18 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 		}
 		e.ScoringCandidate.SavingsScore = savingsMap[savingsKey]
 		scored := r.scoreChannelEntry(&e, ctx)
-		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored})
+		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored, filterReasons: routingHardConstraintReasons(profile, &e)})
+	}
+	latencyApplied := false
+	if profile.Streaming && !autopilotCfg.KillSwitch && serveLatency(autopilotCfg.LatencyScoring, profile) {
+		latencyApplied = r.rankByLatency(profile, scoredEntries, ctx, r.currentTime(), autopilotCfg.LatencyScoring)
 	}
 	sortScoredChannelEntries(scoredEntries, profile.Model)
 
 	selectedCandidates := make([]RoutingPlanCandidate, 0, len(scoredEntries))
 	filteredCandidates := make([]RoutingPlanCandidate, 0, len(scoredEntries))
 	for _, se := range scoredEntries {
-		reasons := routingHardConstraintReasons(profile, &se.entry)
+		reasons := se.filterReasons
 		candidate := RoutingPlanCandidate{
 			ScoredCandidate:       se.scored,
 			Selected:              len(reasons) == 0,
@@ -422,6 +418,9 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 	selectedChannelUID := ""
 	selectedModel := ""
 	sortReasons := []string{"smart_routing_dryrun"}
+	if latencyApplied {
+		sortReasons = append(sortReasons, "first_content_latency")
+	}
 	if fallbackUsed {
 		// 与 auto 一致：全部候选不满足硬约束时，不返回空计划，而是回退到原评分顺序。
 		candidates = append(candidates, filteredCandidates...)
@@ -716,6 +715,7 @@ func (r *SmartRouter) applyCandidatePin(ch *scheduler.ChannelInfo, e channelScor
 	}
 	ch.ActualModel = e.ModelID
 	ch.PinnedKeyIdentity = e.KeyIdentity
+	ch.PinnedEndpointUID = e.EndpointUID
 	ch.PinnedEffort = string(r.effectiveCandidateEffort(profile, e.Effort))
 }
 
@@ -852,16 +852,8 @@ func (r *SmartRouter) executeFilter(
 		}
 		e.ScoringCandidate.SavingsScore = savingsMap[savingsKey]
 		scored := r.scoreChannelEntry(&e, scoringCtx)
-		if e.ProtocolFidelity == "converted" && e.ConversionPenalty > 0 {
-			if r.isChannelPreferenceEnabled() {
-				scored.Score -= e.ConversionPenalty
-				scored.Penalty += e.ConversionPenalty
-				e.EffortAwareTotalScore -= e.ConversionPenalty
-			} else {
-				// Trace 表达实际生效的评分项；协议转换能力及 fidelity 诊断保持不变。
-				e.ConversionPenalty = 0
-			}
-		}
+		// Protocol is an execution/admission property, never a ranking bonus or penalty.
+		e.ConversionPenalty = 0
 		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored})
 	}
 
@@ -1067,6 +1059,35 @@ func (r *SmartRouter) executeFilter(
 		}()
 	}
 
+	// Freeze row-level admission before measuring or deduplicating any route.
+	for i, se := range scoredEntries {
+		reasons := routingHardConstraintReasons(profile, &se.entry)
+
+		// advisor hint 的 MinQualityTier 约束（hint 真正 Applied 时才非零值）；
+		// 行粒度为 (渠道, 模型)，effort 感知：请求实际思考等级下该 (模型,
+		// effort) 组合的档位达标才豁免——高 effort 达线不再无条件绕过模型级
+		// 过滤（medium 请求不能凭 max 档实测分进 premium）。
+		if advisorMinQualityTier != "" {
+			if advisorMinQualityReasons := MinQualityTierReasons(se.entry.ScoringCandidate.QualityTier, advisorMinQualityTier); len(advisorMinQualityReasons) > 0 &&
+				qualityTierRank(EffortAwareQualityTier(se.entry.ModelID, r.effectiveCandidateEffort(profile, se.entry.Effort), se.entry.ScoringCandidate.ModelFamily)) < qualityTierRank(advisorMinQualityTier) {
+				reasons = append(reasons, advisorMinQualityReasons...)
+			}
+		}
+
+		scoredEntries[i].filterReasons = reasons
+	}
+	var routingCfg config.AutopilotRoutingConfig
+	if r.configManager != nil {
+		routingCfg = r.configManager.GetAutopilotRouting()
+	}
+	latencyPolicy := routingCfg.LatencyScoring
+	latencyApplied := false
+	if mode == RoutingModeAuto && matchedIntent == nil && latencyPolicy.Mode != "off" && profile.Streaming {
+		latencyApplied = r.rankByLatency(profile, scoredEntries, scoringCtx, startTime, latencyPolicy)
+		if latencyApplied {
+			nearTieSemanticPreference = sortScoredChannelEntries(scoredEntries, profile.Model)
+		}
+	}
 	// 从已排序的 scoredEntries 构建 trace 候选和结果列表
 	result := make([]scheduler.ChannelInfo, 0, len(scoredEntries))
 	candidates := make([]RoutingCandidate, 0, len(scoredEntries))
@@ -1076,6 +1097,7 @@ func (r *SmartRouter) executeFilter(
 		e := se.entry
 		sc := se.scored
 		candidate := RoutingCandidate{
+			LatencyShadow:         se.latencyEvidence,
 			ChannelUID:            e.ChannelUID,
 			ToolCallSupport:       e.ToolCallSupport.String(),
 			ToolCallEvidence:      e.ToolCallEvidence,
@@ -1144,23 +1166,12 @@ func (r *SmartRouter) executeFilter(
 
 	// ── auto 生效：硬约束过滤 + fail-open ──
 	fallbackUsed := false
-	recheckEnabled := matchedIntent == nil && profile.Streaming && profile.ChannelKind == "responses" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && r.configManager != nil && r.configManager.GetAutopilotRouting().LatencyRecheckDailyBudgetUSD > 0
+	recheckEnabled := profile.LatencyTrialSampled && matchedIntent == nil && profile.Streaming && profile.Operation == "completion" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && routingCfg.EffectiveLatencyRecheck().Enabled && mode == RoutingModeAuto && (routingCfg.LatencyRecheck != nil || profile.ChannelKind == "responses")
 	{
 		filteredResult := make([]scheduler.ChannelInfo, 0, len(scoredEntries))
-		seenFilteredRouteKeys := make(map[routingref.Key]bool, len(scoredEntries))
+		routeSlots := make(map[routingref.Key]int, len(scoredEntries))
 		for i, se := range scoredEntries {
-			reasons := routingHardConstraintReasons(profile, &se.entry)
-
-			// advisor hint 的 MinQualityTier 约束（hint 真正 Applied 时才非零值）；
-			// 行粒度为 (渠道, 模型)，effort 感知：请求实际思考等级下该 (模型,
-			// effort) 组合的档位达标才豁免——高 effort 达线不再无条件绕过模型级
-			// 过滤（medium 请求不能凭 max 档实测分进 premium）。
-			if advisorMinQualityTier != "" {
-				if advisorMinQualityReasons := MinQualityTierReasons(se.entry.ScoringCandidate.QualityTier, advisorMinQualityTier); len(advisorMinQualityReasons) > 0 &&
-					qualityTierRank(EffortAwareQualityTier(se.entry.ModelID, r.effectiveCandidateEffort(profile, se.entry.Effort), se.entry.ScoringCandidate.ModelFamily)) < qualityTierRank(advisorMinQualityTier) {
-					reasons = append(reasons, advisorMinQualityReasons...)
-				}
-			}
+			reasons := se.filterReasons
 
 			if len(reasons) > 0 {
 				candidates[i].Selected = false
@@ -1172,15 +1183,25 @@ func (r *SmartRouter) executeFilter(
 			} else {
 				// 保留未被过滤的渠道：匹配回 ChannelInfo。按路由键去重，
 				// 同渠道一个模型行通过即保留该渠道（取首个通过行=该渠道最高分存活模型）。
-				if !seenFilteredRouteKeys[se.entry.Route.Key()] {
+				if slot, seen := routeSlots[se.entry.Route.Key()]; seen {
+					if recheckEnabled && routingCfg.LatencyRecheck != nil {
+						route := &filteredResult[slot]
+						alt := *route
+						r.applyCandidatePin(&alt, se.entry, profile)
+						if target := r.latencyRecheckCandidate(profile, alt, se.entry, upstreamFor(alt), upstreamModelCapabilities, startTime, routingCfg); target != nil && target.Eligible {
+							route.RecheckAlternatives = append(route.RecheckAlternatives, target)
+						}
+					}
+				} else {
 					for _, ch := range admitted {
 						if federatedRoute(ch, profile.ChannelKind).Key() == se.entry.Route.Key() {
 							r.applyCandidatePin(&ch, se.entry, profile)
+							ch.MeasuredPin = se.latencyEvidence != nil && se.latencyEvidence.Applied && se.latencyEvidence.State == LatencyStateKnown
 							if recheckEnabled {
-								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime)
+								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime, routingCfg)
 							}
 							filteredResult = append(filteredResult, ch)
-							seenFilteredRouteKeys[se.entry.Route.Key()] = true
+							routeSlots[se.entry.Route.Key()] = len(filteredResult) - 1
 							break
 						}
 					}
@@ -1236,11 +1257,6 @@ func (r *SmartRouter) executeFilter(
 		}
 	}
 
-	// Compute the comparison only after admission and explicit-intent handling.
-	if mode == RoutingModeAuto && matchedIntent == nil && !trace.FallbackUsed {
-		r.attachLatencyShadow(profile, scoredEntries, candidates, scoringCtx, startTime)
-	}
-
 	// 记录 trace 信息（v3：五元组展开后行数可膨胀，落盘前按渠道/全局上限截断）
 	trace.Candidates, trace.CandidatesTruncated = truncateTraceCandidates(candidates)
 	trace.CandidatesTotal = len(candidates)
@@ -1248,6 +1264,9 @@ func (r *SmartRouter) executeFilter(
 	// 通过者，全部被过滤并 fail-open 时则恢复为完整候选数。
 	trace.CandidatesAfter = len(result)
 	trace.SortReasons = []string{"smart_routing_score"}
+	if latencyApplied {
+		trace.SortReasons = append(trace.SortReasons, "first_content_latency")
+	}
 	if nearTieSemanticPreference {
 		trace.SortReasons = append(trace.SortReasons, "near_tie_semantic_preference")
 	}
@@ -1420,6 +1439,8 @@ type scoredChannelEntry struct {
 	entry              channelScoreEntry
 	scored             ScoredCandidate
 	latencyShadowIndex int
+	filterReasons      []string
+	latencyEvidence    *LatencyShadowEvidence
 }
 
 // candidateScoreBreakdown 保持 trace 的分项明细与 ScoreCandidate 的十项加权公式同源。
@@ -1542,13 +1563,13 @@ func (r *SmartRouter) effortQualityTierActiveEnabled() bool {
 }
 
 const (
-	// nearTieScoreMargin 避免小幅测量噪声让协议转换候选压过原生精确候选。
+	// nearTieScoreMargin 避免小幅测量噪声压过精确模型与健康偏好。
 	nearTieScoreMargin         = 0.35
 	nearTieRelativeScoreMargin = 0.03
 )
 
 // sortScoredChannelEntries 统一真实路径与 dry-run 的排序语义。
-// 总分仍是第一排序依据；仅在近分组内依次偏好原生协议、精确请求模型、
+// 总分仍是第一排序依据；仅在近分组内依次偏好精确请求模型、
 // 已知健康状态，避免把很小的分数差误当成明确的质量优势。
 // 返回值表示本次是否应用过近分语义偏好。
 func sortScoredChannelEntries(entries []scoredChannelEntry, requestedModel string) bool {
@@ -1605,15 +1626,6 @@ func nearTieScores(a, b float64) bool {
 
 // nearTieSemanticPreference 返回 a 相对 b 的偏好：1=a 优先，-1=b 优先，0=无偏好。
 func nearTieSemanticPreference(a, b channelScoreEntry, requestedModel string) int {
-	aNative := strings.EqualFold(strings.TrimSpace(a.ProtocolFidelity), "native")
-	bNative := strings.EqualFold(strings.TrimSpace(b.ProtocolFidelity), "native")
-	if aNative != bNative {
-		if aNative {
-			return 1
-		}
-		return -1
-	}
-
 	requested := normalizeRoutingModelID(requestedModel)
 	if requested != "" {
 		aExact := normalizeRoutingModelID(a.ModelID) == requested && strings.TrimSpace(a.MappedModel) == ""
@@ -1892,18 +1904,7 @@ func (r *SmartRouter) buildChannelEntryForKey(
 	if modelPricing != nil {
 		listCost := metrics.CalculateTokenCostUSDWithPricing(modelPricing, 1_000_000, 1_000_000, 1_000_000, 1_000_000)
 		entry.EstimatedCost = listCost
-		pricingProviderID := strings.TrimSpace(upstream.ProviderID)
-		if pricingProviderID == "" {
-			pricingProviderID, _ = config.InferProviderIDFromBaseURL(upstream.BaseURL)
-		}
-		if pricingProviderID == "" {
-			for _, baseURL := range upstream.BaseURLs {
-				if inferred, ok := config.InferProviderIDFromBaseURL(baseURL); ok {
-					pricingProviderID = inferred
-					break
-				}
-			}
-		}
+		pricingProviderID := routingPricingProvider(upstream)
 		timeMultiplier := 1.0
 		var graph *config.ExchangeRateGraph
 		if r.configManager != nil {
@@ -2662,8 +2663,9 @@ func (r *SmartRouter) collectChannelEntries(profile *RequestProfile) []channelSc
 			Status:   status,
 		}
 		// 五元组展开与真实路径同构（模型 × 全量 key × effort 档）。
-		entries = r.expandChannelCandidates(ch, &upstream, channelKind, scheduler.ChannelRouteRef{},
-			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, "")
+		route := scheduler.ChannelRouteRef{Kind: channelKind, Index: i, ChannelUID: upstream.ChannelUID}
+		entries = r.expandChannelCandidates(ch, &upstream, channelKind, route,
+			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, profile.TaskClass)
 	}
 	return entries
 }

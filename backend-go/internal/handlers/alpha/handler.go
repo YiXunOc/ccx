@@ -251,15 +251,22 @@ func tryAlphaWithKey(
 	utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
 	req = common.WithRequestLogContext(req, c)
 
+	finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, "Responses", "", apiKey)
 	resp, err := common.SendRequest(req, upstream, envCfg, false, "Alpha")
 	if err != nil {
+		finishLog(0, err, nil)
 		common.RequestLogf(c, "[Alpha] %s 请求失败: %v", operation, err)
 		return false, 0, nil
 	}
 	defer errutil.IgnoreDeferred(resp.Body.Close)
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, readErr := io.ReadAll(resp.Body)
 	respBody = utils.DecompressGzipIfNeeded(resp, respBody)
+	if resp.StatusCode >= 300 {
+		finishLog(resp.StatusCode, readErr, respBody)
+	} else {
+		finishLog(resp.StatusCode, readErr, nil)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		shouldFailover, _ := common.ShouldRetryWithNextKey(resp.StatusCode, respBody, "Responses")

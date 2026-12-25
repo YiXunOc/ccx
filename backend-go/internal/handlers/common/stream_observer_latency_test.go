@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -163,5 +164,40 @@ func TestStreamObserverRecordsContentAndAttemptLatencySeparately(t *testing.T) {
 	}
 	if got.AttemptFirstContentLatencyMs < 9500 || got.AttemptFirstContentLatencyMs > 10500 {
 		t.Fatalf("attemptFirstContentLatencyMs=%d, want ~10s from actual outbound start", got.AttemptFirstContentLatencyMs)
+	}
+}
+func TestLatencyTimeoutEvidenceRequiresLivePrecontentAttempt(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	p := autopilot.RequestProfile{Model: "m", TaskClass: autopilot.TaskClassWorker, Streaming: true, Operation: "completion", EstTokens: 100}
+	ctx, cancel := context.WithCancel(autopilot.ContextWithRequestProfile(req.Context(), p))
+	defer cancel()
+	c.Request = req.WithContext(ctx)
+	var seen []autopilot.LatencyObservation
+	SetLatencyObservationHook(func(_ autopilot.LatencyIdentity, _ autopilot.LatencyCohort, o autopilot.LatencyObservation) {
+		seen = append(seen, o)
+	})
+	defer SetLatencyObservationHook(nil)
+	send := func() {
+		recordPrecontentTimeout(c, "ch_a", "https://a.invalid", "test-key", "responses", "m", "", 5000)
+	}
+	SetStreamAttemptStartedAt(c, time.Now().Add(-6*time.Second))
+	StartStreamTimeoutObservation(c, metrics.NewChannelLogStore(), "fixture", "id", time.Now().Add(-5*time.Second))
+	send()
+	if len(seen) != 0 {
+		t.Fatal("not dispatched")
+	}
+	MarkRoutingAttemptDispatched(c)
+	send()
+	if len(seen) != 1 || seen[0].FirstContentMs != 0 || seen[0].WaitBudgetMs != 5000 || seen[0].Outcome != autopilot.LatencyOutcomeQualifiedTimeout {
+		t.Fatalf("timeout=%+v", seen)
+	}
+	GetStreamTimeoutObserver(c).MarkFirstContent(time.Now())
+	send()
+	StartStreamTimeoutObservation(c, metrics.NewChannelLogStore(), "fixture", "id2", time.Now().Add(-6*time.Second))
+	cancel()
+	send()
+	if len(seen) != 1 {
+		t.Fatal("postcontent or cancellation counted")
 	}
 }

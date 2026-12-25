@@ -282,7 +282,7 @@ func handleMultiChannel(
 
 			return common.MultiChannelAttemptResult{
 				Handled:           handled,
-				Attempted:         true,
+				Attempted:         common.RoutingAttemptDispatched(c),
 				SuccessKey:        successKey,
 				SuccessBaseURLIdx: successBaseURLIdx,
 				FailoverError:     failoverErr,
@@ -858,6 +858,7 @@ func handleAllChannelsFailed(c *gin.Context, failoverErr *common.FailoverError, 
 }
 
 func handleAllKeysFailed(c *gin.Context, failoverErr *common.FailoverError, lastError error) {
+	common.MarkFailedRequestExhausted(c, failoverErr, lastError)
 	if failoverErr == nil && common.RespondContextCapacityError(c, lastError, "Images") {
 		return
 	}

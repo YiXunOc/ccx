@@ -70,8 +70,10 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		finish(false)
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
+	finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, route.apiType, model, apiKey)
 	resp, err := common.SendRequest(req, upstream, env, stream, route.apiType)
 	if err != nil {
+		finishLog(0, err, nil)
 		if errors.Is(err, common.ErrRequestModelMismatch) {
 			finish(false)
 			return nil, nil, compactModelMismatch(err), nil
@@ -86,6 +88,7 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		finishLog(resp.StatusCode, readErr, body)
 		if readErr != nil {
 			tracker.RecordTransientFailure(modelLease, readErr.Error())
 			manager.SettleKeyRecoveryLease(keyLease, false, metrics.FailureClassTransient)
@@ -105,6 +108,7 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
+			finishLog(resp.StatusCode, readErr, nil)
 			if req.Context().Err() == nil {
 				tracker.RecordTransientFailure(modelLease, readErr.Error())
 				manager.SettleKeyRecoveryLease(keyLease, false, metrics.FailureClassTransient)
@@ -114,7 +118,20 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	return resp, nil, nil, finish
+	var logOnce sync.Once
+	return resp, nil, nil, func(success bool) {
+		logOnce.Do(func() {
+			var outcomeErr error
+			if !success {
+				outcomeErr = req.Context().Err()
+				if outcomeErr == nil {
+					outcomeErr = errors.New("compact response processing did not complete")
+				}
+			}
+			finishLog(resp.StatusCode, outcomeErr, nil)
+		})
+		finish(success)
+	}
 }
 
 func compactFailureClass(status int, retryAfter string, body []byte) metrics.FailureClass {

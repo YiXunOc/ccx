@@ -68,7 +68,7 @@ func TestFailedRequestLogQueueAndDrain(t *testing.T) {
 
 func TestFailedRequestLogPrivateRotation(t *testing.T) {
 	dir := t.TempDir()
-	sink, err := NewFailedRequestLog(dir)
+	sink, err := NewRequestLog(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestFailedRequestLogPrivateRotation(t *testing.T) {
 	if err := sink.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "failed-requests.jsonl")
+	path := filepath.Join(dir, "request-logs.jsonl")
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -96,14 +96,14 @@ func TestFailedRequestLogPrivateRotation(t *testing.T) {
 	if string(data) != "{\"fixture\":1}\n{\"fixture\":1}\n" {
 		t.Fatal("records are not JSONL")
 	}
-	if off, err := NewFailedRequestLog("none"); err != nil || off != nil {
+	if off, err := NewRequestLog("none"); err != nil || off != nil {
 		t.Fatalf("disabled directory: sink=%v err=%v", off, err)
 	}
 }
 
 func TestFailedRequestLogArchivePermissions(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "failed-requests.jsonl")
+	path := filepath.Join(dir, "request-logs.jsonl")
 	sink := newFailedRequestLog(&lumberjack.Logger{Filename: path, MaxSize: 1, MaxBackups: 2, MaxAge: 7})
 	t.Cleanup(func() { _ = sink.Close(context.Background()) })
 	payload := strings.Repeat("x", 600<<10)
@@ -115,7 +115,7 @@ func TestFailedRequestLogArchivePermissions(t *testing.T) {
 	if err := sink.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	archives, err := filepath.Glob(filepath.Join(dir, "failed-requests-*.jsonl"))
+	archives, err := filepath.Glob(filepath.Join(dir, "request-logs-*.jsonl"))
 	if err != nil || len(archives) != 1 {
 		t.Fatalf("expected one archive: %v %v", archives, err)
 	}

@@ -36,14 +36,16 @@ type FailedRequestLog struct {
 	lastWarning atomic.Int64
 }
 
-func NewFailedRequestLog(dir string) (*FailedRequestLog, error) {
+const requestLogFile = "request-logs.jsonl"
+
+func NewRequestLog(dir string) (*FailedRequestLog, error) {
 	if IsLogDisabled(dir) {
 		return nil, nil
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	name := filepath.Join(dir, "failed-requests.jsonl")
+	name := filepath.Join(dir, requestLogFile)
 	// lumberjack preserves the active file mode when rotating. Do not accept
 	// a pre-existing non-regular destination (including a symlink).
 	if info, err := os.Lstat(name); err == nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/gin-gonic/gin"
 )
@@ -65,6 +66,42 @@ func TestSoftTrialResponseBoundary(t *testing.T) {
 	}
 }
 
+func TestSoftTrialBudgetCancelClassifiedAtHTTPBoundary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	parent := context.Background()
+	ctx, cancel := context.WithTimeout(parent, 20*time.Millisecond)
+	defer cancel()
+	trial := &softTrialAttempt{parent: parent, reserved: true}
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, softTrialContextKey{}, trial), http.MethodPost, server.URL, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = SendRequestWithLifecycleTrace(req, &config.UpstreamConfig{BaseURL: server.URL}, &config.EnvConfig{}, true, "Responses", nil)
+	if !trial.sent || !errors.Is(err, context.DeadlineExceeded) || isClientSideError(err) {
+		t.Fatalf("sent=%t err=%v: trial budget lost at HTTP boundary", trial.sent, err)
+	}
+}
+
+func TestSoftTrialBudgetCancelIsNotClientCancel(t *testing.T) {
+	parent := context.Background()
+	trial := &softTrialAttempt{parent: parent, sent: true}
+	ctx, cancel := context.WithCancel(context.WithValue(parent, softTrialContextKey{}, trial))
+	cancel()
+	got := classifySoftTrialCancellation(ctx, context.Canceled)
+	if !errors.Is(got, context.DeadlineExceeded) || isClientSideError(got) {
+		t.Fatalf("trial budget must remain upstream timeout, got %v", got)
+	}
+	parent, stop := context.WithCancel(context.Background())
+	trial.parent = parent
+	stop()
+	if got := classifySoftTrialCancellation(ctx, context.Canceled); !errors.Is(got, context.Canceled) {
+		t.Fatalf("parent cancellation must remain neutral, got %v", got)
+	}
+}
+
 func TestSoftTrialTimeoutLeavesParentUsable(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -78,5 +115,16 @@ func TestSoftTrialTimeoutLeavesParentUsable(t *testing.T) {
 	})
 	if out.Handled || c.Request.Context().Err() != nil {
 		t.Fatalf("fallback unavailable: %+v", out)
+	}
+}
+func TestSoftTrialIngressAndWireGuards(t *testing.T) {
+	const base = `{"model":"any","stream":true,"store":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	if !trialBodyAllowed([]byte(base), "chat", false) {
+		t.Fatal("safe request rejected")
+	}
+	for _, extra := range []string{`"tools":[]`, `"store":true`, `"max_tokens":10000`, `"previous_response_id":"x"`, `"background":true`, `"prompt_cache_key":"x"`, `"messages":[{"role":"user","content":"hi"},{"role":"user","content":"more"}]`, `"reasoning_effort":{"invalid":true}`} {
+		if trialBodyAllowed([]byte(base[:len(base)-1]+","+extra+"}"), "chat", true) {
+			t.Errorf("unsafe wire field: %s", extra)
+		}
 	}
 }

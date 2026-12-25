@@ -26,7 +26,11 @@ type recheckDailyState struct {
 // active scheduler owns the ledger in its instance's writable state directory.
 func (s *ChannelScheduler) ReserveLatencyRecheck(uid string, estimatedUSD float64, now time.Time) bool {
 	cfg := s.configManager.GetAutopilotRouting()
-	limit := cfg.LatencyRecheckDailyBudgetUSD
+	policy := cfg.EffectiveLatencyRecheck()
+	if policy.MaxTrialUSD > 0 && estimatedUSD > policy.MaxTrialUSD {
+		return false
+	}
+	limit := policy.DailyBudgetUSD
 	if cfg.KillSwitch || uid == "" || !(estimatedUSD > 0 && estimatedUSD <= limit && limit <= 100000) {
 		return false
 	}
@@ -39,7 +43,10 @@ func (s *ChannelScheduler) ReserveLatencyRecheck(uid string, estimatedUSD float6
 		return false
 	}
 	for k, v := range s.latencyRecheckTargets {
-		if !v.active && !now.Before(v.retryAt) {
+		if v.active {
+			return false
+		} // One trial per scheduler, including across channels.
+		if !now.Before(v.retryAt) {
 			delete(s.latencyRecheckTargets, k)
 		}
 	}

@@ -107,8 +107,8 @@ func TestProtocolFederationMarksConvertedFidelityAndPenalty(t *testing.T) {
 	defer cleanup()
 
 	for _, ch := range s.protocolFederationSiblings("acct-a", ChannelKindMessages) {
-		if ch.ProtocolFidelity != "converted" || ch.ConversionPenalty != protocolFederationConversionPenalty {
-			t.Fatalf("sibling missing conversion metadata: %#v", ch)
+		if ch.ProtocolFidelity != "converted" || ch.ConversionPenalty != 0 {
+			t.Fatalf("sibling must retain conversion attribution without ranking penalty: %#v", ch)
 		}
 	}
 }

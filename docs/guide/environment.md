@@ -335,14 +335,13 @@ if envCfg.EnableRequestLogs {
 - **适用场景**：请求/响应类日志
 - **控制变量**：`ENABLE_REQUEST_LOGS`、`ENABLE_RESPONSE_LOGS`
 
-#### 失败请求诊断日志（默认关闭）
+#### 请求日志收集（默认关闭）
 
-设置 `CCX_FAILED_REQUEST_LOG=true` 后，下次启动在有效日志目录写入 `failed-requests.jsonl`。仅覆盖 Messages、Chat、Responses、Gemini 对话 HTTP/SSE 和 Responses WebSocket；不采集管理接口、未鉴权请求、compact、alpha、图片与向量请求。日志目录为 `none` / `null` 时不写。
+在「全局策略 → 启用亲和优先」下点击「启用日志收集」并确认，新代理请求立即开始采集，重启后保持开启。页面和管理 API 均不提供关闭操作。旧 `CCX_FAILED_REQUEST_LOG` 不再生效，也不会自动启用，既有 `failed-requests.jsonl` 不受影响。`LOG_DIR=none` / `null` 或目录不可写时不能启用。
 
-- 最终失败写入改写前的脱敏会话、上游尝试及最终错误。空流也记录，哪怕上游状态为 HTTP 200。空流后恢复只写摘要，不写会话正文。
-- `CCX_FAILED_REQUEST_BODY_MAX_MB` 默认 8（范围 1–32 MiB）；单次上游错误体最多 256 KiB。超过上限或无法安全记录的内容有省略标记。只记录本次请求实际携带的数据，不回查历史。
-- 文件使用独立轮转（100 MiB、最多 5 个归档、归档最长 7 天，轮转时清理）。Unix 文件权限 `0600`；Windows 应另行限制日志目录的 ACL。
-- 即使已脱敏，普通会话文本仍可能含敏感信息，不应纳入通用日志采集。关闭开关不会删除旧文件。队列满、采集预算不足或写入失败不会改变代理行为。
+- `<LogDir>/request-logs.jsonl`：一个已鉴权的代理逻辑请求一条，记录脱敏原始请求、可观测的上游尝试、耗时及终态。成功、失败、空流、重试恢复均记录；不采集管理接口、未鉴权请求、健康检查或静态资源。
+- `CCX_FAILED_REQUEST_BODY_MAX_MB` 默认 8（1–32 MiB）；单次错误体上限 256 KiB。图片等二进制、multipart、无法安全脱敏或超限的内容仅记录元数据与省略原因。不存完整成功响应或原始 SSE。
+- 独立轮转（100 MiB、最多 5 个归档、归档最长 7 天，轮转时清理）。Unix 文件权限 `0600`；Windows 应限制目录 ACL。脱敏后会话仍可能含敏感信息，不应转发到通用日志系统。超限、队列拥塞或磁盘写入失败可能丢记录，但不影响代理。
 
 ##### 3. 环境门控（开发专用）
 ```go

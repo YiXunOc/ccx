@@ -13,17 +13,27 @@ import (
 
 // Only exact, native, independently verified bindings with simple explicit
 // token pricing participate. Discovery of a model name alone is not verification.
-func (r *SmartRouter) latencyRecheckCandidate(p *RequestProfile, ch scheduler.ChannelInfo, e channelScoreEntry, u *config.UpstreamConfig, caps map[string]config.UpstreamModelCapability, now time.Time) *scheduler.LatencyRecheckCandidate {
-	const protocol = "responses"
-	if u == nil || e.Route.Kind != protocol || u.ServiceType != protocol || e.ModelID != p.Model || u.ManualModel(p.Model) != "" || ch.OverflowRedirect || r.modelProfileStore == nil || r.latencyEstimator == nil || u.BaseURL == "" || u.CostMultiplier == nil || u.ChannelPaymentAmount != nil || u.ChannelCreditAmount != nil || config.IsVolcengineProvider(u) {
+func (r *SmartRouter) latencyRecheckCandidate(p *RequestProfile, ch scheduler.ChannelInfo, e channelScoreEntry, u *config.UpstreamConfig, caps map[string]config.UpstreamModelCapability, now time.Time, cfg config.AutopilotRoutingConfig) *scheduler.LatencyRecheckCandidate {
+	protocol := e.Route.Kind
+	if cfg.LatencyRecheck == nil && protocol != "responses" {
 		return nil
 	}
-	if r.configManager.GetAutopilotRouting().CostOptimization.ProviderTimePricing != nil {
+	// Only enable serializers whose final wire shape is validated by the sender.
+	if u == nil || !(protocol == "chat" && u.ServiceType == "openai" || protocol == "responses" && u.ServiceType == "responses") || e.ModelID != p.Model || u.ManualModel(p.Model) != "" || ch.OverflowRedirect || r.modelProfileStore == nil || r.latencyEstimator == nil || u.BaseURL == "" || u.CostMultiplier == nil || u.ChannelPaymentAmount != nil || u.ChannelCreditAmount != nil || config.IsVolcengineProvider(u) {
+		return nil
+	}
+	if _, timed := cfg.CostOptimization.ProviderTimePricing[strings.ToLower(routingPricingProvider(u))]; timed {
 		return nil
 	}
 	key := ResolvePinnedAPIKey(u, ch.PinnedKeyIdentity)
-	if key == "" || KeyHashFromAPIKey(key) != e.KeyHash || (u.BoundBaseURLForKey(key) != "" && u.BoundBaseURLForKey(key) != u.BaseURL) {
+	baseURL := latencyBaseURL(u, key)
+	if key == "" || KeyHashFromAPIKey(key) != e.KeyHash || !slices.Contains(u.GetAllBaseURLs(), baseURL) || GenerateEndpointUID(e.ChannelUID, baseURL, e.KeyHash) != e.EndpointUID {
 		return nil
+	}
+	if provider, ok := config.InferProviderIDFromBaseURL(baseURL); ok {
+		if _, timed := cfg.CostOptimization.ProviderTimePricing[strings.ToLower(provider)]; timed {
+			return nil
+		}
 	}
 	for _, k := range u.APIKeyConfigs {
 		if k.Key == key && (k.GroupMultiplier != nil || k.SourceSubscriptionUID != "" || k.ConsumptionPolicy == config.KeyConsumptionOpportunistic) {
@@ -52,7 +62,7 @@ func (r *SmartRouter) latencyRecheckCandidate(p *RequestProfile, ch scheduler.Ch
 	}
 	compare := (in*float64(p.EstTokens) + out*256) * mul / 1e6
 	expected := (*pricing.InputCacheMissPrice*float64(p.EstTokens) + out*256) * mul / 1e6
-	profile := r.modelProfileStore.Get(e.ChannelUID, protocol, metrics.GenerateMetricsIdentityKey(u.BaseURL, key, protocol), e.ModelID)
+	profile := r.modelProfileStore.Get(e.ChannelUID, protocol, metrics.GenerateMetricsIdentityKey(baseURL, key, u.ServiceType), e.ModelID)
 	verified := profile != nil && profile.ProbeSuccess && (profile.Source == "capability_test" || profile.Source == "auto_probe")
 	if !verified && r.profileStore != nil {
 		if endpoint := r.profileStore.Get(e.EndpointUID); endpoint != nil {
@@ -63,7 +73,29 @@ func (r *SmartRouter) latencyRecheckCandidate(p *RequestProfile, ch scheduler.Ch
 		return nil
 	}
 	r.latencyEstimator.mu.RLock()
-	_, weight, last := r.latencyEstimator.recentContentEstimate(r.latencyEstimator.samples[id], now)
+	points := r.latencyEstimator.samples[id]
 	r.latencyEstimator.mu.RUnlock()
-	return &scheduler.LatencyRecheckCandidate{EndpointUID: id.EndpointUID, KeyHash: id.KeyHash, Model: id.Model, Effort: ch.PinnedEffort, LastObserved: last, CostUSD: cost, ComparisonCostUSD: compare, ExpectedCostUSD: expected, Eligible: weight < 5}
+	_, weight, last := r.latencyEstimator.recentForPolicy(points, now, cfg.LatencyScoring)
+	return &scheduler.LatencyRecheckCandidate{Protocol: protocol, KeyIdentity: ch.PinnedKeyIdentity, SampleWeight: weight, EndpointUID: id.EndpointUID, KeyHash: id.KeyHash, Model: id.Model, Effort: ch.PinnedEffort, LastObserved: last, CostUSD: cost, ComparisonCostUSD: compare, ExpectedCostUSD: expected, Eligible: weight < cfg.LatencyScoring.MinimumWeight()}
+}
+func routingPricingProvider(upstream *config.UpstreamConfig) string {
+	pricingProviderID := strings.TrimSpace(upstream.ProviderID)
+	if pricingProviderID == "" {
+		pricingProviderID, _ = config.InferProviderIDFromBaseURL(upstream.BaseURL)
+	}
+	if pricingProviderID == "" {
+		for _, baseURL := range upstream.BaseURLs {
+			if inferred, ok := config.InferProviderIDFromBaseURL(baseURL); ok {
+				pricingProviderID = inferred
+				break
+			}
+		}
+	}
+	return pricingProviderID
+}
+func latencyBaseURL(u *config.UpstreamConfig, key string) string {
+	if bound := u.BoundBaseURLForKey(key); bound != "" {
+		return bound
+	}
+	return u.BaseURL
 }

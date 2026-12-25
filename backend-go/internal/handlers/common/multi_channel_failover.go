@@ -143,7 +143,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		hasImageContent = HasImageContent(c, requestBody)
 	}
 	EnsureAutopilotRequestProfile(c, kind, model, "", userID, requestBody)
-	trialAllowed := isStream && kind == scheduler.ChannelKindResponses && channelScheduler.GetConfigManager().GetAutopilotRouting().LatencyRecheckDailyBudgetUSD > 0 && allowSoftTrial(c, requestBody, correlation)
+	routing := channelScheduler.GetConfigManager().GetAutopilotRouting()
+	recheck := routing.EffectiveLatencyRecheck()
+	trialAllowed := isStream && (routing.LatencyRecheck != nil || kind == scheduler.ChannelKindResponses) && recheck.Enabled && allowSoftTrial(c, requestBody, correlation, recheck.SamplePercent)
 
 	// Same-kind candidates are already unique by physical route today. Keeping the bound
 	// separate from failedRoutes makes Phase 4 able to replace it with a deduplicated
@@ -162,7 +164,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	}
 	var pendingOutcome *pendingRoutingAttempt
 
-	for channelAttempt := 0; ; channelAttempt++ {
+	for channelAttempt := 0; ; {
 		// A configuration update may add routes after the request began. Expand
 		// only at the iteration boundary; failedRoutes still bounds repeated sends.
 		if (kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindMessages || kind == scheduler.ChannelKindResponses || kind == scheduler.ChannelKindGemini) && c.Param("routePrefix") == "" && c.GetHeader("X-Channel") == "" {
@@ -204,7 +206,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			CandidateFilter:    candidateFilter,
 		}
 		if channelAttempt == 0 && trialAllowed {
+			selectionOpts.LatencyTrialSampled = true
 			selectionOpts.LatencyRecheck = chooseSoftTrial
+			trialAllowed = false // one opportunity per logical request, even when not dispatched
 		}
 		selection, err := channelScheduler.SelectChannelWithOptions(c.Request.Context(), selectionOpts)
 		if err != nil {
@@ -278,14 +282,14 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}}
 			result = runSoftTrial(c, selection, trial, trySelectedChannel)
 			success := result.SuccessKey != "" && result.LastError == nil
-			if trial.sent {
+			if trial.reserved {
 				// Keep the estimated spend, but do not count a caller limit or cancel against channel failures.
-				neutral := trial.outcome == "output_limit" || trial.outcome == "client_cancelled"
+				neutral := !trial.sent || trial.outcome == "terminal_request_error" || trial.outcome == "output_limit" || trial.outcome == "client_cancelled"
 				channelScheduler.FinishLatencyRecheck(selection.Route.ChannelUID, success || neutral, reservedAt, time.Now())
 			}
 			result.Attempted = trial.sent
 			if selection.Trace != nil {
-				selection.Trace.LatencyTrial = &scheduler.LatencyTrialTrace{TargetUID: selection.Route.ChannelUID, Attempted: trial.sent, Succeeded: success, Fallback: !result.Handled, Committed: trial.committed, Reason: trial.outcome, CorrelationID: correlation}
+				selection.Trace.LatencyTrial = &scheduler.LatencyTrialTrace{Reserved: trial.reserved, ResponseReceived: trial.received, TargetUID: selection.Route.ChannelUID, Attempted: trial.sent, Succeeded: success, Fallback: !result.Handled, Committed: trial.committed, Reason: trial.outcome, CorrelationID: correlation}
 				notifySchedulerDecision(selection)
 			}
 			RequestLogf(c, "[Latency-Recheck] target=%s attempted=%t success=%t fallback=%t committed=%t cause=%s", selection.Route.ChannelUID, trial.sent, success, !result.Handled, trial.committed, trial.outcome)
@@ -347,7 +351,19 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			return
 		}
 
-		failedRoutes[selection.Route.Key()] = true
+		if selection.Reason == scheduler.LatencyRecheckReason && !result.Attempted {
+			// No transport: keep every route and every ordinary failover slot.
+			continue
+		}
+		// A trial only proves one endpoint/key tuple failed. Re-enter ordinary
+		// selection once and let the sender skip that tuple while checking the
+		// remaining endpoint/key bindings. No ordinary attempt slot is consumed here.
+		retryOtherKeys := selection.Reason == scheduler.LatencyRecheckReason && selection.LatencyRecheck != nil && result.Attempted
+		if retryOtherKeys {
+			c.Set(skippedTrialKey, selection.LatencyRecheck)
+		} else {
+			failedRoutes[selection.Route.Key()] = true
+		}
 		for _, routeKey := range result.AlsoFailedRoutes {
 			failedRoutes[routeKey] = true
 		}
@@ -367,7 +383,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}
 		}
 
-		if result.Attempted && upstream != nil {
+		if result.Attempted && upstream != nil && !retryOtherKeys {
 			RequestLogf(c, "[%s-Failover] 警告: 渠道 [%d] %s 所有密钥都失败，尝试下一个渠道", apiType, channelIndex, upstream.Name)
 		}
 		pendingOutcome = &pendingRoutingAttempt{
@@ -376,6 +392,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			result:          result,
 			duration:        attemptDuration,
 			channelFallback: channelAttempt > 0,
+		}
+		if !retryOtherKeys {
+			channelAttempt++
 		}
 	}
 

@@ -32,6 +32,11 @@ type AutopilotRoutingConfig struct {
 	// true 时无条件回退到 "off"；AUTOPILOT_KILL_SWITCH 可在运行态强制启用急停。
 	KillSwitch bool `json:"killSwitch,omitempty"`
 
+	// LatencyScoring is independent of the trial budget. Empty defaults to shadow.
+	LatencyScoring LatencyScoringConfig `json:"latencyScoring,omitempty"`
+
+	// A non-nil policy takes precedence over the legacy budget (including explicit disable).
+	LatencyRecheck *LatencyRecheckConfig `json:"latencyRecheck,omitempty"`
 	// Zero disables real-traffic latency rechecks. Budget is estimated USD per UTC day.
 	LatencyRecheckDailyBudgetUSD float64 `json:"latencyRecheckDailyBudgetUsd,omitempty"`
 
@@ -146,13 +151,14 @@ type AutopilotRoutingConfig struct {
 	// 默认 false（opt-in）：物理画像存在时永不被覆盖；旧配置行为保持不变。
 	LogicalChannelScoringEnabled *bool `json:"logicalChannelScoringEnabled,omitempty"`
 
-	// ChannelPreferenceEnabled 控制请求协议与目标渠道协议一致性评分。
-	// nil 表示默认开启，以兼容缺失该字段的旧配置；显式 false 仅取消协议扣分。
+	// ChannelPreferenceEnabled is retained only to read legacy configuration;
+	// protocol identity no longer contributes to ranking or the management API.
 	ChannelPreferenceEnabled *bool `json:"channelPreferenceEnabled,omitempty"`
 
 	// AffinityPriorityEnabled 控制会话亲和是否优先于当前模式排序。
 	// 默认 false：保持既有 Priority 覆盖亲和行为；true 时仅在当前模式生成的正常可尝试候选内优先亲和。
-	AffinityPriorityEnabled bool `json:"affinityPriorityEnabled"`
+	AffinityPriorityEnabled     bool `json:"affinityPriorityEnabled"`
+	RequestLogCollectionEnabled bool `json:"requestLogCollectionEnabled"`
 }
 
 // IsLogicalChannelIdentityEnabled 返回 LogicalChannel 身份透传是否启用。
@@ -166,14 +172,6 @@ func (c AutopilotRoutingConfig) IsLogicalChannelIdentityEnabled() bool {
 
 // IsLogicalChannelScoringEnabled 返回 LogicalChannel 兄弟渠道画像 fallback 是否启用。
 // 未配置时默认关闭（opt-in）。
-// IsChannelPreferenceEnabled 返回渠道偏好评分是否启用；旧配置缺失时默认开启。
-func (c AutopilotRoutingConfig) IsChannelPreferenceEnabled() bool {
-	if c.ChannelPreferenceEnabled == nil {
-		return true
-	}
-	return *c.ChannelPreferenceEnabled
-}
-
 func (c AutopilotRoutingConfig) IsLogicalChannelScoringEnabled() bool {
 	if c.LogicalChannelScoringEnabled == nil {
 		return false
@@ -1053,21 +1051,6 @@ func (cm *ConfigManager) SetRateLimitDiscoveryEnabled(enabled bool) error {
 	return nil
 }
 
-// SetChannelPreferenceEnabled 更新渠道偏好评分开关并持久化。
-func (cm *ConfigManager) SetChannelPreferenceEnabled(enabled bool) error {
-	cm.mu.Lock()
-	previous := cm.config.AutopilotRouting.deepCopy()
-	cm.config.AutopilotRouting.ChannelPreferenceEnabled = &enabled
-	if err := cm.saveConfigLocked(cm.config); err != nil {
-		cm.config.AutopilotRouting = previous
-		cm.mu.Unlock()
-		return err
-	}
-	log.Printf("[Config-Autopilot] ChannelPreferenceEnabled 已更新: enabled=%v", enabled)
-	cm.fireConfigChangeCallbacks()
-	return nil
-}
-
 // SetAffinityPriorityEnabled 更新亲和优先开关并持久化。
 func (cm *ConfigManager) SetAffinityPriorityEnabled(enabled bool) error {
 	cm.mu.Lock()
@@ -1079,6 +1062,23 @@ func (cm *ConfigManager) SetAffinityPriorityEnabled(enabled bool) error {
 		return err
 	}
 	log.Printf("[Config-Autopilot] AffinityPriorityEnabled 已更新: enabled=%v", enabled)
+	cm.fireConfigChangeCallbacks()
+	return nil
+}
+
+// EnableRequestLogCollection persists the one-way opt-in.
+func (cm *ConfigManager) EnableRequestLogCollection() error {
+	cm.mu.Lock()
+	if cm.config.AutopilotRouting.RequestLogCollectionEnabled {
+		cm.mu.Unlock()
+		return nil
+	}
+	candidate := cm.config
+	candidate.AutopilotRouting.RequestLogCollectionEnabled = true
+	if err := cm.saveConfigLocked(candidate); err != nil {
+		cm.mu.Unlock()
+		return err
+	}
 	cm.fireConfigChangeCallbacks()
 	return nil
 }
@@ -1416,6 +1416,10 @@ func (c AutopilotRoutingConfig) deepCopy() AutopilotRoutingConfig {
 		value := *c.LogicalChannelScoringEnabled
 		cp.LogicalChannelScoringEnabled = &value
 	}
+	if c.LatencyRecheck != nil {
+		v := *c.LatencyRecheck
+		cp.LatencyRecheck = &v
+	}
 	if c.ChannelPreferenceEnabled != nil {
 		value := *c.ChannelPreferenceEnabled
 		cp.ChannelPreferenceEnabled = &value
@@ -1442,4 +1446,40 @@ func (c AutopilotRoutingConfig) deepCopy() AutopilotRoutingConfig {
 	}
 
 	return cp
+}
+
+// LatencyScoringConfig controls use of recent in-memory evidence, never dispatches trials.
+type LatencyScoringConfig struct {
+	Mode                string  `json:"mode,omitempty"`
+	CanaryPercent       int     `json:"canaryPercent,omitempty"`
+	MinimumSampleWeight float64 `json:"minimumSampleWeight,omitempty"`
+	MaxSampleAgeMinutes int     `json:"maxSampleAgeMinutes,omitempty"`
+}
+
+func (c LatencyScoringConfig) MinimumWeight() float64 {
+	if c.MinimumSampleWeight >= 5 {
+		return c.MinimumSampleWeight
+	}
+	return 5
+}
+
+type LatencyRecheckConfig struct {
+	Enabled        bool    `json:"enabled"`
+	DailyBudgetUSD float64 `json:"dailyBudgetUsd"`
+	SamplePercent  int     `json:"samplePercent,omitempty"`
+	MaxTrialUSD    float64 `json:"maxTrialUsd,omitempty"`
+}
+
+func (c AutopilotRoutingConfig) EffectiveLatencyRecheck() LatencyRecheckConfig {
+	v := LatencyRecheckConfig{Enabled: true, DailyBudgetUSD: c.LatencyRecheckDailyBudgetUSD}
+	if c.LatencyRecheck != nil {
+		v = *c.LatencyRecheck
+	}
+	if v.SamplePercent == 0 {
+		v.SamplePercent = 1
+	}
+	if c.KillSwitch || !v.Enabled || v.SamplePercent < 1 || v.SamplePercent > 100 || v.MaxTrialUSD < 0 || !(v.DailyBudgetUSD > 0 && v.DailyBudgetUSD <= 100000) {
+		return LatencyRecheckConfig{}
+	}
+	return v
 }

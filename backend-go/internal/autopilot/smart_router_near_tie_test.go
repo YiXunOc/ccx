@@ -61,3 +61,10 @@ func TestSortScoredChannelEntriesNearTiePrefersExactModelAfterFidelity(t *testin
 		t.Fatalf("near-tie exact-model selection = %q, want exact", got)
 	}
 }
+func TestNearTieEqualSemanticsNoProtocolBonus(t *testing.T) {
+	rows := []scoredChannelEntry{nearTieTestEntry("converted", 9.2, "converted", "m", "", HealthStateHealthy), nearTieTestEntry("native", 9, "native", "m", "", HealthStateHealthy)}
+	sortScoredChannelEntries(rows, "m")
+	if rows[0].entry.ChannelUID != "converted" {
+		t.Fatal("native displaced higher score")
+	}
+}

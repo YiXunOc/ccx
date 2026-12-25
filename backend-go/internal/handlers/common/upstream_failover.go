@@ -75,7 +75,9 @@ type tryUpstreamOptions struct {
 	// 剥离 responses 历史 encrypted_content 并回显 X-CCX-Model-Redirect。
 	overflowRedirect bool
 	// 五元组调度 pin：选中候选行的 key 身份与思考档位（锁定首选，执行层兜底）。
+	measuredPin          bool
 	executionKeyIdentity string
+	executionEndpointUID string
 	executionEffort      string
 }
 
@@ -93,6 +95,8 @@ func WithSelectionTrace(selection *scheduler.SelectionResult) TryUpstreamOption 
 		))
 		if opts.executionKeyIdentity == "" {
 			opts.executionKeyIdentity = selection.ExecutionKeyIdentity
+			opts.executionEndpointUID = selection.ExecutionEndpointUID
+			opts.measuredPin = selection.MeasuredPin
 		}
 		if opts.executionEffort == "" {
 			opts.executionEffort = selection.ExecutionEffort
@@ -654,11 +658,38 @@ func TryUpstreamWithAllKeys(
 
 	urlResults = applyPolicyToURLs(endpointPolicy, urlResults, apiType, c)
 	trial := softTrialFromContext(c.Request.Context())
+	if tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && tryOpts.executionEndpointUID != "" {
+		for i, candidate := range urlResults {
+			if autopilot.GenerateEndpointUID(upstream.ChannelUID, candidate.URL, autopilot.KeyHashFromAPIKey(pinnedAPIKey)) == tryOpts.executionEndpointUID {
+				urlResults[0], urlResults[i] = urlResults[i], urlResults[0]
+				break
+			}
+		}
+	}
 
 	for urlIdx, urlResult := range urlResults {
 		currentBaseURL := urlResult.URL
 		originalIdx := urlResult.OriginalIdx // 原始索引用于指标记录
 		failedKeys := make(map[string]bool)  // 每个 BaseURL 重置失败 Key 列表
+		if trial != nil {
+			if pinnedAPIKey == "" || trial.target == nil || autopilot.GenerateEndpointUID(upstream.ChannelUID, currentBaseURL, trial.target.KeyHash) != trial.target.EndpointUID {
+				continue
+			}
+			for _, key := range upstream.APIKeys {
+				if key != pinnedAPIKey {
+					failedKeys[key] = true
+				}
+			}
+		}
+		if skip, ok := c.Get(skippedTrialKey); ok {
+			if target, ok := skip.(*scheduler.LatencyRecheckCandidate); ok && target.Model == redirectedModel && target.EndpointUID == autopilot.GenerateEndpointUID(upstream.ChannelUID, currentBaseURL, target.KeyHash) {
+				for _, key := range upstream.APIKeys {
+					if autopilot.KeyHashFromAPIKey(key) == target.KeyHash {
+						failedKeys[key] = true
+					}
+				}
+			}
+		}
 		maxRetries := len(upstream.APIKeys)
 		shortEmptyRetried := make(map[string]bool)
 		var retrySelection keypool.Selection
@@ -728,7 +759,20 @@ func TryUpstreamWithAllKeys(
 				// 步骤 5+6: EndpointAttemptPolicy FilterKeys + SortKeys
 				// selectAttemptAPIKeyFiltered 在 keypool.CandidatesForModel 之后应用 policy 过滤/排序。
 				// nil policy 时回退到 selectAttemptAPIKey（行为不变）。
-				selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, failedKeys, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
+				// Apply a measured pin only to the first ordinary selection. Retain
+				// normal Key eligibility and retry order if it is no longer usable.
+				if tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && !failedKeys[pinnedAPIKey] && attemptOrdinal == 0 {
+					restricted := make(map[string]bool, len(upstream.APIKeys))
+					for _, key := range upstream.APIKeys {
+						if key != pinnedAPIKey {
+							restricted[key] = true
+						}
+					}
+					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, restricted, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
+				}
+				if apiKey == "" || err != nil {
+					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, failedKeys, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
+				}
 				if err != nil {
 					if envCfg.ShouldLog("debug") {
 						RequestLogf(c, "[%s-Key-Select-Debug] stage=key_pool outcome=skipped reason=no_eligible_key channel_index=%d channel_name=%q channel_uid=%s correlation=%s",
@@ -1140,7 +1184,10 @@ func TryUpstreamWithAllKeys(
 			}
 			originalReasoningEffort := extractReasoningEffortForLog(requestBody)
 			actualAttemptModel, actualReasoningEffort := extractActualRequestLogDetails(req)
-			if trial != nil && !trial.matches(upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort) {
+			if trial != nil && (!trial.matches(upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort) || req.GetBody == nil || !trialBodyAllowed(snapshotRequestBodyForLog(req), string(executionKind), true)) {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
 				return false, "", 0, nil, nil, nil
 			}
 			if actualAttemptModel == "" {
@@ -1405,17 +1452,21 @@ func TryUpstreamWithAllKeys(
 			}
 			if trial != nil {
 				if c.Request.Context().Err() != nil || trial.reserve == nil || !trial.reserve() {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
 					metricsManager.RecordRequestFinalizeIgnored(currentBaseURL, apiKey, metricsServiceType, requestID)
 					channelScheduler.RecordRequestEnd(currentBaseURL, apiKey, metricsServiceType, executionKind)
 					CompleteLog(channelLogStore, metricsKey, logRequestID, 0, false, "trial not dispatched", isRetryAttempt)
 					finishPayloadAttempt(c, payloadObserver, context.Canceled, 0, payloadWriteBefore)
 					return false, "", 0, nil, nil, nil
 				}
-				trial.sent = true
+				trial.reserved = true
 			}
 			attemptStartedAt = time.Now()
-			diagnosticAttempt := startFailedAttempt(c, captureCtx)
+			lifecycleTrace.OnDispatch = func() { MarkRoutingAttemptDispatched(c) }
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
+			diagnosticAttempt := startFailedAttempt(c, captureCtx)
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
 				lastError = err
@@ -2002,7 +2053,10 @@ func TryUpstreamWithAllKeys(
 				c.Writer = ObserveDownstreamSSEWriter(c.Writer, payloadObserver)
 			}
 			usage, err = handleSuccess(c, resp, upstreamCopy, apiKey, attemptBody)
-			if isStream && errors.Is(c.Request.Context().Err(), context.Canceled) && (err == nil || errors.Is(err, ErrStreamPostCommitIncomplete)) {
+			if trial != nil {
+				err = classifySoftTrialCancellation(c.Request.Context(), err)
+			}
+			if isStream && errors.Is(c.Request.Context().Err(), context.Canceled) && (trial == nil || trial.parent == nil || trial.parent.Err() != nil) && (err == nil || errors.Is(err, ErrStreamPostCommitIncomplete)) {
 				err = context.Canceled
 			}
 			if downstream, ok := c.Writer.(*downstreamWriter); ok {
@@ -2020,6 +2074,9 @@ func TryUpstreamWithAllKeys(
 			if isStream {
 				if err == nil && !racingSuperseded && req.Context().Err() == nil && c.Request.Context().Err() == nil {
 					RecordLatencyObservationFromSuccess(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort)
+				} else if !racingSuperseded && errors.Is(err, ErrStreamFirstContentTimeout) && !c.Writer.Written() && req.Context().Err() == nil {
+					wait := ResolveStreamPreflightTimeouts(upstreamCopy, metricsManager.GetCircuitBreakerConfig()).FirstContentTimeoutMs
+					recordPrecontentTimeout(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort, wait)
 				}
 				FinishStreamTimeoutObservation(c)
 				// 工具调用能力自学习（被动侧·成功路径）：强制 tool_choice 的请求 2xx
@@ -2217,7 +2274,7 @@ func TryUpstreamWithAllKeys(
 						MarkFailedRequestTerminal(c, diagnostic.kind, nil)
 					}
 				} else {
-					finishFailedAttempt(c, diagnosticAttempt, "success", resp.StatusCode, attemptStartedAt, nil, nil, nil, apiKey)
+					finishFailedAttempt(c, diagnosticAttempt, "success", resp.StatusCode, attemptStartedAt, nil, nil, payloadObserver, apiKey)
 				}
 			}
 			if markURLSuccess != nil {

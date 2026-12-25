@@ -1,7 +1,9 @@
 package autopilot
 
 import (
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -114,6 +116,73 @@ func TestLatencyScoreUsesSameCohortBaselineAndBoundedConfidence(t *testing.T) {
 	}
 	if fastScore.BaselineMs <= 0 || slowScore.BaselineMs != fastScore.BaselineMs {
 		t.Fatalf("comparable candidates must share a frozen cohort baseline: fast=%+v slow=%+v", fastScore, slowScore)
+	}
+}
+
+func TestLatencyEstimatorReclaimsExpiredIdentities(t *testing.T) {
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	e := NewLatencyEstimator(LatencyEstimatorConfig{MaxAge: time.Minute})
+	cohort := LatencyCohort{Model: "m", Protocol: "responses", Effort: "medium", RequestClass: "worker-small", BaselineMs: 1000}
+	stale := LatencyIdentity{ChannelUID: "stale", Protocol: "responses", EndpointUID: "e", KeyHash: "k", Model: "m", Effort: "medium", RequestClass: "worker-small"}
+	fresh := stale
+	fresh.ChannelUID = "fresh"
+	e.Observe(stale, cohort, LatencyObservation{At: now, FirstContentMs: 100, Outcome: LatencyOutcomeSuccess})
+	e.Observe(fresh, cohort, LatencyObservation{At: now.Add(2 * time.Minute), FirstContentMs: 200, Outcome: LatencyOutcomeSuccess})
+	if _, ok := e.samples[stale]; ok {
+		t.Fatal("expired identity still retained after a later observation")
+	}
+	if got := e.Score(fresh, cohort, now.Add(2*time.Minute)); got.State != LatencyStateKnown {
+		t.Fatalf("fresh evidence lost while reclaiming expired identities: %+v", got)
+	}
+}
+
+func TestLatencyEstimatorBoundsIdentitiesAndEvictsOldest(t *testing.T) {
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	e := NewLatencyEstimator(LatencyEstimatorConfig{MaxAge: 24 * time.Hour})
+	cohort := LatencyCohort{Model: "m", Protocol: "responses", Effort: "medium", RequestClass: "worker-small", BaselineMs: 1000}
+	id := LatencyIdentity{Protocol: "responses", EndpointUID: "e", KeyHash: "k", Model: "m", Effort: "medium", RequestClass: "worker-small"}
+	id.ChannelUID = "oldest"
+	e.Observe(id, cohort, LatencyObservation{At: now, FirstContentMs: 100, Outcome: LatencyOutcomeSuccess})
+	for i := 1; i <= 10000; i++ {
+		id.ChannelUID = fmt.Sprintf("channel-%d", i)
+		e.Observe(id, cohort, LatencyObservation{At: now.Add(time.Duration(i) * time.Millisecond), FirstContentMs: 100, Outcome: LatencyOutcomeSuccess})
+	}
+	if got := len(e.samples); got != 10000 {
+		t.Fatalf("identities=%d, want 10000", got)
+	}
+	id.ChannelUID = "oldest"
+	if _, ok := e.samples[id]; ok {
+		t.Fatal("oldest identity was not evicted")
+	}
+	id.ChannelUID = "channel-10000"
+	if got := e.Score(id, cohort, now.Add(10*time.Second)); got.State != LatencyStateKnown {
+		t.Fatalf("new identity was not retained: %+v", got)
+	}
+}
+
+func TestLatencyEstimatorConcurrentSnapshotAndBoundedObservations(t *testing.T) {
+	now := time.Now().UTC()
+	e := NewLatencyEstimator(LatencyEstimatorConfig{})
+	cohort := LatencyCohort{Model: "m", Protocol: "responses", Effort: "medium", RequestClass: "worker-small", BaselineMs: 1000}
+	id := LatencyIdentity{ChannelUID: "shared", Protocol: "responses", EndpointUID: "e", KeyHash: "k", Model: "m", Effort: "medium", RequestClass: "worker-small"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			e.Observe(id, cohort, LatencyObservation{At: now.Add(time.Duration(i) * time.Millisecond), FirstContentMs: 100, Outcome: LatencyOutcomeSuccess})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			e.Score(id, cohort, now.Add(time.Duration(i)*time.Millisecond))
+			e.CohortBaseline(cohort, now.Add(time.Duration(i)*time.Millisecond))
+		}
+	}()
+	wg.Wait()
+	if got := len(e.samples[id]); got != 256 {
+		t.Fatalf("samples for shared identity=%d, want 256", got)
 	}
 }
 

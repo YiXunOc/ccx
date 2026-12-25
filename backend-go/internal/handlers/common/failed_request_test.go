@@ -34,12 +34,12 @@ func TestFailedRequestSnapshotAndPrivacy(t *testing.T) {
 		{"over capture limit", 502, 8, true, false, false, "over_limit"},
 		{"panic recovered", 500, 1024, true, false, true, "captured"},
 		{"unauthorized", 401, 1024, false, false, false, ""},
-		{"cancelled", 502, 1024, true, true, false, ""},
-		{"success", 200, 1024, true, false, false, ""},
+		{"cancelled", 502, 1024, true, true, false, "captured"},
+		{"success", 200, 1024, true, false, false, "captured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			sink, err := logger.NewFailedRequestLog(dir)
+			sink, err := logger.NewRequestLog(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,7 +48,7 @@ func TestFailedRequestSnapshotAndPrivacy(t *testing.T) {
 			defer cancel()
 			router := gin.New()
 			router.Use(gin.RecoveryWithWriter(io.Discard))
-			router.POST("/proxy", WithFailedRequestLog(sink, tc.limit, "responses", func(c *gin.Context) {
+			router.POST("/proxy", WithRequestLog(func() *logger.FailedRequestLog { return sink }, tc.limit, "responses", func(c *gin.Context) {
 				middleware.ProxyAuthMiddleware(env)(c)
 				if c.IsAborted() {
 					return
@@ -91,7 +91,7 @@ func TestFailedRequestSnapshotAndPrivacy(t *testing.T) {
 			if err = sink.Close(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			data, err := os.ReadFile(filepath.Join(dir, "failed-requests.jsonl"))
+			data, err := os.ReadFile(filepath.Join(dir, "request-logs.jsonl"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,6 +110,9 @@ func TestFailedRequestSnapshotAndPrivacy(t *testing.T) {
 			}
 			if tc.capture == "captured" && (!strings.Contains(string(row.Request.Body), "captured fixture") || row.Request.Model != "original-model") {
 				t.Fatal("original conversation missing")
+			}
+			if tc.cancel && row.Outcome != "cancelled" {
+				t.Fatal("cancellation not recorded")
 			}
 			if tc.panic && (row.Final.Kind != "panic" || !strings.Contains(row.Final.Stack, "TestFailedRequestSnapshotAndPrivacy")) {
 				t.Fatal("panic evidence missing")

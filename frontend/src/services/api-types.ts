@@ -1749,6 +1749,8 @@ export interface ScenarioPresetView {
 export type RoutingScenario = 'auto' | 'daily_dev' | 'hard_problem' | 'background' | 'batch_cheap'
 
 export interface SmartRoutingConfig {
+  requestLogCollectionEnabled?: boolean
+  requestLogCollectionActive?: boolean
   killSwitchActive: boolean
   killSwitchConfigured?: boolean
   killSwitchForced?: boolean
@@ -1757,7 +1759,6 @@ export interface SmartRoutingConfig {
   scenarioPresets?: ScenarioPresetView[]
   l2ProbeEnabled?: boolean
   racingEnabled?: boolean
-  channelPreferenceEnabled?: boolean
   affinityPriorityEnabled?: boolean
   rateLimitDiscoveryEnabled: boolean
   keyAutoWeightEnabled?: boolean
@@ -1765,11 +1766,11 @@ export interface SmartRoutingConfig {
 
 /** PUT /smart-routing/config 请求体，只包含允许持久化的配置字段。 */
 export interface SmartRoutingConfigUpdate {
+  requestLogCollectionEnabled?: true
   killSwitch?: boolean
   costPreference?: string
   scenario?: RoutingScenario
   racingEnabled?: boolean
-  channelPreferenceEnabled?: boolean
   affinityPriorityEnabled?: boolean
   rateLimitDiscoveryEnabled?: boolean
   keyAutoWeightEnabled?: boolean

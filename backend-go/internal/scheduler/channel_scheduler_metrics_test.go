@@ -517,13 +517,13 @@ func TestSmartFallbackPreservesSelectedExecutionPins(t *testing.T) {
 	cfg := config.Config{Upstream: []config.UpstreamConfig{{Name: "a", ChannelUID: "a", BaseURL: "https://a.example.com", APIKeys: []string{"sk-a"}, Status: "active", Priority: 1}}}
 	s, cleanup := createTestScheduler(t, cfg)
 	defer cleanup()
-	channels := []ChannelInfo{{Route: ChannelRouteRef{Kind: string(ChannelKindMessages), Index: 0, ChannelUID: "a"}, Index: 0, Priority: 1, Status: "active", ActualModel: "mapped", PinnedKeyIdentity: "key-id", PinnedEffort: "high", OverflowRedirect: true}}
+	channels := []ChannelInfo{{Route: ChannelRouteRef{Kind: string(ChannelKindMessages), Index: 0, ChannelUID: "a"}, Index: 0, Priority: 1, Status: "active", ActualModel: "mapped", PinnedKeyIdentity: "key-id", PinnedEndpointUID: "ep-target", MeasuredPin: true, PinnedEffort: "high", OverflowRedirect: true}}
 	got, err := s.selectFallbackChannel(channels, map[int]bool{}, ChannelKindMessages)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ExecutionModel != "mapped" || got.ExecutionKeyIdentity != "key-id" || got.ExecutionEffort != "high" || !got.OverflowRedirect {
-		t.Fatalf("fallback lost selected execution pins: model=%q key=%q effort=%q redirect=%v", got.ExecutionModel, got.ExecutionKeyIdentity, got.ExecutionEffort, got.OverflowRedirect)
+	if got.ExecutionModel != "mapped" || got.ExecutionKeyIdentity != "key-id" || got.ExecutionEndpointUID != "ep-target" || !got.MeasuredPin || got.ExecutionEffort != "high" || !got.OverflowRedirect {
+		t.Fatalf("fallback lost selected execution pins: model=%q key=%q endpoint=%q measured=%v effort=%q redirect=%v", got.ExecutionModel, got.ExecutionKeyIdentity, got.ExecutionEndpointUID, got.MeasuredPin, got.ExecutionEffort, got.OverflowRedirect)
 	}
 }
 

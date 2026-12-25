@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,40 +25,42 @@ type ScenarioPresetView struct {
 // RoutingConfigResponse GET /smart-routing/config 响应体。
 // 安全视图，只暴露只读字段，不暴露完整配置。
 type RoutingConfigResponse struct {
-	KillSwitchActive          bool                 `json:"killSwitchActive"`
-	KillSwitchConfigured      bool                 `json:"killSwitchConfigured"`
-	KillSwitchForced          bool                 `json:"killSwitchForced"`
-	CostPreference            string               `json:"costPreference,omitempty"`
-	Scenario                  string               `json:"scenario,omitempty"`
-	ScenarioPresets           []ScenarioPresetView `json:"scenarioPresets,omitempty"`
-	L2ProbeEnabled            bool                 `json:"l2ProbeEnabled,omitempty"`
-	RacingEnabled             bool                 `json:"racingEnabled,omitempty"`
-	ChannelPreferenceEnabled  bool                 `json:"channelPreferenceEnabled"`
-	AffinityPriorityEnabled   bool                 `json:"affinityPriorityEnabled"`
-	RateLimitDiscoveryEnabled bool                 `json:"rateLimitDiscoveryEnabled"`
-	KeyAutoWeightEnabled      bool                 `json:"keyAutoWeightEnabled"`
+	RequestLogCollectionEnabled bool                 `json:"requestLogCollectionEnabled"`
+	RequestLogCollectionActive  bool                 `json:"requestLogCollectionActive"`
+	KillSwitchActive            bool                 `json:"killSwitchActive"`
+	KillSwitchConfigured        bool                 `json:"killSwitchConfigured"`
+	KillSwitchForced            bool                 `json:"killSwitchForced"`
+	CostPreference              string               `json:"costPreference,omitempty"`
+	Scenario                    string               `json:"scenario,omitempty"`
+	ScenarioPresets             []ScenarioPresetView `json:"scenarioPresets,omitempty"`
+	L2ProbeEnabled              bool                 `json:"l2ProbeEnabled,omitempty"`
+	RacingEnabled               bool                 `json:"racingEnabled,omitempty"`
+	AffinityPriorityEnabled     bool                 `json:"affinityPriorityEnabled"`
+	RateLimitDiscoveryEnabled   bool                 `json:"rateLimitDiscoveryEnabled"`
+	KeyAutoWeightEnabled        bool                 `json:"keyAutoWeightEnabled"`
 }
 
 // RoutingConfigUpdateRequest PUT /smart-routing/config 请求体。
 // 仅允许修改下方显式列出的持久化配置字段。
 type RoutingConfigUpdateRequest struct {
-	KillSwitch                *bool  `json:"killSwitch,omitempty"`
-	RolloutPercent            *int   `json:"rolloutPercent,omitempty"`
-	CostPreference            string `json:"costPreference,omitempty"`
-	Scenario                  string `json:"scenario,omitempty"`
-	RacingEnabled             *bool  `json:"racingEnabled,omitempty"`
-	ChannelPreferenceEnabled  *bool  `json:"channelPreferenceEnabled,omitempty"`
-	AffinityPriorityEnabled   *bool  `json:"affinityPriorityEnabled,omitempty"`
-	RateLimitDiscoveryEnabled *bool  `json:"rateLimitDiscoveryEnabled,omitempty"`
-	KeyAutoWeightEnabled      *bool  `json:"keyAutoWeightEnabled,omitempty"`
+	RequestLogCollectionEnabled *bool  `json:"requestLogCollectionEnabled,omitempty"`
+	KillSwitch                  *bool  `json:"killSwitch,omitempty"`
+	RolloutPercent              *int   `json:"rolloutPercent,omitempty"`
+	CostPreference              string `json:"costPreference,omitempty"`
+	Scenario                    string `json:"scenario,omitempty"`
+	RacingEnabled               *bool  `json:"racingEnabled,omitempty"`
+	AffinityPriorityEnabled     *bool  `json:"affinityPriorityEnabled,omitempty"`
+	RateLimitDiscoveryEnabled   *bool  `json:"rateLimitDiscoveryEnabled,omitempty"`
+	KeyAutoWeightEnabled        *bool  `json:"keyAutoWeightEnabled,omitempty"`
 }
 
 // ─── 路由注册 ─────────────────────────────────────────────────────────────────────────
 
 // RoutingConfigDeps 智能路由配置路由的依赖注入。
 type RoutingConfigDeps struct {
-	CfgManager *config.ConfigManager
-	TraceStore *TraceStore
+	CfgManager  *config.ConfigManager
+	TraceStore  *TraceStore
+	RequestLogs *logger.RequestLogCollection
 }
 
 // RegisterRoutingConfigRoutes 注册智能路由配置 API 路由。
@@ -73,7 +76,7 @@ func RegisterRoutingConfigRoutes(group *gin.RouterGroup, deps *RoutingConfigDeps
 // 返回当前智能路由配置的安全视图。
 func handleGetRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.JSON(http.StatusOK, currentRoutingConfigResponse(deps.CfgManager))
+		c.JSON(http.StatusOK, currentRoutingConfigResponse(deps))
 	}
 }
 
@@ -84,6 +87,25 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 		var req RoutingConfigUpdateRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "无效的请求体"})
+			return
+		}
+
+		if req.RequestLogCollectionEnabled != nil {
+			if !*req.RequestLogCollectionEnabled {
+				c.JSON(http.StatusConflict, gin.H{"error": "请求日志收集仅支持启用"})
+				return
+			}
+			// Enable is deliberately a single-field operation, so an I/O error
+			// cannot leave unrelated routing settings partially saved.
+			if req.KillSwitch != nil || req.RolloutPercent != nil || req.CostPreference != "" || req.Scenario != "" || req.RacingEnabled != nil || req.AffinityPriorityEnabled != nil || req.RateLimitDiscoveryEnabled != nil || req.KeyAutoWeightEnabled != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "请单独启用请求日志收集"})
+				return
+			}
+			if deps.RequestLogs == nil || deps.RequestLogs.Enable(deps.CfgManager.EnableRequestLogCollection) != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "无法启用请求日志收集，请检查日志目录和配置文件权限"})
+				return
+			}
+			c.JSON(http.StatusOK, currentRoutingConfigResponse(deps))
 			return
 		}
 
@@ -119,13 +141,6 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 		}
 
 		// 竞速模式全局开关（racing.enabled）
-		if req.ChannelPreferenceEnabled != nil {
-			if err := deps.CfgManager.SetChannelPreferenceEnabled(*req.ChannelPreferenceEnabled); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存渠道偏好配置失败"})
-				return
-			}
-		}
-
 		if req.RacingEnabled != nil {
 			if err := deps.CfgManager.SetRacingEnabled(*req.RacingEnabled); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存竞速配置失败"})
@@ -152,7 +167,7 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 		}
 
-		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.ChannelPreferenceEnabled == nil && req.AffinityPriorityEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
+		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.AffinityPriorityEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "至少需要提供一项可修改的智能路由配置"})
 			return
 		}
@@ -165,7 +180,7 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 		}
 
 		// 返回更新后的安全视图
-		c.JSON(http.StatusOK, currentRoutingConfigResponse(deps.CfgManager))
+		c.JSON(http.StatusOK, currentRoutingConfigResponse(deps))
 	}
 }
 
@@ -180,12 +195,15 @@ func isValidScenarioMode(mode string) bool {
 	return false
 }
 
-func currentRoutingConfigResponse(cfgManager *config.ConfigManager) RoutingConfigResponse {
+func currentRoutingConfigResponse(deps *RoutingConfigDeps) RoutingConfigResponse {
+	cfgManager := deps.CfgManager
 	cfg := cfgManager.GetPersistedAutopilotRouting()
 	configured := cfg.KillSwitch
 	forced := isTruthyEnv(os.Getenv("AUTOPILOT_KILL_SWITCH"))
 	response := routingConfigResponse(cfg, configured, forced, cfgManager.GetRacingEnabled())
 	response.KeyAutoWeightEnabled = cfgManager.GetKeyAutoWeightEnabled()
+	response.RequestLogCollectionEnabled = cfg.RequestLogCollectionEnabled
+	response.RequestLogCollectionActive = deps.RequestLogs != nil && deps.RequestLogs.Sink() != nil
 	return response
 }
 
@@ -222,7 +240,6 @@ func routingConfigResponse(cfg config.AutopilotRoutingConfig, killSwitchConfigur
 		ScenarioPresets:           views,
 		L2ProbeEnabled:            cfg.HealthCheck.L2ProbeEnabled,
 		RacingEnabled:             racingEnabled,
-		ChannelPreferenceEnabled:  cfg.IsChannelPreferenceEnabled(),
 		AffinityPriorityEnabled:   cfg.AffinityPriorityEnabled,
 		RateLimitDiscoveryEnabled: cfg.RateLimitDiscovery.Enabled,
 	}

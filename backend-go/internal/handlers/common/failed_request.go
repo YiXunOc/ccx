@@ -33,6 +33,7 @@ const (
 type failedRequest struct {
 	sink                      *logger.FailedRequestLog
 	limit                     int
+	started                   time.Time
 	mu                        sync.Mutex
 	done                      bool
 	seq, omitted, detailBytes int
@@ -105,6 +106,7 @@ type failedTerminal struct {
 type failedRecord struct {
 	Version         int             `json:"schema_version"`
 	Time            time.Time       `json:"time"`
+	DurationMS      int64           `json:"duration_ms"`
 	Correlation     string          `json:"correlation_id"`
 	Outcome         string          `json:"outcome"`
 	Request         failedIngress   `json:"request"`
@@ -114,6 +116,7 @@ type failedRecord struct {
 }
 
 type failedWSBodyKey struct{}
+type requestCaptureContextKey struct{}
 
 type failedStreamTerminal struct {
 	kind  string
@@ -149,20 +152,26 @@ func WithFailedWebSocketBody(ctx context.Context, body []byte) context.Context {
 	return context.WithValue(ctx, failedWSBodyKey{}, body)
 }
 
-func WithFailedRequestLog(sink *logger.FailedRequestLog, limit int, protocol string, next gin.HandlerFunc) gin.HandlerFunc {
-	if sink == nil {
+func WithRequestLog(getSink func() *logger.FailedRequestLog, limit int, protocol string, next gin.HandlerFunc) gin.HandlerFunc {
+	if getSink == nil {
 		return next
 	}
 	return func(c *gin.Context) {
+		sink := getSink()
+		if sink == nil {
+			next(c)
+			return
+		}
 		r := newFailedRequest(sink, limit, protocol, c.Request)
 		c.Set(failedRequestKey, r)
 		correlation := EnsureRequestCorrelation(c)
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), requestCaptureContextKey{}, r))
 		defer func() {
 			if value := recover(); value != nil {
 				if middleware.GetProxyKeyMask(c) != "" || r.ingress.CaptureStatus != "not_read" {
 					panicErr, _ := value.(error)
 					if errors.Is(panicErr, syscall.EPIPE) || errors.Is(panicErr, syscall.ECONNRESET) || errors.Is(panicErr, http.ErrAbortHandler) {
-						r.discard()
+						r.finish(c, correlation, failedTerminal{Kind: "cancelled", Causes: r.causes(panicErr, "")})
 					} else {
 						terminal := failedTerminal{Kind: "panic", Causes: r.causes(fmt.Errorf("panic (%T): %v", value, value), ""), Stack: string(debug.Stack())}
 						if !c.Writer.Written() && r.ingress.Transport == "http" {
@@ -188,7 +197,7 @@ func newFailedRequest(sink *logger.FailedRequestLog, limit int, protocol string,
 	if limit <= 0 {
 		limit = 8 << 20
 	}
-	r := &failedRequest{sink: sink, limit: limit, ingress: failedIngress{
+	r := &failedRequest{sink: sink, limit: limit, started: time.Now(), ingress: failedIngress{
 		Method: req.Method, Path: req.URL.Path, Protocol: protocol, Transport: "http", CaptureStatus: "not_read",
 		ContentType: req.Header.Get("Content-Type"), ContentEncoding: req.Header.Get("Content-Encoding"), DeclaredLength: req.ContentLength,
 	}}
@@ -211,6 +220,18 @@ func newFailedRequest(sink *logger.FailedRequestLog, limit int, protocol string,
 }
 
 func CaptureFailedWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, status int, err error) {
+	recordWebSocketFrame(sink, limit, c, body, "invalid_websocket_frame", status, err)
+}
+
+func RecordWebSocketRequestFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, err error) {
+	kind, status := "", http.StatusOK
+	if err != nil {
+		kind, status = "websocket_write_error", http.StatusInternalServerError
+	}
+	recordWebSocketFrame(sink, limit, c, body, kind, status, err)
+}
+
+func recordWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, kind string, status int, err error) {
 	if sink == nil {
 		return
 	}
@@ -219,7 +240,7 @@ func CaptureFailedWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gi
 	r.ingress.ContentType = "application/json"
 	r.ingress.DeclaredLength = int64(len(body))
 	r.snapshot(body, "captured")
-	r.finish(c, observability.NewCorrelationID(), failedTerminal{Kind: "invalid_websocket_frame", Status: status, Causes: r.causes(err, "")})
+	r.finish(c, observability.NewCorrelationID(), failedTerminal{Kind: kind, Status: status, Causes: r.causes(err, "")})
 }
 
 func failedRequestFromGin(c *gin.Context) *failedRequest {
@@ -317,6 +338,37 @@ func finishFailedAttempt(c *gin.Context, a failedAttempt, kind string, status in
 	if r == nil || a.Sequence == 0 {
 		return
 	}
+	r.appendAttempt(a, kind, status, start, err, body, secret, c.GetString(failedStreamDetailKey), o, c.Writer)
+}
+
+// BeginRequestLogAttempt attaches an independently dispatched upstream call to
+// the owning request, including model discovery workers that never touch Gin.
+func BeginRequestLogAttempt(ctx context.Context, channel, protocol, model, secret string) func(int, error, []byte) {
+	r, _ := ctx.Value(requestCaptureContextKey{}).(*failedRequest)
+	if r == nil {
+		return func(int, error, []byte) {}
+	}
+	r.mu.Lock()
+	r.seq++
+	seq := r.seq
+	r.mu.Unlock()
+	start := time.Now()
+	a := failedAttempt{Sequence: seq, ID: observability.NewCorrelationID(), ChannelUID: channel, Protocol: protocol, Model: model}
+	return func(status int, err error, body []byte) {
+		kind := "success"
+		switch {
+		case errors.Is(err, context.Canceled):
+			kind = "cancelled"
+		case status >= 300 && err == nil:
+			kind = "upstream_http_error"
+		case err != nil:
+			kind = failedAttemptKind(err, false)
+		}
+		r.appendAttempt(a, kind, status, start, err, body, secret, "", nil, nil)
+	}
+}
+
+func (r *failedRequest) appendAttempt(a failedAttempt, kind string, status int, start time.Time, err error, body []byte, secret, detail string, o *observability.Observer, writer gin.ResponseWriter) {
 	a.Kind, a.Status, a.DurationMS = kind, status, time.Since(start).Milliseconds()
 	a.Model = r.clean(a.Model, secret)
 	a.Error = r.causes(err, secret)
@@ -324,7 +376,7 @@ func finishFailedAttempt(c *gin.Context, a failedAttempt, kind string, status in
 	if errors.As(err, &protocolErr) {
 		a.ProtocolError = &failedProtocolError{r.clean(protocolErr.Event, secret), r.clean(protocolErr.Type, secret), r.clean(protocolErr.Code, secret), r.clean(protocolErr.Message, secret)}
 	}
-	a.Diagnostic = r.clean(c.GetString(failedStreamDetailKey), secret)
+	a.Diagnostic = r.clean(detail, secret)
 	if len(body) > 0 {
 		a.ErrorBodyBytes = len(body)
 		if len(body) > failedDetailLimit {
@@ -337,7 +389,7 @@ func finishFailedAttempt(c *gin.Context, a failedAttempt, kind string, status in
 		summary := o.Snapshot()
 		// Association is recorded explicitly; the observer's writer can be a racing branch buffer.
 		summary.Context = observability.Context{}
-		if w, ok := c.Writer.(*racingBranchWriter); ok {
+		if w, ok := writer.(*racingBranchWriter); ok {
 			w.mu.Lock()
 			if !w.committed || w.discarded {
 				summary.HeaderCommitted = false
@@ -398,16 +450,6 @@ func failedAttemptKind(err error, committed bool) string {
 	}
 }
 
-func (r *failedRequest) discard() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.done {
-		return
-	}
-	r.done = true
-	r.sink.ReleaseSnapshot(r.reserved + r.detailBytes)
-}
-
 func (r *failedRequest) finish(c *gin.Context, id string, terminal failedTerminal) {
 	r.mu.Lock()
 	if r.done {
@@ -424,9 +466,8 @@ func (r *failedRequest) finish(c *gin.Context, id string, terminal failedTermina
 		terminal.Committed = c.Writer.Written()
 		terminal.WrittenBytes = max(c.Writer.Size(), 0)
 	}
-	if terminal.Kind != "panic" && errors.Is(c.Request.Context().Err(), context.Canceled) {
-		release()
-		return
+	if terminal.Kind == "" && errors.Is(c.Request.Context().Err(), context.Canceled) {
+		terminal.Kind = "cancelled"
 	}
 	if terminal.Status >= 400 && terminal.Kind == "" {
 		terminal.Kind = "http_error"
@@ -436,24 +477,20 @@ func (r *failedRequest) finish(c *gin.Context, id string, terminal failedTermina
 	}
 
 	outcome := "failed"
-	if terminal.Kind == "" {
-		if !hadEmpty {
-			release()
-			return
-		}
-		outcome = "recovered"
+	switch terminal.Kind {
+	case "cancelled":
+		outcome = "cancelled"
+	case "":
+		outcome = "success"
 		terminal.Kind = "success"
-		r.sink.ReleaseSnapshot(r.reserved)
-		r.reserved = 0
-		r.body = nil
-		r.ingress.CaptureStatus = "recovered_omitted"
-		for i := range attempts {
-			attempts[i].Error = nil
-			attempts[i].ProtocolError = nil
-			attempts[i].ErrorBody = nil
-			attempts[i].ErrorBodyStatus = ""
-			attempts[i].Diagnostic = ""
+		if hadEmpty || slices.ContainsFunc(attempts, func(a failedAttempt) bool {
+			return a.Kind != "success" && a.Kind != "output_limit" && a.Kind != "cancelled"
+		}) {
+			outcome = "recovered"
 		}
+	}
+	if r.ingress.CaptureStatus == "not_read" && r.ingress.DeclaredLength == 0 {
+		r.ingress.CaptureStatus = "empty"
 	}
 	sessionID, round, _, _ := RequestConversationContextFromGin(c)
 	if sessionID != "" {
@@ -461,7 +498,7 @@ func (r *failedRequest) finish(c *gin.Context, id string, terminal failedTermina
 	}
 	r.ingress.Round = round
 	slices.SortFunc(attempts, func(a, b failedAttempt) int { return a.Sequence - b.Sequence })
-	record := failedRecord{Version: 1, Time: time.Now().UTC(), Correlation: id, Outcome: outcome, Request: r.ingress, Attempts: attempts, AttemptsOmitted: omitted, Final: terminal}
+	record := failedRecord{Version: 1, Time: time.Now().UTC(), DurationMS: time.Since(r.started).Milliseconds(), Correlation: id, Outcome: outcome, Request: r.ingress, Attempts: attempts, AttemptsOmitted: omitted, Final: terminal}
 	size := len(r.body) + detailBytes + len(terminal.Stack) + 4096
 	for _, cause := range terminal.Causes {
 		size += len(cause.Message)
