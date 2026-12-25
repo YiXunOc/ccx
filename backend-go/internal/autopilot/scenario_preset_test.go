@@ -442,14 +442,14 @@ func effortTierTestContext() ScoringContext {
 func TestEffortQualityTierActiveDrivesScoring(t *testing.T) {
 	// configManager 为 nil 时按默认配置（active 开启）处理。
 	r := &SmartRouter{}
-	if !r.effortQualityTierActiveEnabled() {
+	if !effortPolicyFor(r.routingSnapshot().ReasoningEffort).active {
 		t.Fatal("默认配置应启用 effort 质量档转正")
 	}
 
 	entry := newEffortTierTestEntry()
 	ctx := effortTierTestContext()
 	base := ScoreCandidate(entry.ScoringCandidate, ctx).Score
-	scored := r.scoreChannelEntry(&entry, ctx)
+	scored := effortPolicyFor(r.routingSnapshot().ReasoningEffort).scoreChannelEntry(&entry, ctx)
 
 	assessment := EffortAwareQualityAssessmentFor(entry.ModelID, entry.Effort, entry.ScoringCandidate.ModelFamily)
 	if entry.BaseQualityTier != QualityTierLow {
@@ -474,14 +474,14 @@ func TestEffortQualityTierActiveDrivesScoring(t *testing.T) {
 func TestEffortQualityTierActiveDisabledKeepsBaseOrdering(t *testing.T) {
 	disabled := false
 	r := newEffortTierTestRouter(t, config.ReasoningEffortConfig{QualityTierActiveEnabled: &disabled})
-	if r.effortQualityTierActiveEnabled() {
+	if effortPolicyFor(r.routingSnapshot().ReasoningEffort).active {
 		t.Fatal("显式 false 应关闭 effort 质量档转正")
 	}
 
 	entry := newEffortTierTestEntry()
 	ctx := effortTierTestContext()
 	base := ScoreCandidate(entry.ScoringCandidate, ctx).Score
-	scored := r.scoreChannelEntry(&entry, ctx)
+	scored := effortPolicyFor(r.routingSnapshot().ReasoningEffort).scoreChannelEntry(&entry, ctx)
 
 	if entry.ScoringCandidate.QualityTier != QualityTierLow {
 		t.Fatalf("回退模式不得改写排序输入: tier=%q", entry.ScoringCandidate.QualityTier)
@@ -513,7 +513,7 @@ func TestEffortQualityTierActiveDiscountsUnknownEvidence(t *testing.T) {
 		},
 	}
 	ctx := effortTierTestContext()
-	scored := r.scoreChannelEntry(&entry, ctx)
+	scored := effortPolicyFor(r.routingSnapshot().ReasoningEffort).scoreChannelEntry(&entry, ctx)
 
 	if entry.QualityConfidence != 0.5 || entry.QualityDiscount != 0.5 {
 		t.Fatalf("未知证据置信度/折扣 = %v/%v, want 0.5/0.5", entry.QualityConfidence, entry.QualityDiscount)

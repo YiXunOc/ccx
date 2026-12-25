@@ -69,7 +69,7 @@ func TestApplyCandidatePinKeepsModelKeyEffortFromSameRow(t *testing.T) {
 	r := NewSmartRouter(nil, nil, nil, nil)
 	ch := scheduler.ChannelInfo{ActualModel: "previous-model"}
 	e := channelScoreEntry{ModelID: "winner-model", KeyIdentity: "winner-key", Effort: EffortHigh}
-	r.applyCandidatePin(&ch, e, &RequestProfile{})
+	effortPolicyFor(r.routingSnapshot().ReasoningEffort).applyCandidatePin(&ch, e, &RequestProfile{})
 	if ch.ActualModel != "winner-model" || ch.PinnedKeyIdentity != "winner-key" || ch.PinnedEffort != string(EffortHigh) {
 		t.Fatalf("candidate row split across execution fields: model=%q key=%q effort=%q", ch.ActualModel, ch.PinnedKeyIdentity, ch.PinnedEffort)
 	}

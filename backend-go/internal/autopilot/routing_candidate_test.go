@@ -403,14 +403,14 @@ func TestApplyCandidatePin(t *testing.T) {
 	router := &SmartRouter{}
 	ch := &scheduler.ChannelInfo{}
 	entry := channelScoreEntry{KeyIdentity: "kuid_a", Effort: EffortHigh}
-	router.applyCandidatePin(ch, entry, nil)
+	effortPolicyFor(router.routingSnapshot().ReasoningEffort).applyCandidatePin(ch, entry, nil)
 	if ch.PinnedKeyIdentity != "kuid_a" || ch.PinnedEffort != "high" {
 		t.Fatalf("pin = %q/%q, want kuid_a/high", ch.PinnedKeyIdentity, ch.PinnedEffort)
 	}
 	// 未声明客户端档位时，意图固定档覆盖行档。
 	pinned := &scheduler.ChannelInfo{}
 	profile := &RequestProfile{IntentEffortPin: &IntentEffortPin{Effort: EffortXhigh, Set: true}}
-	router.applyCandidatePin(pinned, entry, profile)
+	effortPolicyFor(router.routingSnapshot().ReasoningEffort).applyCandidatePin(pinned, entry, profile)
 	if pinned.PinnedEffort != "xhigh" {
 		t.Fatalf("意图 pin 应覆盖行档: %q, want xhigh", pinned.PinnedEffort)
 	}
@@ -422,7 +422,7 @@ func TestApplyCandidatePin(t *testing.T) {
 		ClientEffortExplicit: true,
 		IntentEffortPin:      &IntentEffortPin{Effort: EffortXhigh, Set: true},
 	}
-	router.applyCandidatePin(clientPinned, entry, profile)
+	effortPolicyFor(router.routingSnapshot().ReasoningEffort).applyCandidatePin(clientPinned, entry, profile)
 	if clientPinned.PinnedEffort != "off" {
 		t.Fatalf("客户端显式档应优先: %q, want off", clientPinned.PinnedEffort)
 	}
@@ -434,7 +434,7 @@ func TestApplyCandidatePin(t *testing.T) {
 	defer cleanup()
 	overrideRouter := &SmartRouter{configManager: manager}
 	overridden := &scheduler.ChannelInfo{}
-	overrideRouter.applyCandidatePin(overridden, entry, profile)
+	effortPolicyFor(overrideRouter.routingSnapshot().ReasoningEffort).applyCandidatePin(overridden, entry, profile)
 	if overridden.PinnedEffort != "xhigh" {
 		t.Fatalf("关闭 RespectClientThinking 后意图应接管: %q, want xhigh", overridden.PinnedEffort)
 	}
@@ -447,7 +447,7 @@ func TestEffectiveCandidateEffortMatchesExecutionPriority(t *testing.T) {
 		ClientEffortExplicit: true,
 		IntentEffortPin:      &IntentEffortPin{Effort: EffortXhigh, Set: true},
 	}
-	if got := router.effectiveCandidateEffort(profile, EffortMedium); got != EffortOff {
+	if got := effortPolicyFor(router.routingSnapshot().ReasoningEffort).effectiveCandidateEffort(profile, EffortMedium); got != EffortOff {
 		t.Fatalf("默认应按客户端 off 评估: got %q", got)
 	}
 
@@ -456,12 +456,12 @@ func TestEffectiveCandidateEffortMatchesExecutionPriority(t *testing.T) {
 	manager, cleanup := createTestConfigManagerForResolver(t, cfg)
 	defer cleanup()
 	overrideRouter := &SmartRouter{configManager: manager}
-	if got := overrideRouter.effectiveCandidateEffort(profile, EffortMedium); got != EffortXhigh {
+	if got := effortPolicyFor(overrideRouter.routingSnapshot().ReasoningEffort).effectiveCandidateEffort(profile, EffortMedium); got != EffortXhigh {
 		t.Fatalf("配置允许意图接管时应按 xhigh 评估: got %q", got)
 	}
 
 	profile.IntentEffortPin.Set = false
-	if got := overrideRouter.effectiveCandidateEffort(profile, EffortMedium); got != EffortMedium {
+	if got := effortPolicyFor(overrideRouter.routingSnapshot().ReasoningEffort).effectiveCandidateEffort(profile, EffortMedium); got != EffortMedium {
 		t.Fatalf("不尊重客户端且无意图时应按候选行 medium 评估: got %q", got)
 	}
 }

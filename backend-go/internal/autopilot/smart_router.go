@@ -358,6 +358,7 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 		Weights:           weights,
 	}
 
+	effort := effortPolicyFor(autopilotCfg.ReasoningEffort)
 	scoredEntries := make([]scoredChannelEntry, 0, len(entries))
 	for _, e := range entries {
 		savingsKey := e.CandidateKey
@@ -365,12 +366,12 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 			savingsKey = e.ChannelUID
 		}
 		e.ScoringCandidate.SavingsScore = savingsMap[savingsKey]
-		scored := r.scoreChannelEntry(&e, ctx)
+		scored := effort.scoreChannelEntry(&e, ctx)
 		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored, filterReasons: routingHardConstraintReasons(profile, &e)})
 	}
 	latencyApplied := false
 	if profile.Streaming && !autopilotCfg.KillSwitch && serveLatency(autopilotCfg.LatencyScoring, profile) {
-		latencyApplied = r.rankByLatency(profile, scoredEntries, ctx, r.currentTime(), autopilotCfg.LatencyScoring)
+		latencyApplied = r.rankByLatency(profile, scoredEntries, ctx, r.currentTime(), autopilotCfg.LatencyScoring, effort)
 	}
 	sortScoredChannelEntries(scoredEntries, profile.Model)
 
@@ -705,28 +706,40 @@ func toStringSet(items []string) map[string]bool {
 	return set
 }
 
-// executeFilter 执行 SmartRouter 过滤逻辑。
+// Snapshot once per decision. Admission, latency identity and execution must
+// agree even if the configuration reloads while candidates are expanded.
+type decisionEffortPolicy struct {
+	respectClient, active, shadow bool
+}
+
+func effortPolicyFor(cfg config.ReasoningEffortConfig) decisionEffortPolicy {
+	return decisionEffortPolicy{respectClient: cfg.RespectClientThinking, active: cfg.IsQualityTierActiveEnabled(), shadow: cfg.IsQualityTierShadowEnabled()}
+}
+
+func (r *SmartRouter) routingSnapshot() config.AutopilotRoutingConfig {
+	if r == nil || r.configManager == nil {
+		return config.AutopilotRoutingConfig{ReasoningEffort: config.ReasoningEffortConfig{RespectClientThinking: true}}
+	}
+	return r.configManager.GetAutopilotRouting()
+}
+
 // applyCandidatePin 把五元组候选行的执行 pin 写入回填的 ChannelInfo：
 // key 身份 + 思考档位。RespectClientThinking 开启（或配置不可用）时，客户端显式
 // effort 优先；关闭时允许人工意图接管。零值 pin 表示不锁定，执行层走原行为。
-func (r *SmartRouter) applyCandidatePin(ch *scheduler.ChannelInfo, e channelScoreEntry, profile *RequestProfile) {
+func (policy decisionEffortPolicy) applyCandidatePin(ch *scheduler.ChannelInfo, e channelScoreEntry, profile *RequestProfile) {
 	if ch == nil {
 		return
 	}
 	ch.ActualModel = e.ModelID
 	ch.PinnedKeyIdentity = e.KeyIdentity
 	ch.PinnedEndpointUID = e.EndpointUID
-	ch.PinnedEffort = string(r.effectiveCandidateEffort(profile, e.Effort))
+	ch.PinnedEffort = string(policy.effectiveCandidateEffort(profile, e.Effort))
 }
 
 // effectiveCandidateEffort 与最终执行 pin 共用同一优先级，也用于 Advisor 的
 // effort 质量硬过滤，避免按一个档位过滤、按另一个档位发出。
-func (r *SmartRouter) effectiveCandidateEffort(profile *RequestProfile, rowEffort EffortLevel) EffortLevel {
-	respectClientThinking := true
-	if r != nil && r.configManager != nil {
-		respectClientThinking = r.configManager.GetAutopilotRouting().ReasoningEffort.RespectClientThinking
-	}
-	if respectClientThinking && profile != nil && profile.ClientEffortExplicit {
+func (policy decisionEffortPolicy) effectiveCandidateEffort(profile *RequestProfile, rowEffort EffortLevel) EffortLevel {
+	if policy.respectClient && profile != nil && profile.ClientEffortExplicit {
 		if pin := NormalizeEffortLevel(string(profile.ClientEffort)); pin != "" {
 			return pin
 		}
@@ -753,6 +766,8 @@ func (r *SmartRouter) executeFilter(
 	onTraceRecorded func(traceUID string),
 ) ([]scheduler.ChannelInfo, error) {
 	startTime := time.Now()
+	routingCfg := r.routingSnapshot()
+	effort := effortPolicyFor(routingCfg.ReasoningEffort)
 
 	// 构建 RoutingDecisionTrace
 	trace := &RoutingDecisionTrace{
@@ -851,7 +866,7 @@ func (r *SmartRouter) executeFilter(
 			savingsKey = e.ChannelUID
 		}
 		e.ScoringCandidate.SavingsScore = savingsMap[savingsKey]
-		scored := r.scoreChannelEntry(&e, scoringCtx)
+		scored := effort.scoreChannelEntry(&e, scoringCtx)
 		// Protocol is an execution/admission property, never a ranking bonus or penalty.
 		e.ConversionPenalty = 0
 		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored})
@@ -1069,21 +1084,17 @@ func (r *SmartRouter) executeFilter(
 		// 过滤（medium 请求不能凭 max 档实测分进 premium）。
 		if advisorMinQualityTier != "" {
 			if advisorMinQualityReasons := MinQualityTierReasons(se.entry.ScoringCandidate.QualityTier, advisorMinQualityTier); len(advisorMinQualityReasons) > 0 &&
-				qualityTierRank(EffortAwareQualityTier(se.entry.ModelID, r.effectiveCandidateEffort(profile, se.entry.Effort), se.entry.ScoringCandidate.ModelFamily)) < qualityTierRank(advisorMinQualityTier) {
+				qualityTierRank(EffortAwareQualityTier(se.entry.ModelID, effort.effectiveCandidateEffort(profile, se.entry.Effort), se.entry.ScoringCandidate.ModelFamily)) < qualityTierRank(advisorMinQualityTier) {
 				reasons = append(reasons, advisorMinQualityReasons...)
 			}
 		}
 
 		scoredEntries[i].filterReasons = reasons
 	}
-	var routingCfg config.AutopilotRoutingConfig
-	if r.configManager != nil {
-		routingCfg = r.configManager.GetAutopilotRouting()
-	}
 	latencyPolicy := routingCfg.LatencyScoring
 	latencyApplied := false
 	if mode == RoutingModeAuto && matchedIntent == nil && latencyPolicy.Mode != "off" && profile.Streaming {
-		latencyApplied = r.rankByLatency(profile, scoredEntries, scoringCtx, startTime, latencyPolicy)
+		latencyApplied = r.rankByLatency(profile, scoredEntries, scoringCtx, startTime, latencyPolicy, effort)
 		if latencyApplied {
 			nearTieSemanticPreference = sortScoredChannelEntries(scoredEntries, profile.Model)
 		}
@@ -1155,7 +1166,7 @@ func (r *SmartRouter) executeFilter(
 		if !seenRouteKeys[e.Route.Key()] {
 			for _, ch := range admitted {
 				if federatedRoute(ch, profile.ChannelKind).Key() == e.Route.Key() {
-					r.applyCandidatePin(&ch, e, profile)
+					effort.applyCandidatePin(&ch, e, profile)
 					result = append(result, ch)
 					seenRouteKeys[e.Route.Key()] = true
 					break
@@ -1167,6 +1178,10 @@ func (r *SmartRouter) executeFilter(
 	// ── auto 生效：硬约束过滤 + fail-open ──
 	fallbackUsed := false
 	recheckEnabled := profile.LatencyTrialSampled && matchedIntent == nil && profile.Streaming && profile.Operation == "completion" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && routingCfg.EffectiveLatencyRecheck().Enabled && mode == RoutingModeAuto && (routingCfg.LatencyRecheck != nil || profile.ChannelKind == "responses")
+	var recheckCache *latencyRecheckDecisionCache
+	if recheckEnabled {
+		recheckCache = newLatencyRecheckDecisionCache()
+	}
 	{
 		filteredResult := make([]scheduler.ChannelInfo, 0, len(scoredEntries))
 		routeSlots := make(map[routingref.Key]int, len(scoredEntries))
@@ -1187,18 +1202,18 @@ func (r *SmartRouter) executeFilter(
 					if recheckEnabled && routingCfg.LatencyRecheck != nil {
 						route := &filteredResult[slot]
 						alt := *route
-						r.applyCandidatePin(&alt, se.entry, profile)
-						if target := r.latencyRecheckCandidate(profile, alt, se.entry, upstreamFor(alt), upstreamModelCapabilities, startTime, routingCfg); target != nil && target.Eligible {
+						effort.applyCandidatePin(&alt, se.entry, profile)
+						if target := r.latencyRecheckCandidate(profile, alt, se.entry, upstreamFor(alt), upstreamModelCapabilities, startTime, routingCfg, recheckCache); target != nil && target.Eligible {
 							route.RecheckAlternatives = append(route.RecheckAlternatives, target)
 						}
 					}
 				} else {
 					for _, ch := range admitted {
 						if federatedRoute(ch, profile.ChannelKind).Key() == se.entry.Route.Key() {
-							r.applyCandidatePin(&ch, se.entry, profile)
+							effort.applyCandidatePin(&ch, se.entry, profile)
 							ch.MeasuredPin = se.latencyEvidence != nil && se.latencyEvidence.Applied && se.latencyEvidence.State == LatencyStateKnown
 							if recheckEnabled {
-								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime, routingCfg)
+								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime, routingCfg, recheckCache)
 							}
 							filteredResult = append(filteredResult, ch)
 							routeSlots[se.entry.Route.Key()] = len(filteredResult) - 1
@@ -1462,20 +1477,19 @@ func candidateScoreBreakdown(sc ScoredCandidate, weights ScoringWeights) []Candi
 
 // scoreChannelEntry 统一真实路径与 dry-run 的候选评分顺序：
 // 域优势 → 模型×effort 质量档（观测 + 转正排序）→ 十项评分 → 未知证据质量折扣。
-func (r *SmartRouter) scoreChannelEntry(e *channelScoreEntry, ctx ScoringContext) ScoredCandidate {
+func (policy decisionEffortPolicy) scoreChannelEntry(e *channelScoreEntry, ctx ScoringContext) ScoredCandidate {
 	applyDomainStrength(e, ctx.TaskDomain)
-	r.applyEffortQualityTier(e, ctx)
+	policy.applyEffortQualityTier(e, ctx)
 	scored := ScoreCandidate(e.ScoringCandidate, ctx)
-	if r.effortQualityTierActiveEnabled() && e.QualityDiscount > 0 {
+	if policy.active && e.QualityDiscount > 0 {
 		// 与影子口径一致：未知证据只折扣质量收益，SavingsScore 保持独立，
 		// 避免低价与未知质量叠加获利。
 		discount := ctx.Weights.WQuality * scored.QualityScore * e.QualityDiscount
 		scored.Score -= discount
 		scored.Penalty += discount
 	}
-	if r.effortQualityTierActiveEnabled() {
+	if policy.active {
 		// 转正后实际分即 effort-aware 分：影子总分与排序同源，避免双口径漂移。
-		// 转换罚分等后续调整仍在其上继续扣减。
 		e.EffortAwareTotalScore = scored.Score
 	}
 	return scored
@@ -1485,7 +1499,7 @@ func (r *SmartRouter) scoreChannelEntry(e *channelScoreEntry, ctx ScoringContext
 // active（转正）时把档位写进真实评分输入，shadow-only 时保持排序不变并输出影子总分预览。
 // 无注册表证据（!Known）时以基础档（画像/现状）为准，保持 applyModelQualityTier
 // 的画像优先级；family 兜底仅在基础档缺失时使用，质量折扣照常表达证据缺失。
-func (r *SmartRouter) applyEffortQualityTier(entry *channelScoreEntry, ctx ScoringContext) {
+func (policy decisionEffortPolicy) applyEffortQualityTier(entry *channelScoreEntry, ctx ScoringContext) {
 	if entry == nil {
 		return
 	}
@@ -1504,11 +1518,11 @@ func (r *SmartRouter) applyEffortQualityTier(entry *channelScoreEntry, ctx Scori
 		entry.QualityDiscountReason = "missing_reliable_coding_evidence"
 	}
 
-	if r.effortQualityTierActiveEnabled() {
+	if policy.active {
 		entry.ScoringCandidate = effortAwareScoringCandidate(entry, assessment)
 		return
 	}
-	if r.effortQualityTierShadowEnabled() {
+	if policy.shadow {
 		applyEffortQualityShadowPreview(entry, assessment, ctx)
 	}
 }
@@ -1546,20 +1560,6 @@ func effortQualityConfidence(assessment EffortQualityAssessment) float64 {
 		return 1
 	}
 	return 0.5
-}
-
-func (r *SmartRouter) effortQualityTierShadowEnabled() bool {
-	if r == nil || r.configManager == nil {
-		return true
-	}
-	return r.configManager.GetAutopilotRouting().ReasoningEffort.IsQualityTierShadowEnabled()
-}
-
-func (r *SmartRouter) effortQualityTierActiveEnabled() bool {
-	if r == nil || r.configManager == nil {
-		return true
-	}
-	return r.configManager.GetAutopilotRouting().ReasoningEffort.IsQualityTierActiveEnabled()
 }
 
 const (

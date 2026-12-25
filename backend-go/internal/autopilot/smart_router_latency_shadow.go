@@ -57,7 +57,7 @@ func StreamingLatencyIdentity(profile *RequestProfile, channel, protocol, endpoi
 
 // Read only the eligible candidate identities, taking one immutable sample snapshot
 // per decision. Observe replaces slices, so their backing arrays stay immutable.
-func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []scoredChannelEntry, candidates []RoutingCandidate, ctx ScoringContext, now time.Time, policy config.LatencyScoringConfig) {
+func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []scoredChannelEntry, candidates []RoutingCandidate, ctx ScoringContext, now time.Time, policy config.LatencyScoringConfig, effort decisionEffortPolicy) {
 	if r.latencyEstimator == nil || !profile.Streaming || len(entries) < 2 {
 		return
 	}
@@ -69,17 +69,20 @@ func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []sco
 	rows := make([]row, len(entries))
 	e := r.latencyEstimator
 	samples := make(map[LatencyIdentity][]latencySample)
-	e.mu.RLock()
 	for i, se := range entries {
 		if !candidates[i].Selected {
 			continue
 		}
 		c := se.entry
-		id, cohort, ok := StreamingLatencyIdentity(profile, c.ChannelUID, c.Route.Kind, c.EndpointUID, c.KeyHash, c.ModelID, string(r.effectiveCandidateEffort(profile, c.Effort)))
+		id, cohort, ok := StreamingLatencyIdentity(profile, c.ChannelUID, c.Route.Kind, c.EndpointUID, c.KeyHash, c.ModelID, string(effort.effectiveCandidateEffort(profile, c.Effort)))
 		rows[i] = row{id, comparisonGroup(cohort), ok}
 		if ok {
-			samples[id] = e.samples[id]
+			samples[id] = nil
 		}
+	}
+	e.mu.RLock()
+	for id := range samples {
+		samples[id] = e.samples[id]
 	}
 	e.mu.RUnlock()
 
@@ -204,7 +207,7 @@ func serveLatency(policy config.LatencyScoringConfig, p *RequestProfile) bool {
 
 // rankByLatency consumes the same frozen snapshot as shadow. Only admitted
 // candidates in ready groups get replacement scores, before physical route dedup.
-func (r *SmartRouter) rankByLatency(p *RequestProfile, rows []scoredChannelEntry, ctx ScoringContext, at time.Time, policy config.LatencyScoringConfig) bool {
+func (r *SmartRouter) rankByLatency(p *RequestProfile, rows []scoredChannelEntry, ctx ScoringContext, at time.Time, policy config.LatencyScoringConfig, effort decisionEffortPolicy) bool {
 	if len(rows) < 2 {
 		return false
 	}
@@ -212,7 +215,7 @@ func (r *SmartRouter) rankByLatency(p *RequestProfile, rows []scoredChannelEntry
 	for i := range rows {
 		candidates[i].Selected = len(rows[i].filterReasons) == 0
 	}
-	r.attachLatencyShadow(p, rows, candidates, ctx, at, policy)
+	r.attachLatencyShadow(p, rows, candidates, ctx, at, policy, effort)
 	enabled := serveLatency(policy, p)
 	applied := false
 	for i, c := range candidates {

@@ -219,6 +219,161 @@ func TestLatencyBaselineDoesNotCountTwoKeysAsTwoChannels(t *testing.T) {
 		t.Fatal("two Keys on one channel established a baseline")
 	}
 }
+func TestLatencyServingNeutralPreservesPenaltyAcrossShadowActivePreview(t *testing.T) {
+	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{LatencyScoring: config.LatencyScoringConfig{Mode: "shadow"}}, ResponsesUpstream: []config.UpstreamConfig{
+		{Name: "slow", ChannelUID: "slow", BaseURL: "https://slow.invalid", Status: "active", ServiceType: "responses", APIKeys: []string{"fixture-slow"}},
+		{Name: "fast", ChannelUID: "fast", BaseURL: "https://fast.invalid", Status: "active", ServiceType: "responses", APIKeys: []string{"fixture-fast"}},
+		{Name: "cold", ChannelUID: "cold", BaseURL: "https://cold.invalid", Status: "active", ServiceType: "responses", APIKeys: []string{"fixture-cold"}},
+	}}
+	cm, done := createTestConfigManager(t, cfg)
+	defer done()
+	store := newTestProfileStore(t)
+	if store == nil {
+		t.Fatal("profile store unavailable")
+	}
+	trace := createTestTraceStore(t)
+	r := NewSmartRouter(store, nil, trace, cm)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	p := &RequestProfile{Model: "sample-any-model", Operation: "completion", ChannelKind: "responses", TaskClass: TaskClassWorker, EstTokens: 200, Streaming: true}
+	ClassifyAndFill(p, BuildClassifierInput(p))
+	ids := make([]LatencyIdentity, len(cfg.ResponsesUpstream))
+	cohorts := make([]LatencyCohort, len(cfg.ResponsesUpstream))
+	for i, u := range cfg.ResponsesUpstream {
+		kh := KeyHashFromAPIKey(u.APIKeys[0])
+		ep := GenerateEndpointUID(u.ChannelUID, u.BaseURL, kh)
+		health := HealthStateHealthy
+		if i == 2 {
+			health = HealthStateDegraded
+		}
+		if err := store.Upsert(&KeyEndpointProfile{EndpointUID: ep, ChannelUID: u.ChannelUID, ChannelKind: "responses", BaseURL: u.BaseURL, KeyHash: kh, HealthState: health, SpeedTier: []SpeedTier{SpeedTierSlow, SpeedTierFast, SpeedTierFast}[i]}); err != nil {
+			t.Fatal(err)
+		}
+		id, cohort, ok := StreamingLatencyIdentity(p, u.ChannelUID, "responses", ep, kh, p.Model, "")
+		if !ok {
+			t.Fatal("invalid latency identity")
+		}
+		ids[i], cohorts[i] = id, cohort
+		count := []int{8, 8, 0}[i]
+		for n := 0; n < count; n++ {
+			if !r.ObserveLatency(id, cohort, LatencyObservation{Outcome: LatencyOutcomeSuccess, FirstContentMs: []int64{4000, 200, 100}[i], At: now}) {
+				t.Fatal("observation rejected")
+			}
+		}
+	}
+	channels := []scheduler.ChannelInfo{
+		{Index: 0, ActualModel: p.Model, Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 0, ChannelUID: "slow"}},
+		{Index: 1, ActualModel: p.Model, Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 1, ChannelUID: "fast"}},
+		{Index: 2, ActualModel: p.Model, Route: scheduler.ChannelRouteRef{Kind: "responses", Index: 2, ChannelUID: "cold"}},
+	}
+	run := func(mode string, wantSamples float64) {
+		t.Helper()
+		cfg.AutopilotRouting.LatencyScoring.Mode = mode
+		cm.ReloadFromMemory(&cfg)
+		out, err := r.executeFilter(channels, func(ch scheduler.ChannelInfo) *config.UpstreamConfig { return &cfg.ResponsesUpstream[ch.Index] }, func(scheduler.ChannelInfo, *config.UpstreamConfig) bool { return true }, p, DefaultTaskWeights()[TaskClassWorker], nil, RoutingModeAuto, trace, nil, nil, nil)
+		if err != nil || len(out) != 3 {
+			t.Fatalf("mode=%s routes=%v err=%v", mode, out, err)
+		}
+		rows := trace.ListRecent(1)[0].Candidates
+		if len(rows) != 3 {
+			t.Fatalf("mode=%s candidates=%+v", mode, rows)
+		}
+		byUID := make(map[string]RoutingCandidate, len(rows))
+		for _, row := range rows {
+			byUID[row.ChannelUID] = row
+		}
+		slow, fast, cold := byUID["slow"], byUID["fast"], byUID["cold"]
+		if cold.LatencyShadow == nil || fast.LatencyShadow == nil || slow.LatencyShadow == nil {
+			t.Fatalf("mode=%s missing shadow: %+v", mode, rows)
+		}
+		if h := cold.LatencyShadow; h.State != LatencyStateUnknown || h.Applied || h.SpeedSource != "neutral" || h.SpeedScore != 1 || h.BaselineMs != 2100 || (wantSamples == 0 && h.SampleWeight != 0) || (wantSamples == 1 && (h.SampleWeight <= 0 || h.SampleWeight >= 5 || h.LatencyMs != 100)) || h.Rank != 3 {
+			t.Fatalf("mode=%s under-sampled candidate: %+v", mode, h)
+		}
+		if wantSamples == 0 && cold.LatencyShadow.LatencyMs != 0 {
+			t.Fatalf("zero-sample candidate has latency: %+v", cold.LatencyShadow)
+		}
+		if cold.Penalty-slow.Penalty != 5 || cold.LatencyShadow.TotalScore >= slow.LatencyShadow.TotalScore || fast.LatencyShadow.State != LatencyStateKnown || fast.LatencyShadow.SpeedSource != "measured" || slow.LatencyShadow.State != LatencyStateKnown {
+			t.Fatalf("mode=%s penalty/ranking lost: slow=%+v fast=%+v cold=%+v", mode, slow, fast, cold)
+		}
+		if mode == "active" {
+			if out[0].Index != 1 || out[2].Index != 2 || !fast.LatencyShadow.Applied || !slow.LatencyShadow.Applied || cold.Scores[2].Score != 1 || cold.TotalScore != cold.LatencyShadow.TotalScore {
+				t.Fatalf("active scores/order: out=%v slow=%+v fast=%+v cold=%+v", out, slow, fast, cold)
+			}
+		} else if out[0].Index != 1 || fast.LatencyShadow.Applied || cold.Scores[2].Score != 2 || cold.TotalScore == cold.LatencyShadow.TotalScore {
+			t.Fatalf("shadow changed serving score/order: out=%v fast=%+v cold=%+v", out, fast, cold)
+		}
+		if mode == "active" {
+			plan := r.BuildPlanWithOptions(p, BuildPlanOptions{})
+			if len(plan.Candidates) != 3 || plan.SelectedChannelUID != "fast" || plan.Candidates[2].ChannelUID != "cold" || plan.Candidates[2].Penalty-plan.Candidates[1].Penalty != 5 || plan.Candidates[2].SpeedScore != 1 || plan.Candidates[2].Score >= plan.Candidates[1].Score {
+				t.Fatalf("preview differs from serving: plan=%+v cold=%+v", plan, cold)
+			}
+		}
+	}
+	r.latencyEstimator.mu.Lock()
+	fastSamples := r.latencyEstimator.samples[ids[1]]
+	delete(r.latencyEstimator.samples, ids[1])
+	r.latencyEstimator.mu.Unlock()
+	cfg.AutopilotRouting.LatencyScoring.Mode = "active"
+	cm.ReloadFromMemory(&cfg)
+	beforeBaseline, err := r.executeFilter(channels, func(ch scheduler.ChannelInfo) *config.UpstreamConfig { return &cfg.ResponsesUpstream[ch.Index] }, func(scheduler.ChannelInfo, *config.UpstreamConfig) bool { return true }, p, DefaultTaskWeights()[TaskClassWorker], nil, RoutingModeAuto, trace, nil, nil, nil)
+	if err != nil || len(beforeBaseline) != 3 {
+		t.Fatalf("baseline-not-ready routes=%v err=%v", beforeBaseline, err)
+	}
+	for _, row := range trace.ListRecent(1)[0].Candidates {
+		if h := row.LatencyShadow; h == nil || h.Applied || h.State != LatencyStateUnknown || h.SpeedSource != "legacy" || h.BaselineMs != 0 || h.TotalScore != row.TotalScore {
+			t.Fatalf("baseline-not-ready did not retain legacy: %+v", row)
+		}
+		if row.ChannelUID == "cold" && row.Scores[2].Score != 2 {
+			t.Fatalf("baseline-not-ready erased legacy speed: %+v", row)
+		}
+	}
+	beforePlan := r.BuildPlanWithOptions(p, BuildPlanOptions{})
+	if len(beforePlan.Candidates) != 3 || beforePlan.Candidates[2].ChannelUID != "cold" || beforePlan.Candidates[2].SpeedScore != 2 || beforePlan.Candidates[2].Penalty-beforePlan.Candidates[1].Penalty != 5 {
+		t.Fatalf("baseline-not-ready preview changed legacy/penalty: %+v", beforePlan)
+	}
+	r.latencyEstimator.mu.Lock()
+	r.latencyEstimator.samples[ids[1]] = fastSamples
+	r.latencyEstimator.mu.Unlock()
+	run("shadow", 0)
+	run("active", 0)
+	if !r.ObserveLatency(ids[2], cohorts[2], LatencyObservation{Outcome: LatencyOutcomeSuccess, FirstContentMs: 100, At: now}) {
+		t.Fatal("low-sample observation rejected")
+	}
+	run("active", 1)
+	r.latencyEstimator.mu.Lock()
+	for id, points := range r.latencyEstimator.samples {
+		stale := append([]latencySample(nil), points...)
+		for i := range stale {
+			stale[i].at = stale[i].at.Add(-31 * time.Minute)
+		}
+		r.latencyEstimator.samples[id] = stale
+	}
+	r.latencyEstimator.mu.Unlock()
+	out, err := r.executeFilter(channels, func(ch scheduler.ChannelInfo) *config.UpstreamConfig { return &cfg.ResponsesUpstream[ch.Index] }, func(scheduler.ChannelInfo, *config.UpstreamConfig) bool { return true }, p, DefaultTaskWeights()[TaskClassWorker], nil, RoutingModeAuto, trace, nil, nil, nil)
+	if err != nil || len(out) != 3 {
+		t.Fatalf("expired routes=%v err=%v", out, err)
+	}
+	rows := trace.ListRecent(1)[0].Candidates
+	var fastPenalty float64
+	for _, row := range rows {
+		if row.ChannelUID == "fast" {
+			fastPenalty = row.Penalty
+		}
+	}
+	for _, row := range rows {
+		if h := row.LatencyShadow; h == nil || h.Applied || h.State != LatencyStateUnknown || h.SpeedSource != "legacy" || h.BaselineMs != 0 || h.TotalScore != row.TotalScore {
+			t.Fatalf("expired sample did not fall back to legacy for %s: %+v", row.ChannelUID, row)
+		}
+		if row.ChannelUID == "cold" && (row.Penalty-fastPenalty != 5 || row.Scores[2].Score != 2) {
+			t.Fatalf("expired reliability/legacy speed lost: %+v", row)
+		}
+	}
+	plan := r.BuildPlanWithOptions(p, BuildPlanOptions{})
+	if len(plan.Candidates) != 3 || plan.Candidates[2].ChannelUID != "cold" || plan.Candidates[2].Penalty-plan.Candidates[1].Penalty != 5 || plan.Candidates[2].SpeedScore != 2 {
+		t.Fatalf("expired preview did not fall back to legacy: %+v", plan)
+	}
+}
+
 func TestLatencyPreviewUsesPhysicalIdentity(t *testing.T) {
 	cfg := config.Config{AutopilotRouting: config.AutopilotRoutingConfig{LatencyScoring: config.LatencyScoringConfig{Mode: "active"}}, ResponsesUpstream: []config.UpstreamConfig{
 		{Name: "a", ChannelUID: "ch_slow", BaseURL: "https://a.invalid", Status: "active", ServiceType: "responses", APIKeys: []string{"test-a"}},
