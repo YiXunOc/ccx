@@ -17,7 +17,7 @@ vi.mock('@/i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 const panel = defineComponent({
   name: 'AutopilotModePanel',
   props: ['config', 'saving'],
-  emits: ['update:config'],
+  emits: ['update:config', 'set-request-logs'],
   setup() { return () => h('div') },
 })
 
@@ -58,6 +58,34 @@ describe('AutopilotView 按配置顺序路由', () => {
 })
 
 describe('AutopilotView 自动权重保存', () => {
+  it('failed request-logging toggle update preserves backend-confirmed state', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = await mountView()
+    const control = wrapper.findComponent(panel)
+    apiMock.updateSmartRoutingConfig.mockRejectedValueOnce(new Error('save failed'))
+    control.vm.$emit('set-request-logs', true)
+    await flushPromises()
+    expect(apiMock.updateSmartRoutingConfig).toHaveBeenLastCalledWith({ requestLogCollectionEnabled: true })
+    expect(control.props('config').requestLogCollectionEnabled).toBeUndefined()
+    wrapper.unmount()
+    error.mockRestore()
+  })
+  it('启停只提交日志字段，回填状态且不替换配置对象', async () => {
+    const wrapper = await mountView()
+    const control = wrapper.findComponent(panel)
+    const initial = control.props('config')
+    for (const enabled of [true, false]) {
+      apiMock.updateSmartRoutingConfig.mockResolvedValueOnce({ ...config(false), requestLogCollectionEnabled: enabled, requestLogCollectionActive: enabled })
+      control.vm.$emit('set-request-logs', enabled)
+      await flushPromises()
+      expect(apiMock.updateSmartRoutingConfig).toHaveBeenLastCalledWith({ requestLogCollectionEnabled: enabled })
+      expect(control.props('config')).toBe(initial)
+      expect(initial.requestLogCollectionActive).toBe(enabled)
+      expect(initial.keyAutoWeightEnabled).toBe(true)
+    }
+    wrapper.unmount()
+  })
+
   it('仅提交发生变化的自动权重，并使用后端响应回填', async () => {
     apiMock.updateSmartRoutingConfig.mockResolvedValue(config(false))
     const wrapper = await mountView()

@@ -18,7 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestRequestLogCollectionEnableOnce(t *testing.T) {
+func TestRequestLogCollectionEnableDisable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
@@ -62,24 +62,49 @@ func TestRequestLogCollectionEnableOnce(t *testing.T) {
 			t.Fatalf("enable: %d %s", w.Code, w.Body)
 		}
 	}
-	if w := request("PUT", configRoute, `{"requestLogCollectionEnabled":false}`, ""); w.Code != http.StatusConflict {
-		t.Fatalf("disable status=%d", w.Code)
-	}
-	if w := request("POST", proxyRoute, `{"model":"after-enable","messages":[{"role":"user","content":"success fixture"}]}`, env.ProxyAccessKey); w.Code != 200 {
+	if w := request("POST", proxyRoute, `{"model":"before-disable","messages":[{"role":"user","content":"success fixture"}]}`, env.ProxyAccessKey); w.Code != 200 {
 		t.Fatal(w.Code)
+	}
+	_ = request("POST", proxyRoute, `{`, env.ProxyAccessKey)
+	if w := request("PUT", configRoute, `{"requestLogCollectionEnabled":false}`, ""); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"requestLogCollectionEnabled":true`) {
+		t.Fatalf("disable response: status=%d body=%s", w.Code, w.Body)
+	}
+	if collection.Sink() != nil {
+		t.Fatal("disabled collection still publishes a sink to new requests")
+	}
+	if w := request("POST", proxyRoute, `{"model":"after-disable","messages":[{"role":"user","content":"must not capture"}]}`, env.ProxyAccessKey); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "after-disable") {
+		t.Fatal("a request received after disable was captured")
+	}
+	reloaded, err := config.NewConfigManager(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if reloaded.GetPersistedAutopilotRouting().RequestLogCollectionEnabled {
+		t.Fatal("disable did not persist")
+	}
+	if w := request("PUT", configRoute, `{"requestLogCollectionEnabled":false,"costPreference":"cost_first"}`, ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("mixed settings should be rejected: %d", w.Code)
 	}
 	_ = request("POST", proxyRoute, `{`, env.ProxyAccessKey)
 	_ = request("POST", proxyRoute, `{"model":"unauthed"}`, "wrong")
 	if err := collection.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(logPath)
+	data, err = os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if len(lines) != 2 {
-		t.Fatalf("want two records, got %d", len(lines))
+		t.Fatalf("want the pre-disable success and failure records, got %d", len(lines))
 	}
 	var success struct {
 		Outcome string `json:"outcome"`
@@ -95,14 +120,6 @@ func TestRequestLogCollectionEnableOnce(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "failed-requests.jsonl")); !os.IsNotExist(err) {
 		t.Fatal("legacy log created")
-	}
-	reloaded, err := config.NewConfigManager(path, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reloaded.Close()
-	if !reloaded.GetPersistedAutopilotRouting().RequestLogCollectionEnabled {
-		t.Fatal("enable did not persist")
 	}
 }
 

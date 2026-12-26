@@ -93,18 +93,25 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 		}
 
 		if req.RequestLogCollectionEnabled != nil {
-			if !*req.RequestLogCollectionEnabled {
-				c.JSON(http.StatusConflict, gin.H{"error": "请求日志收集仅支持启用"})
-				return
-			}
-			// Enable is deliberately a single-field operation, so an I/O error
-			// cannot leave unrelated routing settings partially saved.
+			// Keep logging changes separate so saving one field cannot partially apply others.
 			if req.KillSwitch != nil || req.RolloutPercent != nil || req.ManualOrderEnabled != nil || req.CostPreference != "" || req.Scenario != "" || req.RacingEnabled != nil || req.AffinityPriorityEnabled != nil || req.RateLimitDiscoveryEnabled != nil || req.KeyAutoWeightEnabled != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "请单独启用请求日志收集"})
+				c.JSON(http.StatusBadRequest, gin.H{"error": "请单独修改请求日志收集状态"})
 				return
 			}
-			if deps.RequestLogs == nil || deps.RequestLogs.Enable(deps.CfgManager.EnableRequestLogCollection) != nil {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "无法启用请求日志收集，请检查日志目录和配置文件权限"})
+			enabled := *req.RequestLogCollectionEnabled
+			persist := func() error { return deps.CfgManager.SetRequestLogCollectionEnabled(enabled) }
+			var err error
+			if deps.RequestLogs != nil {
+				err = deps.RequestLogs.SetEnabled(enabled, persist)
+			} else if !enabled {
+				err = persist()
+			}
+			if err != nil || (enabled && deps.RequestLogs == nil) {
+				message := "无法关闭请求日志收集，请检查配置文件权限"
+				if enabled {
+					message = "无法启用请求日志收集，请检查日志目录和配置文件权限"
+				}
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": message})
 				return
 			}
 			c.JSON(http.StatusOK, currentRoutingConfigResponse(deps))

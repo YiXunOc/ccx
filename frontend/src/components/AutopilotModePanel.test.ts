@@ -84,6 +84,7 @@ function config(overrides: Partial<SmartRoutingConfig> = {}): SmartRoutingConfig
     killSwitchConfigured: false,
     killSwitchForced: false,
     costPreference: 'balanced',
+    requestLogCollectionEnabled: false,
     scenario: 'auto',
     racingEnabled: true,
     affinityPriorityEnabled: false,
@@ -334,16 +335,21 @@ describe('AutopilotModePanel KillSwitch', () => {
   })
 })
 
-it('confirms a one-way log opt-in and removes the action once active', async () => {
-  const wrapper = mountPanel(config())
+it('confirms enable and disables independently', async () => {
+  const value = config()
+  const wrapper = mountPanel(value)
   await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
-  expect(wrapper.emitted('enable-request-logs')).toBeUndefined()
+  expect(wrapper.emitted('set-request-logs')).toBeUndefined()
   await wrapper.get('[data-testid="request-log-cancel"]').trigger('click')
   expect(wrapper.find('[data-testid="request-log-confirm"]').exists()).toBe(false)
   await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
   await wrapper.get('[data-testid="request-log-confirm"]').trigger('click')
-  expect(wrapper.emitted('enable-request-logs')).toHaveLength(1)
+  expect(wrapper.emitted('set-request-logs')).toEqual([[true]])
   await wrapper.setProps({ config: config({ requestLogCollectionEnabled: true, requestLogCollectionActive: true }) })
-  expect(wrapper.find('[data-testid="request-log-enable"]').exists()).toBe(false)
-  expect(wrapper.get('[data-testid="request-log-status"]').text()).toContain('requestLogsActive')
+  expect(wrapper.find('[data-testid="request-log-status"]').exists()).toBe(true)
+  await wrapper.get('[data-testid="request-log-disable"]').trigger('click')
+  expect(wrapper.emitted('set-request-logs')).toEqual([[true], [false]])
+  expect(wrapper.emitted('update:config')).toBeUndefined()
+  await wrapper.setProps({ config: config({ requestLogCollectionEnabled: false, requestLogCollectionActive: false }) })
+  expect(wrapper.find('[data-testid="request-log-disable"]').exists()).toBe(false)
 })

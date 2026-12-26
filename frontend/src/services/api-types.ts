@@ -1767,7 +1767,7 @@ export interface SmartRoutingConfig {
 
 /** PUT /smart-routing/config 请求体，只包含允许持久化的配置字段。 */
 export interface SmartRoutingConfigUpdate {
-  requestLogCollectionEnabled?: true
+  requestLogCollectionEnabled?: boolean
   killSwitch?: boolean
   costPreference?: string
   manualOrderEnabled?: boolean

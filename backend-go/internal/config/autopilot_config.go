@@ -1070,15 +1070,20 @@ func (cm *ConfigManager) SetAffinityPriorityEnabled(enabled bool) error {
 	return nil
 }
 
-// EnableRequestLogCollection persists the one-way opt-in.
+// EnableRequestLogCollection persists the enabled state at startup.
 func (cm *ConfigManager) EnableRequestLogCollection() error {
+	return cm.SetRequestLogCollectionEnabled(true)
+}
+
+// SetRequestLogCollectionEnabled persists explicit enable/disable state.
+func (cm *ConfigManager) SetRequestLogCollectionEnabled(enabled bool) error {
 	cm.mu.Lock()
-	if cm.config.AutopilotRouting.RequestLogCollectionEnabled {
+	if cm.config.AutopilotRouting.RequestLogCollectionEnabled == enabled {
 		cm.mu.Unlock()
 		return nil
 	}
 	candidate := cm.config
-	candidate.AutopilotRouting.RequestLogCollectionEnabled = true
+	candidate.AutopilotRouting.RequestLogCollectionEnabled = enabled
 	if err := cm.saveConfigLocked(candidate); err != nil {
 		cm.mu.Unlock()
 		return err

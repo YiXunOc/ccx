@@ -337,7 +337,7 @@ if envCfg.EnableRequestLogs {
 
 #### 请求日志收集（默认关闭）
 
-在「全局策略 → 启用亲和优先」下点击「启用日志收集」并确认，新代理请求立即开始采集，重启后保持开启。页面和管理 API 均不提供关闭操作。旧 `CCX_FAILED_REQUEST_LOG` 不再生效，也不会自动启用，既有 `failed-requests.jsonl` 不受影响。`LOG_DIR=none` / `null` 或目录不可写时不能启用。
+在「全局策略」的「启用亲和优先」下，可单独启用或关闭请求日志收集。也可单独通过 `PUT /api/smart-routing/config` 提交 `requestLogCollectionEnabled: true` 或 `false`。状态立即作用于新代理请求，重启后保留。关闭不会中断已开始采集的请求，也不会删除已有日志或归档。旧 `CCX_FAILED_REQUEST_LOG` 不再生效，既有 `failed-requests.jsonl` 不受影响。`LOG_DIR=none` / `null` 或目录不可写时不能启用。
 
 - `<LogDir>/request-logs.jsonl`：一个已鉴权的代理逻辑请求一条，记录脱敏原始请求、可观测的上游尝试、耗时及终态。成功、失败、空流、重试恢复均记录；不采集管理接口、未鉴权请求、健康检查或静态资源。
 - `CCX_FAILED_REQUEST_BODY_MAX_MB` 默认 8（1–32 MiB）；单次错误体上限 256 KiB。图片等二进制、multipart、无法安全脱敏或超限的内容仅记录元数据与省略原因。不存完整成功响应或原始 SSE。

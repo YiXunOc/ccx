@@ -28,11 +28,11 @@
         :config="config"
         :saving="saving"
         @update:config="handleConfigUpdate"
-        @enable-request-logs="enableRequestLogs"
+        @set-request-logs="setRequestLogs"
       />
 
-      <v-alert v-if="requestLogError" class="mt-3" type="error" role="alert">
-        {{ requestLogError }}
+      <v-alert v-if="requestLogCollectionError" class="mt-3" type="error" role="alert">
+        {{ requestLogCollectionError }}
       </v-alert>
 
       <!-- 路由诊断（dry-run，不发送真实上游请求） -->
@@ -99,7 +99,7 @@ const traces = ref<TraceSummary[]>([])
 const tracesPartial = ref(false)
 const loading = ref(true)
 const saving = ref(false)
-const requestLogError = ref('')
+const requestLogCollectionError = ref('')
 const tracesLoading = ref(false)
 
 // 详情对话框状态
@@ -188,19 +188,19 @@ async function handleConfigUpdate(updated: SmartRoutingConfig) {
   }
 }
 
-async function enableRequestLogs() {
-  if (saving.value || config.value?.requestLogCollectionActive) return
+async function setRequestLogs(enabled: boolean) {
+  if (saving.value) return
   saving.value = true
-  requestLogError.value = ''
+  requestLogCollectionError.value = ''
   try {
-    const updated = await api.updateSmartRoutingConfig({ requestLogCollectionEnabled: true })
-    config.value = config.value ? {
-      ...config.value,
-      requestLogCollectionEnabled: updated.requestLogCollectionEnabled,
-      requestLogCollectionActive: updated.requestLogCollectionActive,
-    } : updated
-  } catch {
-    requestLogError.value = t('autopilot.modePanel.requestLogsError')
+    const updated = await api.updateSmartRoutingConfig({ requestLogCollectionEnabled: enabled })
+    // Update logging status without replacing the rest of the editor's inputs.
+    if (config.value) {
+      config.value.requestLogCollectionEnabled = updated.requestLogCollectionEnabled
+      config.value.requestLogCollectionActive = updated.requestLogCollectionActive
+    }
+  } catch (e) {
+    requestLogCollectionError.value = e instanceof Error ? e.message : t('autopilot.modePanel.requestLogsError')
   } finally {
     saving.value = false
   }

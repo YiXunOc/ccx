@@ -724,3 +724,30 @@ func TestPutRoutingConfigManualOrderOptInDefaultsOffAndPersists(t *testing.T) {
 		t.Fatal("false was not persisted")
 	}
 }
+
+func TestPutRoutingConfigRequestLogsCanBeDisabled(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false)
+	defer manager.Close()
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+	response := performRoutingConfigRequest(router, http.MethodPut, `{"requestLogCollectionEnabled":false}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("disable status=%d body=%s", response.Code, response.Body.String())
+	}
+	if decodeRoutingConfigResponse(t, response).RequestLogCollectionEnabled {
+		t.Fatal("GET/PUT response still says collection enabled")
+	}
+	if manager.GetPersistedAutopilotRouting().RequestLogCollectionEnabled {
+		t.Fatal("disabled state not persisted")
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.NewConfigManager(configFile, filepath.Join(filepath.Dir(configFile), "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if reloaded.GetPersistedAutopilotRouting().RequestLogCollectionEnabled {
+		t.Fatal("restart did not retain disabled state")
+	}
+}

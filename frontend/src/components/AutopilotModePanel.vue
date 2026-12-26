@@ -171,6 +171,15 @@
                 {{ t('autopilot.modePanel.requestLogsEnable') }}
               </v-btn>
             </template>
+            <v-btn
+              v-if="config.requestLogCollectionEnabled || config.requestLogCollectionActive"
+              data-testid="request-log-disable"
+              variant="tonal"
+              :disabled="saving"
+              @click="emit('set-request-logs', false)"
+            >
+              {{ t('autopilot.modePanel.requestLogsDisable') }}
+            </v-btn>
           </div>
           <v-dialog v-if="confirmRequestLogs" v-model="confirmRequestLogs" max-width="520">
             <v-card>
@@ -226,7 +235,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:config': [config: SmartRoutingConfig]
-  'enable-request-logs': []
+  'set-request-logs': [enabled: boolean]
 }>()
 
 const { t } = useI18n()
@@ -235,7 +244,7 @@ const confirmRequestLogs = ref(false)
 function enableRequestLogs() {
   if (props.saving || props.config.requestLogCollectionActive) return
   confirmRequestLogs.value = false
-  emit('enable-request-logs')
+  emit('set-request-logs', true)
 }
 
 // 本地可编辑副本（深拷贝，避免直接修改 props）
@@ -255,7 +264,7 @@ watch(() => props.config, (newCfg) => {
   localConfig.affinityPriorityEnabled = newCfg.affinityPriorityEnabled ?? false
   localConfig.rateLimitDiscoveryEnabled = newCfg.rateLimitDiscoveryEnabled
   localConfig.keyAutoWeightEnabled = newCfg.keyAutoWeightEnabled ?? true
-}, { deep: true })
+})
 
 // 场景模式选项
 const scenarioItems = computed(() => ([
