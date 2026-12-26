@@ -16,6 +16,30 @@ import (
 	"github.com/BenedictKing/ccx/internal/scheduler"
 )
 
+func TestCompactHandlerManualOrderUsesLastKeyForQuality(t *testing.T) {
+	wire := make(chan string, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire <- r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"id":"ok","output":[]}`)
+	}))
+	defer upstream.Close()
+	router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "compact", BaseURL: upstream.URL, ServiceType: "responses", Status: "active", APIKeys: []string{"sk-cheap", "sk-expensive"}}})
+	cm := sch.GetConfigManager()
+	if err := cm.SetManualOrderEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := cm.SetCostPreferenceMode("quality_first"); err != nil {
+		t.Fatal(err)
+	}
+	w := performCompactRequest(t, router, `{"model":"A","input":"hello"}`)
+	if w.Code != http.StatusOK || len(wire) != 1 {
+		t.Fatalf("status=%d calls=%d body=%s", w.Code, len(wire), w.Body)
+	}
+	if got := <-wire; got != "Bearer sk-expensive" {
+		t.Fatalf("wire key=%s", got)
+	}
+}
+
 func TestCompactHandler_KeyBoundEndpoint(t *testing.T) {
 	for _, mode := range []string{"native", "local", "local-v2"} {
 		t.Run(mode, func(t *testing.T) {

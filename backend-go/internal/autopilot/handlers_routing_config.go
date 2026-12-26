@@ -31,6 +31,7 @@ type RoutingConfigResponse struct {
 	KillSwitchConfigured        bool                 `json:"killSwitchConfigured"`
 	KillSwitchForced            bool                 `json:"killSwitchForced"`
 	CostPreference              string               `json:"costPreference,omitempty"`
+	ManualOrderEnabled          bool                 `json:"manualOrderEnabled"`
 	Scenario                    string               `json:"scenario,omitempty"`
 	ScenarioPresets             []ScenarioPresetView `json:"scenarioPresets,omitempty"`
 	L2ProbeEnabled              bool                 `json:"l2ProbeEnabled,omitempty"`
@@ -47,6 +48,7 @@ type RoutingConfigUpdateRequest struct {
 	KillSwitch                  *bool  `json:"killSwitch,omitempty"`
 	RolloutPercent              *int   `json:"rolloutPercent,omitempty"`
 	CostPreference              string `json:"costPreference,omitempty"`
+	ManualOrderEnabled          *bool  `json:"manualOrderEnabled,omitempty"`
 	Scenario                    string `json:"scenario,omitempty"`
 	RacingEnabled               *bool  `json:"racingEnabled,omitempty"`
 	AffinityPriorityEnabled     *bool  `json:"affinityPriorityEnabled,omitempty"`
@@ -97,7 +99,7 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 			// Enable is deliberately a single-field operation, so an I/O error
 			// cannot leave unrelated routing settings partially saved.
-			if req.KillSwitch != nil || req.RolloutPercent != nil || req.CostPreference != "" || req.Scenario != "" || req.RacingEnabled != nil || req.AffinityPriorityEnabled != nil || req.RateLimitDiscoveryEnabled != nil || req.KeyAutoWeightEnabled != nil {
+			if req.KillSwitch != nil || req.RolloutPercent != nil || req.ManualOrderEnabled != nil || req.CostPreference != "" || req.Scenario != "" || req.RacingEnabled != nil || req.AffinityPriorityEnabled != nil || req.RateLimitDiscoveryEnabled != nil || req.KeyAutoWeightEnabled != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "请单独启用请求日志收集"})
 				return
 			}
@@ -140,6 +142,13 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 		}
 
+		if req.ManualOrderEnabled != nil {
+			if err := deps.CfgManager.SetManualOrderEnabled(*req.ManualOrderEnabled); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "保存按顺序路由配置失败"})
+				return
+			}
+		}
+
 		// 竞速模式全局开关（racing.enabled）
 		if req.RacingEnabled != nil {
 			if err := deps.CfgManager.SetRacingEnabled(*req.RacingEnabled); err != nil {
@@ -167,7 +176,7 @@ func handleUpdateRoutingConfig(deps *RoutingConfigDeps) gin.HandlerFunc {
 			}
 		}
 
-		if req.KillSwitch == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.AffinityPriorityEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
+		if req.KillSwitch == nil && req.ManualOrderEnabled == nil && req.CostPreference == "" && req.Scenario == "" && req.RacingEnabled == nil && req.AffinityPriorityEnabled == nil && req.RateLimitDiscoveryEnabled == nil && req.KeyAutoWeightEnabled == nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "至少需要提供一项可修改的智能路由配置"})
 			return
 		}
@@ -236,6 +245,7 @@ func routingConfigResponse(cfg config.AutopilotRoutingConfig, killSwitchConfigur
 		KillSwitchConfigured:      killSwitchConfigured,
 		KillSwitchForced:          killSwitchForced,
 		CostPreference:            cfg.CostPreference.Mode,
+		ManualOrderEnabled:        cfg.ManualOrderEnabled != nil && *cfg.ManualOrderEnabled,
 		Scenario:                  scenario,
 		ScenarioPresets:           views,
 		L2ProbeEnabled:            cfg.HealthCheck.L2ProbeEnabled,

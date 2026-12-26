@@ -3,8 +3,10 @@ package common
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BenedictKing/ccx/internal/autopilot"
@@ -25,6 +27,21 @@ import (
 //     用户只控制全局与渠道级开关。
 
 const racingBranchIDKey = "ccx.racing.branch_id"
+const racingOrderCostKey = "ccx.racing.order_cost"
+const racingOrderCeilingKey = "ccx.racing.order_ceiling"
+
+func recordManualOrderDispatchCost(c *gin.Context, upstream *config.UpstreamConfig, key string) {
+	if v, ok := c.Get(racingOrderCostKey); ok && !racingIsShadow(c) {
+		if cost, _ := v.(*atomic.Uint64); cost != nil {
+			cost.Store(math.Float64bits(racingEffectiveCostMultiplier(upstream, "kh_"+autopilot.KeyHashFromAPIKey(key))))
+		}
+	}
+}
+
+func permitsManualOrderShadowCost(c *gin.Context, upstream *config.UpstreamConfig, key string) bool {
+	v, ok := c.Get(racingOrderCeilingKey)
+	return !ok || !racingIsShadow(c) || racingEffectiveCostMultiplier(upstream, "kh_"+autopilot.KeyHashFromAPIKey(key)) <= v.(float64)
+}
 
 // RacingHub 竞速编排运行时依赖（main.go 初始化注入）。
 type RacingHub struct {
@@ -288,7 +305,7 @@ func racingEffectiveCostMultiplier(upstream *config.UpstreamConfig, keyIdentity 
 	for _, cfg := range config.NormalizeAPIKeyConfigsForView(*upstream) {
 		uid := strings.TrimSpace(cfg.KeyUID)
 		matched := uid != "" && uid == keyIdentity
-		if !matched && uid == "" && cfg.Key != "" {
+		if !matched && cfg.Key != "" {
 			matched = "kh_"+autopilot.KeyHashFromAPIKey(cfg.Key) == keyIdentity
 		}
 		if matched {
@@ -341,6 +358,7 @@ type racingRuns struct {
 	trySelectedChannel TrySelectedChannelFunc
 	behavior           racing.Behavior
 	thresholdMs        int
+	orderPrimaryCost   *atomic.Uint64
 	// needsToolWhitelist 本请求带工具定义（spawnShadows 时判定一次）：
 	// true 时影子候选受工具调用白名单渠道间排他约束。
 	needsToolWhitelist bool
@@ -394,7 +412,17 @@ func RunRacingAttempt(
 	gate := racing.NewGate()
 	setBranchContext(c, gate, racing.RolePrimary, 0)
 
-	behavior := hub.behaviorFor(resolveRequestCostPreference(c, in.CfgManager))
+	preference := resolveRequestCostPreference(c, in.CfgManager)
+	if in.Selection.ManualOrderPreference != "" {
+		preference = in.Selection.ManualOrderPreference
+	}
+	behavior := hub.behaviorFor(preference)
+	var orderPrimaryCost *atomic.Uint64
+	if in.Selection.ManualOrderPreference != "" && behavior.CheapCandidateOnly {
+		orderPrimaryCost = &atomic.Uint64{}
+		c.Set(racingOrderCostKey, orderPrimaryCost)
+		defer c.Set(racingOrderCostKey, (*atomic.Uint64)(nil))
+	}
 	family := racing.FamilyForModel(in.Model)
 	stage := racing.StageStreamFirstContent
 	floorMs := behavior.StreamFloorMs
@@ -427,6 +455,7 @@ func RunRacingAttempt(
 		trySelectedChannel: trySelectedChannel,
 		behavior:           behavior,
 		thresholdMs:        thresholdMs,
+		orderPrimaryCost:   orderPrimaryCost,
 		needsToolWhitelist: BodyHasTools(GetEffectiveRequestBody(c, nil)),
 		clientWriter:       origWriter,
 		results:            make(map[int]MultiChannelAttemptResult),
@@ -558,18 +587,25 @@ func (r *racingRuns) spawnShadows(c *gin.Context, primaryCost float64) {
 		if !r.hub.Sem.TryAcquire() {
 			return
 		}
+		if r.orderPrimaryCost != nil {
+			primaryCost = math.Float64frombits(r.orderPrimaryCost.Load())
+			if primaryCost <= 0 {
+				r.hub.Sem.Release()
+				return
+			}
+		}
 		sel := r.nextShadowSelection(primaryCost)
 		if sel == nil {
 			r.hub.Sem.Release()
 			RequestLogf(c, "[Racing] 阈值已到但无可用影子候选（缓存无跨渠道可行候选且路由重选无果），本次放弃竞速")
 			return
 		}
-		r.startShadow(c, sel)
+		r.startShadow(c, sel, primaryCost)
 	}
 }
 
 // startShadow 启动一条影子分支（调用方已占用信号量额度）。
-func (r *racingRuns) startShadow(c *gin.Context, sel *scheduler.SelectionResult) {
+func (r *racingRuns) startShadow(c *gin.Context, sel *scheduler.SelectionResult, primaryCost float64) {
 	r.mu.Lock()
 	branchID := r.nextBranchID
 	r.nextBranchID++
@@ -585,6 +621,9 @@ func (r *racingRuns) startShadow(c *gin.Context, sel *scheduler.SelectionResult)
 	// 败者 Discard 后写出静默丢弃——真实 writer 全程只被赢家触碰。
 	shadowC.Writer = newRacingBranchWriter(r.clientWriter)
 	setBranchContext(shadowC, r.gate, racing.RoleShadow, branchID)
+	if r.orderPrimaryCost != nil {
+		shadowC.Set(racingOrderCeilingKey, primaryCost*0.5)
+	}
 
 	run := &racingShadowRun{
 		branchID:  branchID,

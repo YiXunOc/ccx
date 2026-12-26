@@ -77,6 +77,20 @@
           </div>
         </div>
 
+        <div class="mb-4">
+          <v-switch
+            v-model="localConfig.manualOrderEnabled"
+            :label="t('autopilot.modePanel.manualOrder')"
+            :disabled="localConfig.killSwitchActive"
+            color="primary"
+            density="compact"
+            hide-details
+          />
+          <div class="text-caption text-medium-emphasis mt-1">
+            {{ t('autopilot.modePanel.manualOrderHint') }}
+          </div>
+        </div>
+
         <!-- 价格偏好选择 -->
         <div class="mb-4">
           <div class="text-caption text-medium-emphasis mb-2">
@@ -96,7 +110,7 @@
           <div class="text-caption text-medium-emphasis mt-1">
             {{ scenarioActive
               ? t('autopilot.modePanel.costPreferenceFollowsScenario')
-              : t(`autopilot.costPreferenceDesc.${localConfig.costPreference}`) }}
+              : t(`${localConfig.manualOrderEnabled ? 'autopilot.manualOrderDesc' : 'autopilot.costPreferenceDesc'}.${localConfig.costPreference}`) }}
           </div>
         </div>
 
@@ -233,6 +247,7 @@ watch(() => props.config, (newCfg) => {
   localConfig.killSwitchConfigured = newCfg.killSwitchConfigured
   localConfig.killSwitchForced = newCfg.killSwitchForced
   localConfig.costPreference = newCfg.costPreference
+  localConfig.manualOrderEnabled = newCfg.manualOrderEnabled ?? false
   localConfig.scenario = newCfg.scenario ?? 'auto'
   localConfig.scenarioPresets = newCfg.scenarioPresets
   localConfig.l2ProbeEnabled = newCfg.l2ProbeEnabled
@@ -299,6 +314,7 @@ function updateKillSwitch(enabled: boolean | null) {
 // 检测需要手动保存的普通配置变更
 const hasChanges = computed(() => {
   return localConfig.costPreference !== props.config.costPreference
+    || (localConfig.manualOrderEnabled ?? false) !== (props.config.manualOrderEnabled ?? false)
     || (localConfig.scenario ?? 'auto') !== (props.config.scenario ?? 'auto')
     || (localConfig.racingEnabled ?? false) !== (props.config.racingEnabled ?? false)
     || (localConfig.affinityPriorityEnabled ?? false) !== (props.config.affinityPriorityEnabled ?? false)
@@ -317,6 +333,7 @@ function resetConfig() {
   localConfig.killSwitchConfigured = props.config.killSwitchConfigured
   localConfig.killSwitchForced = props.config.killSwitchForced
   localConfig.costPreference = props.config.costPreference
+  localConfig.manualOrderEnabled = props.config.manualOrderEnabled ?? false
   localConfig.scenario = props.config.scenario ?? 'auto'
   localConfig.racingEnabled = props.config.racingEnabled ?? false
   localConfig.affinityPriorityEnabled = props.config.affinityPriorityEnabled ?? false
@@ -331,6 +348,7 @@ function cloneConfig(src: SmartRoutingConfig): SmartRoutingConfig {
     killSwitchConfigured: src.killSwitchConfigured,
     killSwitchForced: src.killSwitchForced,
     costPreference: src.costPreference,
+    manualOrderEnabled: src.manualOrderEnabled ?? false,
     scenario: src.scenario ?? 'auto',
     scenarioPresets: src.scenarioPresets ? [...src.scenarioPresets] : undefined,
     l2ProbeEnabled: src.l2ProbeEnabled,

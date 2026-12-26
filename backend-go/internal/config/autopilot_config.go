@@ -69,6 +69,10 @@ type AutopilotRoutingConfig struct {
 	// costPreference 用户价格偏向（§5.6）。
 	CostPreference CostPreferenceConfig `json:"costPreference,omitempty"`
 
+	// ManualOrderEnabled uses configured channel and Key order as routing-cost preference.
+	// Nil/false keeps legacy score-based price routing for existing configurations.
+	ManualOrderEnabled *bool `json:"manualOrderEnabled,omitempty"`
+
 	// scenario 任务场景预设（日常开发/难题攻坚/后台自动化/批量省钱）。
 	// 非 auto 时覆盖复杂度→质量目标的推导、effort 展开范围与默认价格偏向。
 	Scenario ScenarioRoutingConfig `json:"scenario,omitempty"`
@@ -1098,6 +1102,19 @@ func (cm *ConfigManager) SetCostPreferenceMode(mode string) error {
 	return nil
 }
 
+// SetManualOrderEnabled saves an explicit routing strategy opt-in.
+func (cm *ConfigManager) SetManualOrderEnabled(enabled bool) error {
+	cm.mu.Lock()
+	candidate := cm.config
+	candidate.AutopilotRouting.ManualOrderEnabled = &enabled
+	if err := cm.saveConfigLocked(candidate); err != nil {
+		cm.mu.Unlock()
+		return err
+	}
+	cm.fireConfigChangeCallbacks()
+	return nil
+}
+
 // SetScenarioMode 更新任务场景预设模式并持久化。
 // 只修改 Mode，保留已有的 Overrides 覆盖项。
 func (cm *ConfigManager) SetScenarioMode(mode string) error {
@@ -1284,6 +1301,10 @@ func (c ModelFamilyPreferenceConfig) FamilyRank(taskClass string, family string)
 // map / slice 字段独立分配，避免调用方修改影响原始配置。
 func (c AutopilotRoutingConfig) deepCopy() AutopilotRoutingConfig {
 	cp := c
+	if c.ManualOrderEnabled != nil {
+		v := *c.ManualOrderEnabled
+		cp.ManualOrderEnabled = &v
+	}
 
 	// DisabledTaskClasses
 	if c.DisabledTaskClasses != nil {

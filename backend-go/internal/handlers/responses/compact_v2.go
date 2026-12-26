@@ -63,7 +63,7 @@ func tryLocalCompactV2WithAllKeys(
 	var lastErr *compactError
 
 	for attempt := 0; attempt < len(upstream.APIKeys); attempt++ {
-		apiKey, err := cfgManager.GetNextAPIKey(upstream, failedKeys, route.apiType)
+		apiKey, err := common.NextCompactKey(c, cfgManager, physicalRoute, upstream, failedKeys, targetModel)
 		if err != nil {
 			lastErr = &compactError{status: http.StatusServiceUnavailable, body: []byte(`{"error":"所有 API 密钥都不可用"}`), shouldFailover: true, err: err}
 			break

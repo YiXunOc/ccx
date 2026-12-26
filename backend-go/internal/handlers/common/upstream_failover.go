@@ -67,10 +67,12 @@ type HandleSuccessFunc func(c *gin.Context, resp *http.Response, upstreamCopy *c
 type TryUpstreamOption func(*tryUpstreamOptions)
 
 type tryUpstreamOptions struct {
-	channelLogOptions []ChannelLogOption
-	endpointPolicy    *autopilot.EndpointAttemptPolicy // endpoint 级策略（nil 时不注入）
-	executionRoute    scheduler.ChannelRouteRef
-	executionModel    string // 联邦 sibling 的实际执行模型（为空时沿用请求模型）
+	manualOrder          autopilot.CostPreferenceMode
+	explicitExecutionKey bool
+	channelLogOptions    []ChannelLogOption
+	endpointPolicy       *autopilot.EndpointAttemptPolicy // endpoint 级策略（nil 时不注入）
+	executionRoute       scheduler.ChannelRouteRef
+	executionModel       string // 联邦 sibling 的实际执行模型（为空时沿用请求模型）
 	// overflowRedirect 标记执行模型来自上下文溢出重定向注入：发送层据此
 	// 剥离 responses 历史 encrypted_content 并回显 X-CCX-Model-Redirect。
 	overflowRedirect bool
@@ -101,6 +103,7 @@ func WithSelectionTrace(selection *scheduler.SelectionResult) TryUpstreamOption 
 		if opts.executionEffort == "" {
 			opts.executionEffort = selection.ExecutionEffort
 		}
+		opts.manualOrder = autopilot.CostPreferenceMode(selection.ManualOrderPreference)
 		opts.overflowRedirect = opts.overflowRedirect || selection.OverflowRedirect
 	}
 }
@@ -150,6 +153,7 @@ func WithExecutionPin(keyIdentity, effort string) TryUpstreamOption {
 			return
 		}
 		opts.executionKeyIdentity = keyIdentity
+		opts.explicitExecutionKey = keyIdentity != ""
 		opts.executionEffort = effort
 	}
 }
@@ -656,9 +660,25 @@ func TryUpstreamWithAllKeys(
 		endpointPolicy = &lockedPolicy
 	}
 
-	urlResults = applyPolicyToURLs(endpointPolicy, urlResults, apiType, c)
 	trial := softTrialFromContext(c.Request.Context())
-	if tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && tryOpts.executionEndpointUID != "" {
+	order := tryOpts.manualOrder
+	routingCfg := cfgManager.GetAutopilotRouting()
+	preserveOrder := routingCfg.ManualOrderEnabled != nil && *routingCfg.ManualOrderEnabled
+	if order == "" && preserveOrder {
+		profile := EnsureAutopilotRequestProfile(c, kind, originalModel, operation, "", requestBody)
+		order = autopilot.ManualOrderPreference(routingCfg, &profile)
+	}
+	if trial != nil || racingIsShadow(c) || tryOpts.explicitExecutionKey {
+		order = ""
+	}
+	urlPolicy := endpointPolicy
+	if order != "" && urlPolicy != nil {
+		view := *urlPolicy
+		view.SortURLs = nil
+		urlPolicy = &view
+	}
+	urlResults = applyPolicyToURLs(urlPolicy, urlResults, apiType, c)
+	if order == "" && tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && tryOpts.executionEndpointUID != "" {
 		for i, candidate := range urlResults {
 			if autopilot.GenerateEndpointUID(upstream.ChannelUID, candidate.URL, autopilot.KeyHashFromAPIKey(pinnedAPIKey)) == tryOpts.executionEndpointUID {
 				urlResults[0], urlResults[i] = urlResults[i], urlResults[0]
@@ -667,7 +687,18 @@ func TryUpstreamWithAllKeys(
 		}
 	}
 
-	for urlIdx, urlResult := range urlResults {
+	slots := make([]orderedUpstreamAttempt, 0, len(urlResults))
+	if order != "" {
+		slots = planManualOrderAttempts(c, urlResults, upstream, redirectedModel, executionAPIType, executionKind, executionIndex, order, endpointPolicy, cfgManager, channelScheduler, metricsManager, metricsServiceType, modelCircuit)
+	} else {
+		for _, u := range urlResults {
+			slots = append(slots, orderedUpstreamAttempt{url: u})
+		}
+	}
+	failedAtURL := make(map[string]map[string]bool)
+	emptyRetriedAtURL := make(map[string]map[string]bool)
+	for urlIdx, slot := range slots {
+		urlResult := slot.url
 		currentBaseURL := urlResult.URL
 		originalIdx := urlResult.OriginalIdx // 原始索引用于指标记录
 		failedKeys := make(map[string]bool)  // 每个 BaseURL 重置失败 Key 列表
@@ -692,6 +723,22 @@ func TryUpstreamWithAllKeys(
 		}
 		maxRetries := len(upstream.APIKeys)
 		shortEmptyRetried := make(map[string]bool)
+		if slot.key != "" {
+			maxRetries = 1
+			if prior := failedAtURL[currentBaseURL]; prior != nil {
+				for k := range failedKeys {
+					prior[k] = true
+				}
+				failedKeys = prior
+			} else {
+				failedAtURL[currentBaseURL] = failedKeys
+			}
+			if prior := emptyRetriedAtURL[currentBaseURL]; prior != nil {
+				shortEmptyRetried = prior
+			} else {
+				emptyRetriedAtURL[currentBaseURL] = shortEmptyRetried
+			}
+		}
 		var retrySelection keypool.Selection
 		var retryAPIKey string
 
@@ -761,7 +808,15 @@ func TryUpstreamWithAllKeys(
 				// nil policy 时回退到 selectAttemptAPIKey（行为不变）。
 				// Apply a measured pin only to the first ordinary selection. Retain
 				// normal Key eligibility and retry order if it is no longer usable.
-				if tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && !failedKeys[pinnedAPIKey] && attemptOrdinal == 0 {
+				if slot.key != "" {
+					var ok bool
+					selection, ok = orderedKeySelection(upstream, failedKeys, failedQuotaGroups, redirectedModel, slot.key, modelCircuit)
+					if !ok {
+						continue
+					}
+					apiKey = slot.key
+				}
+				if slot.key == "" && tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && !failedKeys[pinnedAPIKey] && attemptOrdinal == 0 {
 					restricted := make(map[string]bool, len(upstream.APIKeys))
 					for _, key := range upstream.APIKeys {
 						if key != pinnedAPIKey {
@@ -770,7 +825,7 @@ func TryUpstreamWithAllKeys(
 					}
 					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, restricted, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
 				}
-				if apiKey == "" || err != nil {
+				if slot.key == "" && (apiKey == "" || err != nil) {
 					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, failedKeys, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
 				}
 				if err != nil {
@@ -783,6 +838,10 @@ func TryUpstreamWithAllKeys(
 				}
 			}
 
+			if !permitsManualOrderShadowCost(c, upstream, apiKey) {
+				failedKeys[apiKey] = true
+				continue
+			}
 			// per-key baseURL 绑定过滤（provider 模板化添加）：
 			// 若该 Key 通过 APIKeyConfigs 绑定了特定端点，且与当前 BaseURL 不符，则跳过，
 			// 避免不同 plan 的 Key 与多 BaseURL 产生无效笛卡尔积（如 MiMo sk-/tp- 交叉尝试必失败）。
@@ -823,6 +882,9 @@ func TryUpstreamWithAllKeys(
 			// Pending is a read-only candidate; eligibility is decided atomically immediately before outbound.
 
 			decisionReason := selectedKeyDecisionReason(internalRetry, pinnedAPIKey, apiKey)
+			if slot.key != "" && !internalRetry {
+				decisionReason = fmt.Sprintf("manual_order_%s:key_%d", order, slot.index+1)
+			}
 			displayMax := maxRetries
 			if internalRetry || len(shortEmptyRetried) > 0 {
 				displayMax++
@@ -1464,7 +1526,10 @@ func TryUpstreamWithAllKeys(
 				trial.reserved = true
 			}
 			attemptStartedAt = time.Now()
-			lifecycleTrace.OnDispatch = func() { MarkRoutingAttemptDispatched(c) }
+			lifecycleTrace.OnDispatch = func() {
+				MarkRoutingAttemptDispatched(c)
+				recordManualOrderDispatchCost(c, upstream, apiKey)
+			}
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			diagnosticAttempt := startFailedAttempt(c, captureCtx)
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
@@ -2024,7 +2089,7 @@ func TryUpstreamWithAllKeys(
 			)
 
 			// 成功响应：处理 quota key 降级
-			if deprioritizeKey != nil && len(deprioritizeCandidates) > 0 {
+			if !preserveOrder && deprioritizeKey != nil && len(deprioritizeCandidates) > 0 {
 				for key := range deprioritizeCandidates {
 					deprioritizeKey(key)
 				}
@@ -2333,7 +2398,7 @@ func TryUpstreamWithAllKeys(
 		}
 
 		// 当前 BaseURL 的所有 Key 都失败，记录并尝试下一个 BaseURL
-		if envCfg.ShouldLog("info") && urlIdx < len(urlResults)-1 {
+		if order == "" && envCfg.ShouldLog("info") && urlIdx < len(urlResults)-1 {
 			RequestLogf(c, "[%s-BaseURL] BaseURL %d/%d 所有 Key 失败，切换到下一个 BaseURL", apiType, urlIdx+1, len(urlResults))
 		}
 	}

@@ -487,12 +487,12 @@ func TestRoutingConfigUpdateRequestIgnoresRetiredChannelPreference(t *testing.T)
 
 func TestRoutingConfigResponse_Serialization(t *testing.T) {
 	resp := RoutingConfigResponse{
-		KillSwitchActive:         true,
-		KillSwitchConfigured:     false,
-		KillSwitchForced:         true,
-		CostPreference:           "balanced",
-		L2ProbeEnabled:           true,
-		RacingEnabled:            true,
+		KillSwitchActive:     true,
+		KillSwitchConfigured: false,
+		KillSwitchForced:     true,
+		CostPreference:       "balanced",
+		L2ProbeEnabled:       true,
+		RacingEnabled:        true,
 	}
 
 	data, err := json.Marshal(resp)
@@ -661,4 +661,66 @@ func TestPutRoutingConfigRejectsAutoBeforeReadiness(t *testing.T) {
 
 func TestPutRoutingConfigManualAssistCancelsPendingAutoRecovery(t *testing.T) {
 	t.Skip("Autopilot 唯一自动运行态不再支持 assist 降级或自动恢复")
+}
+
+func TestPutRoutingConfigManualOrderOptInDefaultsOffAndPersists(t *testing.T) {
+	manager, configFile := newRoutingConfigTestManager(t, false)
+	defer manager.Close()
+	router := setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: manager})
+
+	get := performRoutingConfigRequest(router, http.MethodGet, "")
+	var initial RoutingConfigResponse
+	if err := json.Unmarshal(get.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	if initial.ManualOrderEnabled {
+		t.Fatal("manual order routing must default off for legacy configuration")
+	}
+
+	response := performRoutingConfigRequest(router, http.MethodPut, `{"manualOrderEnabled":true}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", response.Code, response.Body.String())
+	}
+	var updated RoutingConfigResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if !updated.ManualOrderEnabled {
+		t.Fatal("GET response did not echo enabled manual order")
+	}
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	autopilot, ok := root["autopilot"].(map[string]any)
+	if !ok || autopilot["manualOrderEnabled"] != true {
+		t.Fatalf("manual order config not persisted: %+v", autopilot)
+	}
+	reopened, err := config.NewConfigManager(configFile, filepath.Join(filepath.Dir(configFile), "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	router = setupRoutingConfigRouter(&RoutingConfigDeps{CfgManager: reopened})
+	if !decodeRoutingConfigResponse(t, performRoutingConfigRequest(router, http.MethodGet, "")).ManualOrderEnabled {
+		t.Fatal("reload lost manual order")
+	}
+	response = performRoutingConfigRequest(router, http.MethodPut, `{"manualOrderEnabled":false}`)
+	if response.Code != http.StatusOK || decodeRoutingConfigResponse(t, response).ManualOrderEnabled {
+		t.Fatal("explicit false did not restore legacy routing")
+	}
+	data, err = os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	if root["autopilot"].(map[string]any)["manualOrderEnabled"] != false {
+		t.Fatal("false was not persisted")
+	}
 }

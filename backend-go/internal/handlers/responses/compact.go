@@ -264,7 +264,7 @@ func tryCompactChannelWithAllKeys(
 		target := compactModelTarget(upstream, requestModel, local)
 		excluded := compactKeyExclusions(upstream, target)
 		for {
-			apiKey, err := cfgManager.GetNextAPIKey(upstream, excluded, route.apiType)
+			apiKey, err := common.NextCompactKey(c, cfgManager, physicalRoute, upstream, excluded, target)
 			if err != nil {
 				break
 			}

@@ -38,11 +38,12 @@ type LatencyRecheckCandidate struct {
 
 // SelectionResult 渠道选择结果
 type SelectionResult struct {
-	Upstream       *config.UpstreamConfig
-	Route          ChannelRouteRef
-	ChannelIndex   int
-	CandidateCount int    // 本次选择路径实际可尝试的去重物理候选数
-	ExecutionModel string // 联邦 sibling 的实际执行模型；为空表示沿用请求模型
+	ManualOrderPreference string `json:"-"`
+	Upstream              *config.UpstreamConfig
+	Route                 ChannelRouteRef
+	ChannelIndex          int
+	CandidateCount        int    // 本次选择路径实际可尝试的去重物理候选数
+	ExecutionModel        string // 联邦 sibling 的实际执行模型；为空表示沿用请求模型
 	// ExecutionKeyIdentity / ExecutionEffort 是 autopilot 五元组候选行的执行 pin：
 	// 选中行的 key 身份与思考档位，执行层将其作为首次尝试首选（其余 key 兜底轮转）。
 	// 为空表示调度未锁定（非 autopilot 路径或候选无 key/effort 维），走原行为。

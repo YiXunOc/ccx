@@ -41,8 +41,9 @@ type CandidateScore struct {
 
 // RoutingCandidate 路由候选渠道信息（已脱敏）。
 type RoutingCandidate struct {
-	ChannelUID  string `json:"channelUid"`
-	ChannelName string `json:"channelName,omitempty"` // 渠道显示名
+	ManualOrder *ManualOrderTrace `json:"manualOrder,omitempty"`
+	ChannelUID  string            `json:"channelUid"`
+	ChannelName string            `json:"channelName,omitempty"` // 渠道显示名
 	// CandidateKey 标识五元组候选行（channelUID|protocol|keyIdentity|model|effort，空段*）。
 	// schema v2 及以前为二元组（channelUID|model）；同名承接时模型名取请求模型。
 	// 旧 trace 行反序列化时结构化字段为空，前端按 key 段数兜底。

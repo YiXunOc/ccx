@@ -41,6 +41,22 @@ async function mountView() {
   return wrapper
 }
 
+describe('AutopilotView 按配置顺序路由', () => {
+  it('稀疏提交开关并回填后端确认值', async () => {
+    const wrapper = await mountView()
+    const control = wrapper.findComponent(panel)
+    for (const enabled of [true, false]) {
+      const updated = { ...config(true), manualOrderEnabled: enabled }
+      apiMock.updateSmartRoutingConfig.mockResolvedValueOnce(updated)
+      control.vm.$emit('update:config', updated)
+      await flushPromises()
+      expect(apiMock.updateSmartRoutingConfig).toHaveBeenLastCalledWith({ manualOrderEnabled: enabled })
+      expect(control.props('config').manualOrderEnabled).toBe(enabled)
+    }
+    wrapper.unmount()
+  })
+})
+
 describe('AutopilotView 自动权重保存', () => {
   it('仅提交发生变化的自动权重，并使用后端响应回填', async () => {
     apiMock.updateSmartRoutingConfig.mockResolvedValue(config(false))

@@ -2,6 +2,7 @@ package autopilot
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/BenedictKing/ccx/internal/config"
@@ -48,6 +49,7 @@ func (id routingCandidateIdentity) Key() string {
 // routingKeyCandidate 是 key 维展开后的单 key 描述。
 // APIKey 明文仅用于内存中的成本倍率匹配，严禁写入 trace/日志。
 type routingKeyCandidate struct {
+	Index       int
 	APIKey      string
 	KeyIdentity string
 	KeyHash     string
@@ -113,6 +115,7 @@ func (r *SmartRouter) channelKeyCandidates(upstream *config.UpstreamConfig, exec
 			KeyHash:     KeyHashFromAPIKey(c.APIKey),
 			QuotaGroup:  strings.TrimSpace(c.Config.QuotaGroup),
 			Config:      c.Config,
+			Index:       c.Index,
 		})
 	}
 	return out
@@ -244,6 +247,7 @@ func (r *SmartRouter) expandChannelCandidates(
 	out []channelScoreEntry,
 	costMap map[string]float64,
 	taskClass TaskClass,
+	order ...CostPreferenceMode,
 ) []channelScoreEntry {
 	if len(resolutions) == 0 {
 		return out
@@ -260,6 +264,27 @@ func (r *SmartRouter) expandChannelCandidates(
 			continue
 		}
 		keys := r.channelKeyCandidates(upstream, executionKind, res.ActualModel)
+		var orderEvidence map[int]ManualOrderItem
+		if len(order) > 0 && order[0] != "" {
+			orderEvidence = make(map[int]ManualOrderItem, len(keys))
+			sort.SliceStable(keys, func(i, j int) bool { return keys[i].Index < keys[j].Index })
+			items := make([]ManualOrderItem, len(keys))
+			var profiles []ModelProfile
+			if order[0] == CostPrefBalanced && r.modelProfileStore != nil {
+				profiles = r.modelProfileStore.ListActiveByChannel(channelUID)
+			}
+			for i, k := range keys {
+				url := latencyBaseURL(upstream, k.APIKey)
+				q, ok := ManualOrderQuality(profiles, res.ActualModel, computeMetricsIdentityKey(url, k.APIKey, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(executionKind), upstream.ServiceType)))
+				items[i] = ManualOrderItem{Cost: k.Index, Quality: q, QualityKnown: ok, Model: res.ActualModel}
+				orderEvidence[k.Index] = items[i]
+			}
+			ranked := make([]routingKeyCandidate, len(keys))
+			for i, j := range ManualOrderIndices(order[0], items) {
+				ranked[i] = keys[j]
+			}
+			keys = ranked
+		}
 		efforts := res.EffortChain
 		effortDecided := res.EffortDecided
 		if len(efforts) == 0 {
@@ -297,6 +322,8 @@ func (r *SmartRouter) expandChannelCandidates(
 					upstreamModelCapabilities, &key, keyProfiles, effort, taskClass)
 				applyResolutionIdentity(&entry, channelUID, executionKind, res, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
 				entry.Route = route
+				entry.KeyOrder = key.Index
+				entry.ManualOrderQuality = orderEvidence[key.Index]
 				entry.ProtocolFidelity = ch.ProtocolFidelity
 				entry.EndpointUID = GenerateEndpointUID(channelUID, latencyBaseURL(upstream, key.APIKey), key.KeyHash)
 				entry.ConversionPenalty = ch.ConversionPenalty

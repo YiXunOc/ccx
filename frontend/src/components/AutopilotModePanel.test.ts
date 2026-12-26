@@ -25,6 +25,8 @@ const VSwitchStub = defineComponent({
     return () => h('button', {
       class: props.label.includes('killSwitch')
         ? 'kill-switch-control'
+        : props.label === 'autopilot.modePanel.manualOrder'
+          ? 'manual-order-control'
         : props.label.includes('channelPreference')
           ? 'channel-preference-control'
           : props.label.includes('affinityPriority')
@@ -183,6 +185,19 @@ describe('AutopilotModePanel KillSwitch', () => {
     expect(wrapper.get('.kill-switch-control').attributes('data-model')).toBe('true')
     expect(wrapper.get('.kill-switch-control').attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('autopilot.modePanel.killSwitchForced')
+  })
+
+  it('按配置顺序开关默认关闭，保存并回显', async () => {
+    const wrapper = mountPanel(config())
+    expect(wrapper.get('.manual-order-control').attributes('data-model')).toBe('false')
+    await wrapper.get('.manual-order-control').trigger('click')
+    expect(wrapper.text()).toContain('autopilot.manualOrderDesc.balanced')
+    await wrapper.get('.save-button').trigger('click')
+    expect(wrapper.emitted<SmartRoutingConfig[]>('update:config')?.[0]?.[0]).toMatchObject({ manualOrderEnabled: true })
+    await wrapper.setProps({ config: config({ manualOrderEnabled: true }) })
+    await wrapper.get('.manual-order-control').trigger('click')
+    await wrapper.get('.reset-button').trigger('click')
+    expect(wrapper.get('.manual-order-control').attributes('data-model')).toBe('true')
   })
 
   it('竞速开关纳入整卡保存且不触发急停即时提交', async () => {

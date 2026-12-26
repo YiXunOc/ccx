@@ -130,11 +130,11 @@ func (s *ChannelScheduler) protocolFederationSiblings(accountUID string, request
 			priority = index
 		}
 		result = append(result, ChannelInfo{
-			Route:             route,
-			Index:             index,
-			Name:              sibling.Upstream.Name,
-			Priority:          priority,
-			Status:            status,
+			Route:            route,
+			Index:            index,
+			Name:             sibling.Upstream.Name,
+			Priority:         priority,
+			Status:           status,
 			ProtocolFidelity: "converted",
 		})
 	}
@@ -318,6 +318,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		executionEndpointUID := ""
 		measuredPin := false
 		executionEffort := ""
+		manualOrderPreference := ""
 		overflowRedirect := false
 		if upstream != nil {
 			for _, ch := range activeChannels {
@@ -334,6 +335,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 				executionEndpointUID = ch.PinnedEndpointUID
 				measuredPin = ch.MeasuredPin
 				executionEffort = ch.PinnedEffort
+				manualOrderPreference = ch.ManualOrderPreference
 				overflowRedirect = ch.OverflowRedirect
 				break
 			}
@@ -345,6 +347,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		result.ExecutionEndpointUID = executionEndpointUID
 		result.MeasuredPin = measuredPin
 		result.ExecutionEffort = executionEffort
+		result.ManualOrderPreference = manualOrderPreference
 		result.OverflowRedirect = overflowRedirect
 		if !opts.DryRun && candidateSelectionObserver != nil {
 			actualChannelUID := fmt.Sprintf("ch_%d", channelIndex)
@@ -772,7 +775,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 
 	// 1. 亲和优先开关开启时，仅在当前模式已生成的候选顺序中提升亲和路由。
 	// 不提前返回：后续 Key、冷却、限流、配额、视觉保护和 failover 仍由原循环处理。
-	if userID != "" {
+	if userID != "" && (len(activeChannels) == 0 || activeChannels[0].ManualOrderPreference == "") {
 		compositeKey := traceAffinityKey(kind, affinityUserID, opts.ContextRequirement)
 		if preferredRoute, ok := s.traceAffinity.GetPreferredRoute(compositeKey, string(kind)); ok {
 			opts.LatencyRecheck = nil // keep an existing session on its normal affinity path
@@ -899,7 +902,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 
 	// 2. 按优先级遍历活跃渠道
 	var recheckEligible []ChannelInfo
-	allowRecheck := opts.LatencyRecheck != nil && !opts.DryRun && opts.SmartFilter != nil && !bindingSnapshot.AutopilotRouting.KillSwitch
+	allowRecheck := (len(activeChannels) == 0 || activeChannels[0].ManualOrderPreference == "") && opts.LatencyRecheck != nil && !opts.DryRun && opts.SmartFilter != nil && !bindingSnapshot.AutopilotRouting.KillSwitch
 	softSkipped := make([]softSkippedChannel, 0)
 	quotaSunk := make([]softSkippedChannel, 0) // 配额饱和沉底列表：饱和但不剔除，排到非饱和之后
 	for _, ch := range activeChannels {
@@ -1738,6 +1741,7 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 		selected.ExecutionEndpointUID = bestChannel.PinnedEndpointUID
 		selected.MeasuredPin = bestChannel.MeasuredPin
 		selected.ExecutionEffort = bestChannel.PinnedEffort
+		selected.ManualOrderPreference = bestChannel.ManualOrderPreference
 		selected.OverflowRedirect = bestChannel.OverflowRedirect
 		return selected, nil
 	}
@@ -1748,16 +1752,17 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 // ChannelInfo 渠道信息（用于排序）
 // Priority 约定为非负整数，数字越小优先级越高；0 表示未显式配置，将回退为渠道索引。
 type ChannelInfo struct {
-	Route             ChannelRouteRef `json:"route"`
-	Index             int             `json:"index"`
-	Name              string          `json:"name"`
-	Priority          int             `json:"priority"`
-	Status            string          `json:"status"`
-	CircuitOpen       bool            `json:"circuitOpen,omitempty"`
-	ActualModel       string          `json:"actualModel,omitempty"`
-	requestModel      string          // trusted, route-specific source for a derived operation
-	ProtocolFidelity  string          `json:"protocolFidelity,omitempty"`
-	ConversionPenalty float64         `json:"conversionPenalty,omitempty"`
+	ManualOrderPreference string          `json:"-"`
+	Route                 ChannelRouteRef `json:"route"`
+	Index                 int             `json:"index"`
+	Name                  string          `json:"name"`
+	Priority              int             `json:"priority"`
+	Status                string          `json:"status"`
+	CircuitOpen           bool            `json:"circuitOpen,omitempty"`
+	ActualModel           string          `json:"actualModel,omitempty"`
+	requestModel          string          // trusted, route-specific source for a derived operation
+	ProtocolFidelity      string          `json:"protocolFidelity,omitempty"`
+	ConversionPenalty     float64         `json:"conversionPenalty,omitempty"`
 
 	// 五元组调度 pin（autopilot 路径回填，执行层消费；零值 = 未锁定，走原行为）：
 	// PinnedKeyIdentity 是选中候选行的 key 身份（KeyUID 或 "kh_"+hash），

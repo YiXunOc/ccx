@@ -1755,6 +1755,7 @@ export interface SmartRoutingConfig {
   killSwitchConfigured?: boolean
   killSwitchForced?: boolean
   costPreference: string
+  manualOrderEnabled?: boolean
   scenario?: RoutingScenario
   scenarioPresets?: ScenarioPresetView[]
   l2ProbeEnabled?: boolean
@@ -1769,6 +1770,7 @@ export interface SmartRoutingConfigUpdate {
   requestLogCollectionEnabled?: true
   killSwitch?: boolean
   costPreference?: string
+  manualOrderEnabled?: boolean
   scenario?: RoutingScenario
   racingEnabled?: boolean
   affinityPriorityEnabled?: boolean

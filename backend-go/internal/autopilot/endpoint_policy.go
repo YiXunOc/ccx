@@ -75,6 +75,8 @@ type EndpointCandidate struct {
 //
 // 任一函数为 nil 时等同于原样返回（fail-open）。
 type EndpointAttemptPolicy struct {
+	// ManualOrderQuality provides quality evidence for the exact model and binding.
+	ManualOrderQuality func(channelUID, kind, baseURL, key, serviceType, model string) (float64, bool)
 	// FilterURLs 对 baseURL 列表做过滤。
 	// 输入为原始 URL 列表，输出为过滤后的 URL 列表。
 	// FailOpen=true 时：过滤后为空则回退全量输入。
@@ -278,7 +280,14 @@ func BuildEndpointPolicy(deps EndpointPolicyDeps, req *RequestProfile, mode Rout
 	if mode == RoutingModeDryRun {
 		return buildShadowPolicy(deps, req)
 	}
-	return buildActivePolicy(deps, req, true)
+	policy := buildActivePolicy(deps, req, true)
+	if resolver := deps.ModelResolver; resolver != nil && resolver.profileStore != nil {
+		policy.ManualOrderQuality = func(uid, kind, url, key, service, model string) (float64, bool) {
+			metricsKey := computeMetricsIdentityKey(url, key, service)
+			return ManualOrderQuality(resolver.profileStore.GetModelProfiles(uid, kind, metricsKey), model, metricsKey)
+		}
+	}
+	return policy
 }
 
 // buildShadowPolicy 构建 shadow 模式的策略。

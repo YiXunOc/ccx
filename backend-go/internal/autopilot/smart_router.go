@@ -22,6 +22,7 @@ import (
 // RoutingPlanCandidate 是 dry-run 候选，保留评分明细并附加自动路由约束结果。
 // 匿名嵌入保持既有 channelUid/score 等 JSON 字段不变。
 type RoutingPlanCandidate struct {
+	ManualOrder *ManualOrderTrace `json:"manualOrder,omitempty"`
 	ScoredCandidate
 	Selected           bool     `json:"selected"`
 	FilterReasons      []string `json:"filterReasons,omitempty"`
@@ -297,7 +298,8 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 	familyPrefs := r.loadFamilyPrefs(autopilotCfg.ModelFamilyPreference)
 
 	// 收集并评分候选
-	entries := r.collectChannelEntries(profile)
+	manualOrder := ManualOrderPreference(autopilotCfg, profile)
+	entries := r.collectChannelEntries(profile, manualOrder)
 
 	// P1.5：按 channel 禁用——与 executeFilter（真实路由路径）保持一致。
 	// 注意：这里只过滤"禁用渠道"这个硬约束，不像 kill switch/mode==off 那样
@@ -370,10 +372,14 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 		scoredEntries = append(scoredEntries, scoredChannelEntry{entry: e, scored: scored, filterReasons: routingHardConstraintReasons(profile, &e)})
 	}
 	latencyApplied := false
-	if profile.Streaming && !autopilotCfg.KillSwitch && serveLatency(autopilotCfg.LatencyScoring, profile) {
+	if manualOrder == "" && profile.Streaming && !autopilotCfg.KillSwitch && serveLatency(autopilotCfg.LatencyScoring, profile) {
 		latencyApplied = r.rankByLatency(profile, scoredEntries, ctx, r.currentTime(), autopilotCfg.LatencyScoring, effort)
 	}
-	sortScoredChannelEntries(scoredEntries, profile.Model)
+	if manualOrder != "" {
+		sortManualOrderRows(scoredEntries, manualOrder, "")
+	} else {
+		sortScoredChannelEntries(scoredEntries, profile.Model)
+	}
 
 	selectedCandidates := make([]RoutingPlanCandidate, 0, len(scoredEntries))
 	filteredCandidates := make([]RoutingPlanCandidate, 0, len(scoredEntries))
@@ -381,6 +387,7 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 		reasons := se.filterReasons
 		candidate := RoutingPlanCandidate{
 			ScoredCandidate:       se.scored,
+			ManualOrder:           manualOrderTrace(manualOrder, se.entry),
 			Selected:              len(reasons) == 0,
 			FilterReasons:         reasons,
 			ToolCallSupport:       se.entry.ToolCallSupport.String(),
@@ -419,6 +426,9 @@ func (r *SmartRouter) BuildPlanWithOptions(profile *RequestProfile, opts BuildPl
 	selectedChannelUID := ""
 	selectedModel := ""
 	sortReasons := []string{"smart_routing_dryrun"}
+	if manualOrder != "" {
+		sortReasons = append(sortReasons, "manual_order_"+string(manualOrder))
+	}
 	if latencyApplied {
 		sortReasons = append(sortReasons, "first_content_latency")
 	}
@@ -525,6 +535,7 @@ func (r *SmartRouter) recordDryRunTrace(plan *RoutingPlan, candidatesBefore, can
 	for _, candidate := range plan.Candidates {
 		traceCandidates = append(traceCandidates, RoutingCandidate{
 			ChannelUID:            candidate.ChannelUID,
+			ManualOrder:           candidate.ManualOrder,
 			ToolCallSupport:       candidate.ToolCallSupport,
 			ToolCallEvidence:      candidate.ToolCallEvidence,
 			ChannelName:           candidate.ChannelName,
@@ -679,7 +690,7 @@ func (r *SmartRouter) candidateFilterFor(
 			channels, upstreamFor, candidateAvailable,
 			profile, weights, familyPrefs, routerMode, traceStore, disabledChannelUIDs,
 			cfg.UpstreamModelCapabilities,
-			onTraceRecorded,
+			onTraceRecorded, ManualOrderPreference(autopilotCfg, profile),
 		)
 	}
 }
@@ -764,9 +775,14 @@ func (r *SmartRouter) executeFilter(
 	disabledChannelUIDs map[string]bool,
 	upstreamModelCapabilities map[string]config.UpstreamModelCapability,
 	onTraceRecorded func(traceUID string),
+	order ...CostPreferenceMode,
 ) ([]scheduler.ChannelInfo, error) {
 	startTime := time.Now()
 	routingCfg := r.routingSnapshot()
+	manualOrder := ManualOrderPreference(routingCfg, profile)
+	if len(order) > 0 {
+		manualOrder = order[0]
+	}
 	effort := effortPolicyFor(routingCfg.ReasoningEffort)
 
 	// 构建 RoutingDecisionTrace
@@ -842,7 +858,7 @@ func (r *SmartRouter) executeFilter(
 		// 五元组展开：模型行 × 全量 key × effort 档（已决档+相邻降档），逐行独立评分。
 		// 同名承接语义（MappedModel 判空防质量档折算误判）由 applyResolutionIdentity 保持。
 		entries = r.expandChannelCandidates(ch, upstream, executionKind, route, modelResolutions,
-			upstreamModelCapabilities, entries, costMap, profile.TaskClass)
+			upstreamModelCapabilities, entries, costMap, profile.TaskClass, manualOrder)
 	}
 	// AFP 路由：为火山 Agent Plan 渠道填充 AFP 成本（含折扣），开启时用分组归一化
 	// 替代扁平 USD 归一化，使 GLM-5.2 ×0.25 等折扣真正影响 SavingsScore。
@@ -980,7 +996,10 @@ func (r *SmartRouter) executeFilter(
 			}
 		}()
 	}
-	nearTieSemanticPreference := sortScoredChannelEntries(scoredEntries, profile.Model)
+	nearTieSemanticPreference := false
+	if manualOrder == "" {
+		nearTieSemanticPreference = sortScoredChannelEntries(scoredEntries, profile.Model)
+	}
 
 	// ── 人工意图匹配（设计 §4.6.4）──
 	// 在评分排序后、构建结果前执行。
@@ -1093,11 +1112,14 @@ func (r *SmartRouter) executeFilter(
 	}
 	latencyPolicy := routingCfg.LatencyScoring
 	latencyApplied := false
-	if mode == RoutingModeAuto && matchedIntent == nil && latencyPolicy.Mode != "off" && profile.Streaming {
+	if manualOrder == "" && mode == RoutingModeAuto && matchedIntent == nil && latencyPolicy.Mode != "off" && profile.Streaming {
 		latencyApplied = r.rankByLatency(profile, scoredEntries, scoringCtx, startTime, latencyPolicy, effort)
 		if latencyApplied {
 			nearTieSemanticPreference = sortScoredChannelEntries(scoredEntries, profile.Model)
 		}
+	}
+	if manualOrder != "" {
+		sortManualOrderRows(scoredEntries, manualOrder, intentTargetUID)
 	}
 	// 从已排序的 scoredEntries 构建 trace 候选和结果列表
 	result := make([]scheduler.ChannelInfo, 0, len(scoredEntries))
@@ -1109,6 +1131,7 @@ func (r *SmartRouter) executeFilter(
 		sc := se.scored
 		candidate := RoutingCandidate{
 			LatencyShadow:         se.latencyEvidence,
+			ManualOrder:           manualOrderTrace(manualOrder, e),
 			ChannelUID:            e.ChannelUID,
 			ToolCallSupport:       e.ToolCallSupport.String(),
 			ToolCallEvidence:      e.ToolCallEvidence,
@@ -1167,6 +1190,7 @@ func (r *SmartRouter) executeFilter(
 			for _, ch := range admitted {
 				if federatedRoute(ch, profile.ChannelKind).Key() == e.Route.Key() {
 					effort.applyCandidatePin(&ch, e, profile)
+					ch.ManualOrderPreference = string(manualOrder)
 					result = append(result, ch)
 					seenRouteKeys[e.Route.Key()] = true
 					break
@@ -1177,7 +1201,7 @@ func (r *SmartRouter) executeFilter(
 
 	// ── auto 生效：硬约束过滤 + fail-open ──
 	fallbackUsed := false
-	recheckEnabled := profile.LatencyTrialSampled && matchedIntent == nil && profile.Streaming && profile.Operation == "completion" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && routingCfg.EffectiveLatencyRecheck().Enabled && mode == RoutingModeAuto && (routingCfg.LatencyRecheck != nil || profile.ChannelKind == "responses")
+	recheckEnabled := manualOrder == "" && profile.LatencyTrialSampled && matchedIntent == nil && profile.Streaming && profile.Operation == "completion" && profile.EstTokens > 0 && profile.EstTokens <= 1024 && !profile.ToolUseNeed && !profile.HasImage && !profile.HasDocument && routingCfg.EffectiveLatencyRecheck().Enabled && mode == RoutingModeAuto && (routingCfg.LatencyRecheck != nil || profile.ChannelKind == "responses")
 	var recheckCache *latencyRecheckDecisionCache
 	if recheckEnabled {
 		recheckCache = newLatencyRecheckDecisionCache()
@@ -1211,6 +1235,7 @@ func (r *SmartRouter) executeFilter(
 					for _, ch := range admitted {
 						if federatedRoute(ch, profile.ChannelKind).Key() == se.entry.Route.Key() {
 							effort.applyCandidatePin(&ch, se.entry, profile)
+							ch.ManualOrderPreference = string(manualOrder)
 							ch.MeasuredPin = se.latencyEvidence != nil && se.latencyEvidence.Applied && se.latencyEvidence.State == LatencyStateKnown
 							if recheckEnabled {
 								ch.LatencyRecheck = r.latencyRecheckCandidate(profile, ch, se.entry, upstreamFor(ch), upstreamModelCapabilities, startTime, routingCfg, recheckCache)
@@ -1279,6 +1304,9 @@ func (r *SmartRouter) executeFilter(
 	// 通过者，全部被过滤并 fail-open 时则恢复为完整候选数。
 	trace.CandidatesAfter = len(result)
 	trace.SortReasons = []string{"smart_routing_score"}
+	if manualOrder != "" {
+		trace.SortReasons = []string{"manual_order_" + string(manualOrder)}
+	}
 	if latencyApplied {
 		trace.SortReasons = append(trace.SortReasons, "first_content_latency")
 	}
@@ -1370,8 +1398,11 @@ func federatedRoute(ch scheduler.ChannelInfo, requestKind string) scheduler.Chan
 
 // channelScoreEntry 渠道评分输入条目。
 type channelScoreEntry struct {
-	ChannelUID  string
-	ChannelName string // 渠道显示名（来自 upstream.Name）
+	ManualOrderQuality ManualOrderItem
+	ChannelOrder       int
+	KeyOrder           int
+	ChannelUID         string
+	ChannelName        string // 渠道显示名（来自 upstream.Name）
 	// LatencyDegraded 延迟负反馈学习结论（渠道×模型×任务类连续慢），进 ScoringCandidate 软降权。
 	LatencyDegraded   bool
 	ChannelKind       string
@@ -1832,6 +1863,7 @@ func (r *SmartRouter) buildChannelEntryForKey(
 		ChannelKind:   channelKind,
 		Route:         ch.Route,
 		ChannelIndex:  ch.Index,
+		ChannelOrder:  ch.Priority,
 		HealthState:   HealthStateUnknown,
 		OriginTier:    OriginTierUnknown,
 		EstimatedCost: -1,
@@ -2608,7 +2640,7 @@ func classifyTokenBucket(estTokens int) string {
 // collectChannelEntries 收集指定请求的 dry-run 渠道条目。
 // 对不直接支持请求模型的 autoManaged 渠道，可通过 ModelResolver 增加只读预览候选；
 // 该函数不参与真实 scheduler，因而不会改变 shadow 的实际候选集合。
-func (r *SmartRouter) collectChannelEntries(profile *RequestProfile) []channelScoreEntry {
+func (r *SmartRouter) collectChannelEntries(profile *RequestProfile, order ...CostPreferenceMode) []channelScoreEntry {
 	if profile == nil {
 		return nil
 	}
@@ -2656,16 +2688,20 @@ func (r *SmartRouter) collectChannelEntries(profile *RequestProfile) []channelSc
 				continue
 			}
 		}
+		priority := upstream.Priority
+		if priority == 0 && len(order) > 0 && order[0] != "" {
+			priority = i
+		}
 		ch := scheduler.ChannelInfo{
 			Index:    i,
 			Name:     upstream.Name,
-			Priority: upstream.Priority,
+			Priority: priority,
 			Status:   status,
 		}
 		// 五元组展开与真实路径同构（模型 × 全量 key × effort 档）。
 		route := scheduler.ChannelRouteRef{Kind: channelKind, Index: i, ChannelUID: upstream.ChannelUID}
 		entries = r.expandChannelCandidates(ch, &upstream, channelKind, route,
-			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, profile.TaskClass)
+			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, profile.TaskClass, order...)
 	}
 	return entries
 }

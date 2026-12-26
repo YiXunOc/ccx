@@ -154,6 +154,9 @@ async function handleConfigUpdate(updated: SmartRoutingConfig) {
     if (updated.costPreference !== current.costPreference) {
       payload.costPreference = updated.costPreference
     }
+    if ((updated.manualOrderEnabled ?? false) !== (current.manualOrderEnabled ?? false)) {
+      payload.manualOrderEnabled = updated.manualOrderEnabled ?? false
+    }
     if ((updated.scenario ?? 'auto') !== (current.scenario ?? 'auto')) {
       payload.scenario = updated.scenario ?? 'auto'
     }
