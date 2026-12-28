@@ -34,6 +34,13 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 		{"balanced_measured", "balanced", "first-url:beta", true, false, false, true},
 		{"retry", "cost_first", "first-url:beta", true, true, false, false},
 		{"failover", "cost_first", "expensive:gamma", true, true, true, false},
+		{"global_relative_price_retry", "cost_first", "expensive:gamma", true, true, false, false},
+		{"global_relative_price_return", "cost_first", "first-url:beta", true, true, false, false},
+		{"global_relative_price_unpriced", "cost_first", "first-url:beta", true, true, false, false},
+		{"global_relative_price_balanced", "balanced", "expensive:gamma", true, false, false, false},
+		{"global_relative_price_quality", "quality_first", "first-url:beta", true, false, false, false},
+		{"global_relative_price_path1", "cost_first", "first-url:beta", true, false, false, false},
+		{"global_relative_price_path3", "cost_first", "first-url:beta", false, false, false, false},
 		{"legacy", "cost_first", "first-url:beta", false, false, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -43,7 +50,7 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 					w.Header().Set("Content-Type", "text/event-stream")
 					label := name + ":" + strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 					attempts <- label
-					if (test.rejectCheap && name == "cheap") || (test.rejectBoth && name == "first-url") {
+					if (test.rejectCheap && name == "cheap") || (test.rejectBoth && name == "first-url") || ((test.name == "global_relative_price_return" || test.name == "global_relative_price_unpriced") && name == "expensive") {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(502)
 						fmt.Fprint(w, `{"error":{"message":"temporary upstream failure"}}`)
@@ -60,6 +67,22 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 				{Name: "cheap", ChannelUID: "ch_cheap", ServiceType: "responses", Priority: 1, BaseURL: b.URL, BaseURLs: []string{b.URL, a.URL}, APIKeys: []string{"alpha", "beta"}, APIKeyConfigs: []config.APIKeyConfig{{Key: "alpha", BaseURL: a.URL, Weight: 1}, {Key: "beta", BaseURL: b.URL, Weight: 100}}},
 				{Name: "expensive", ChannelUID: "ch_expensive", ServiceType: "responses", Priority: 2, BaseURL: c.URL, APIKeys: []string{"gamma", "delta"}},
 			}}
+			if strings.HasPrefix(test.name, "global_relative_price_") {
+				low, middle, high := 10.0, 12.0, 20.0
+				cfg.ResponsesUpstream[0].APIKeyConfigs[0].RelativePrice = &low
+				cfg.ResponsesUpstream[0].APIKeyConfigs[1].RelativePrice = &high
+				cfg.ResponsesUpstream[1].APIKeyConfigs = []config.APIKeyConfig{{Key: "gamma", RelativePrice: &middle}}
+				if test.name == "global_relative_price_unpriced" {
+					cfg.ResponsesUpstream[0].APIKeyConfigs[1].RelativePrice = nil
+				}
+				if strings.HasSuffix(test.name, "path1") || strings.HasSuffix(test.name, "path3") {
+					tooLow := 0.0
+					cfg.ResponsesUpstream[1].APIKeyConfigs[0].RelativePrice = &tooLow
+				}
+				if strings.HasSuffix(test.name, "path1") {
+					cfg.AutopilotRouting.KillSwitch = true
+				}
+			}
 			if test.measured {
 				cfg.ResponsesUpstream[0].APIKeys = append(cfg.ResponsesUpstream[0].APIKeys, "epsilon")
 				cfg.ResponsesUpstream[0].APIKeyConfigs = append(cfg.ResponsesUpstream[0].APIKeyConfigs, config.APIKeyConfig{Key: "epsilon", BaseURL: a.URL})
@@ -71,6 +94,23 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 				t.Fatal(err)
 			}
 			router := autopilot.NewSmartRouter(nil, nil, nil, cm)
+			if test.name == "global_relative_price_balanced" || test.name == "global_relative_price_quality" {
+				store, err := autopilot.NewModelProfileStore(filepath.Join(t.TempDir(), "prices-models.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+				for _, v := range []struct {
+					uid, url, key string
+					quality       float64
+				}{{"ch_cheap", a.URL, "alpha", .45}, {"ch_cheap", b.URL, "beta", .97}, {"ch_expensive", c.URL, "gamma", .70}} {
+					err = store.Upsert(&autopilot.ModelProfile{ChannelUID: v.uid, ChannelKind: "responses", ModelID: "sample-any-model", MetricsKey: metrics.GenerateMetricsIdentityKey(v.url, v.key, "responses"), ProviderQualityScore: v.quality, ProviderQualitySource: "probe", ProviderQualityConfidence: 1, LastProbeAt: time.Now()})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				router.SetModelProfileStore(store)
+			}
 			if test.measured {
 				store, err := autopilot.NewModelProfileStore(filepath.Join(t.TempDir(), "models.db"))
 				if err != nil {
@@ -109,7 +149,9 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 				t.Fatalf("wanted %s, HTTP %d: %s", test.want, w.Code, w.Body.String())
 			}
 			want := []string{test.want}
-			if test.rejectBoth {
+			if test.name == "global_relative_price_return" || test.name == "global_relative_price_unpriced" {
+				want = append([]string{"cheap:alpha", "expensive:gamma"}, want...)
+			} else if test.rejectBoth {
 				want = append([]string{"cheap:alpha", "first-url:beta"}, want...)
 			} else if test.rejectCheap {
 				want = append([]string{"cheap:alpha"}, want...)

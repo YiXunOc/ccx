@@ -323,6 +323,9 @@ func (r *SmartRouter) expandChannelCandidates(
 				applyResolutionIdentity(&entry, channelUID, executionKind, res, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
 				entry.Route = route
 				entry.KeyOrder = key.Index
+				if ch.CollectGlobalKeys && len(order) > 0 && order[0] != "" {
+					entry.relativePrice = upstream.RelativePriceForKey(key.APIKey)
+				}
 				entry.ManualOrderQuality = orderEvidence[key.Index]
 				entry.ProtocolFidelity = ch.ProtocolFidelity
 				entry.EndpointUID = GenerateEndpointUID(channelUID, latencyBaseURL(upstream, key.APIKey), key.KeyHash)

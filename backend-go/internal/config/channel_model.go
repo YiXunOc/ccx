@@ -49,6 +49,8 @@ type ChannelRouteRefView struct {
 // ChannelKeyView 是渠道下的一个凭证视图。凭证状态（auth/健康/配额）按 key 隔离，
 // 但每个 endpoint binding 引用可跨账号共享的 EndpointCapability。
 type ChannelKeyView struct {
+	ChannelUID             string                   `json:"channelUid,omitempty"` // physical owner on the admin list
+	RelativePrice          *float64                 `json:"relativePrice,omitempty"`
 	KeyUID                 string                   `json:"keyUid,omitempty"`
 	CredentialUID          string                   `json:"credentialUid,omitempty"`
 	KeyMask                string                   `json:"keyMask,omitempty"`

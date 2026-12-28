@@ -1011,8 +1011,10 @@ func applyAccountChannelChanges(cfg *Config, accountUID string, updates []Accoun
 				continue
 			}
 			channel.Name = update.Name
+			previousKeyConfigs := channel.APIKeyConfigs
 			channel.APIKeys = deduplicateStrings(update.APIKeys)
 			channel.APIKeyConfigs = normalizeAPIKeyConfigs(channel.APIKeys, update.APIKeyConfig)
+			preserveChannelKeyPrices(channel, previousKeyConfigs)
 			for j := range channel.APIKeyConfigs {
 				if channel.APIKeyConfigs[j].CredentialUID == "" {
 					channel.APIKeyConfigs[j].CredentialUID = GenerateCredentialUID(accountUID, channel.APIKeyConfigs[j].Key)
@@ -1059,6 +1061,8 @@ func appendAccountChannelAddition(cfg *Config, accountUID string, addition Accou
 		return err
 	}
 	upstream := *addition.Upstream.Clone()
+	// New routes may be seeded from a sibling; they do not own its prices.
+	clearNewChannelKeyPrices(&upstream)
 	if upstream.AccountUID != accountUID || !upstream.AutoManaged {
 		return fmt.Errorf("新增渠道必须属于自动托管账号 %s", accountUID)
 	}

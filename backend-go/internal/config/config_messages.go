@@ -160,6 +160,7 @@ func (cm *ConfigManager) RemoveAPIKey(index int, apiKey string) error {
 	if !found {
 		return fmt.Errorf("API密钥不存在")
 	}
+	clearRelativePriceForKey(&cm.config.Upstream[index], apiKey)
 
 	// 将被移除的 Key 添加到历史列表（用于统计聚合）
 	alreadyInHistory := false

@@ -550,14 +550,33 @@ func (l *ChannelLimiter) Status(now time.Time) LimiterStatus {
 	defer l.mu.Unlock()
 	l.cleanOldTimestampsLocked(now)
 
-	inCooldown := !l.cooldownUntil.IsZero() && now.Before(l.cooldownUntil)
 	l.lastActivity = now
+	return l.statusLocked(now, len(l.timestamps))
+}
+
+// PeekStatus reads limiter pressure without counting activity, touching the
+// sliding window, or reserving any request capacity.
+func (l *ChannelLimiter) PeekStatus(now time.Time) LimiterStatus {
+	if l == nil {
+		return LimiterStatus{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := now.Add(-l.window)
+	first := 0
+	for first < len(l.timestamps) && l.timestamps[first].Before(cutoff) {
+		first++
+	}
+	return l.statusLocked(now, len(l.timestamps)-first)
+}
+
+func (l *ChannelLimiter) statusLocked(now time.Time, windowSize int) LimiterStatus {
 	return LimiterStatus{
-		WindowSize:      len(l.timestamps),
+		WindowSize:      windowSize,
 		MaxRequests:     l.maxRequests,
 		MaxConcurrent:   l.maxConcurrent,
 		ActiveRequests:  l.activeRequests,
-		InCooldown:      inCooldown,
+		InCooldown:      !l.cooldownUntil.IsZero() && now.Before(l.cooldownUntil),
 		CooldownUntil:   l.cooldownUntil,
 		AutoFromHeaders: false, // 由 Manager 层设置
 	}

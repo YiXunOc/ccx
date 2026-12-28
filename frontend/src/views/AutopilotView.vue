@@ -35,6 +35,12 @@
         {{ requestLogCollectionError }}
       </v-alert>
 
+      <AutopilotPriceTable
+        ref="priceTable"
+        class="mt-6"
+        :active="config.killSwitchActive === false && config.manualOrderEnabled === true"
+      />
+
       <!-- 路由诊断（dry-run，不发送真实上游请求） -->
       <AutopilotDiagnosePanel class="mt-6" />
 
@@ -79,6 +85,7 @@ import { ref, onMounted } from 'vue'
 import { useI18n } from '@/i18n'
 import { api } from '@/services/api'
 import AutopilotModePanel from '@/components/AutopilotModePanel.vue'
+import AutopilotPriceTable from '@/components/AutopilotPriceTable.vue'
 import AutopilotDiagnosePanel from '@/components/AutopilotDiagnosePanel.vue'
 import AutopilotTraceStats from '@/components/AutopilotTraceStats.vue'
 import AutopilotTraceTable from '@/components/AutopilotTraceTable.vue'
@@ -94,6 +101,7 @@ import type {
 const { t } = useI18n()
 
 const config = ref<SmartRoutingConfig | null>(null)
+const priceTable = ref<InstanceType<typeof AutopilotPriceTable> | null>(null)
 const traceStats = ref<TraceStatsType | null>(null)
 const traces = ref<TraceSummary[]>([])
 const tracesPartial = ref(false)
@@ -108,8 +116,11 @@ const selectedTraceUid = ref('')
 
 async function fetchAll() {
   loading.value = true
+  const prices = priceTable.value?.refresh()
   try {
-    config.value = await api.getSmartRoutingConfig()
+    const updated = await api.getSmartRoutingConfig()
+    // Replacing identical config would reset the mode panel's independent draft.
+    if (JSON.stringify(config.value) !== JSON.stringify(updated)) config.value = updated
     const [stats, traceResp] = await Promise.allSettled([
       api.getAutopilotTraceStats(),
       api.getAutopilotTraces({ limit: 50 }),
@@ -122,6 +133,7 @@ async function fetchAll() {
   } catch (e) {
     console.error('[Autopilot-View] 加载失败:', e)
   } finally {
+    await prices
     loading.value = false
   }
 }

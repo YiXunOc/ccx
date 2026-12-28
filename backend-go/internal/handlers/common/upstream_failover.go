@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -67,6 +66,8 @@ type HandleSuccessFunc func(c *gin.Context, resp *http.Response, upstreamCopy *c
 type TryUpstreamOption func(*tryUpstreamOptions)
 
 type tryUpstreamOptions struct {
+	globalKeyAttempt     *scheduler.GlobalKeyCandidate
+	globalKeyFallback    bool
 	manualOrder          autopilot.CostPreferenceMode
 	explicitExecutionKey bool
 	channelLogOptions    []ChannelLogOption
@@ -104,6 +105,7 @@ func WithSelectionTrace(selection *scheduler.SelectionResult) TryUpstreamOption 
 			opts.executionEffort = selection.ExecutionEffort
 		}
 		opts.manualOrder = autopilot.CostPreferenceMode(selection.ManualOrderPreference)
+		opts.globalKeyAttempt, opts.globalKeyFallback = selection.GlobalKeyAttempt, selection.GlobalKeyFallback
 		opts.overflowRedirect = opts.overflowRedirect || selection.OverflowRedirect
 	}
 }
@@ -540,6 +542,14 @@ func TryUpstreamWithAllKeys(
 	executionKind := scheduler.ChannelKind(executionRoute.Kind)
 	executionIndex := executionRoute.Index
 	executionAPIType := ChannelAPIType(executionKind)
+	if tryOpts.globalKeyAttempt != nil || tryOpts.globalKeyFallback {
+		loc, _, ok := cfgManager.FindUpstreamByUID(executionRoute.ChannelUID)
+		live := cfgManager.GetUpstreamByUID(executionAPIType, executionRoute.ChannelUID)
+		if !ok || live == nil || loc.Index != executionIndex || string(loc.Kind) != executionRoute.Kind || (live.Status != "" && live.Status != "active") {
+			return false, "", 0, nil, nil, fmt.Errorf("global Key route changed before dispatch")
+		}
+		upstream = config.RuntimeUpstreamForAutoManagedProvider(live)
+	}
 	if routedMetrics := channelScheduler.GetMetricsManagerForRoute(executionRoute); routedMetrics != nil {
 		metricsManager = routedMetrics
 	}
@@ -641,15 +651,8 @@ func TryUpstreamWithAllKeys(
 	// 对 urlResults 应用 policy 过滤/排序（设计 §4.6.2a）。
 	// nil policy / hook 未设置 / panic 时均 fail-open，不影响现有逻辑。
 	endpointPolicy := tryOpts.endpointPolicy
-	if endpointPolicy == nil && endpointPolicyProviderHook != nil {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("[Autopilot-EndpointPolicy] endpointPolicyProviderHook panic: %v", r)
-				}
-			}()
-			endpointPolicy = endpointPolicyProviderHook(c, redirectedModel, upstream)
-		}()
+	if endpointPolicy == nil {
+		endpointPolicy = newAttemptEndpointPolicy(c, redirectedModel, upstream)
 	}
 	if manualTarget != "" && endpointPolicy != nil {
 		// Lock the model while retaining endpoint admission and ordering.
@@ -688,12 +691,50 @@ func TryUpstreamWithAllKeys(
 	}
 
 	slots := make([]orderedUpstreamAttempt, 0, len(urlResults))
-	if order != "" {
+	if order != "" || tryOpts.globalKeyAttempt != nil || tryOpts.globalKeyFallback {
 		slots = planManualOrderAttempts(c, urlResults, upstream, redirectedModel, executionAPIType, executionKind, executionIndex, order, endpointPolicy, cfgManager, channelScheduler, metricsManager, metricsServiceType, modelCircuit)
 	} else {
 		for _, u := range urlResults {
 			slots = append(slots, orderedUpstreamAttempt{url: u})
 		}
+	}
+	if a := tryOpts.globalKeyAttempt; a != nil {
+		if routingCfg.KillSwitch || !preserveOrder || redirectedModel != a.Model {
+			return false, "", 0, nil, nil, fmt.Errorf("global Key attempt is no longer admitted")
+		}
+		filtered := slots[:0]
+		for _, slot := range slots {
+			if slot.key == pinnedAPIKey && slot.url.URL == a.URL && upstream.RelativePriceForKey(slot.key) != nil && autopilot.KeyHashFromAPIKey(slot.key) == a.KeyHash {
+				filtered = append(filtered, slot)
+				break
+			}
+		}
+		slots = filtered
+	} else if tryOpts.globalKeyFallback {
+		filtered := slots[:0]
+		state, _ := c.Get(globalKeyStateContext)
+		for _, slot := range slots {
+			if upstream.RelativePriceForKey(slot.key) != nil {
+				continue
+			}
+			if gs, ok := state.(*scheduler.GlobalKeyState); ok {
+				if gs.WasPriced(executionRoute.Key(), autopilot.KeyHashFromAPIKey(slot.key)) {
+					continue
+				}
+				skip := false
+				for _, kc := range upstream.APIKeyConfigs {
+					if kc.Key == slot.key && gs.GroupFailed(executionRoute.Key(), kc.QuotaGroup) {
+						skip = true
+						break
+					}
+				}
+				if skip {
+					continue
+				}
+			}
+			filtered = append(filtered, slot)
+		}
+		slots = filtered
 	}
 	failedAtURL := make(map[string]map[string]bool)
 	emptyRetriedAtURL := make(map[string]map[string]bool)
@@ -772,22 +813,10 @@ func TryUpstreamWithAllKeys(
 			if shouldNormalizeMetadataUserID(kind, upstream) {
 				attemptBody = NormalizeMetadataUserID(attemptBody)
 			}
-			// 发往上游前按实际模型能力 clamp 最大输出 token：
-			// 客户端/上游 subagent 可能发送超过模型上限的 max_tokens（如 Claude Code 默认 64000），
-			// 而部分平台（火山方舟 kimi 系列硬限 32768）会直接 400。此处静默下调到模型上限，
-			// 使请求成功而非被调度过滤为"无可用渠道"。
-			if cap := config.ResolveUpstreamCapability(capabilityRequestModel, upstream, cfgManager.UpstreamModelCapabilitiesSnapshot()); cap.Capability.MaxOutputTokens > 0 {
-				if clamped, changed := clampMaxTokensInBody(attemptBody, kind, cap.Capability.MaxOutputTokens); changed {
-					attemptBody = clamped
-					RequestLogf(c, "[%s-Clamp] max_tokens 超过模型 %q 上限 %d，已下调", apiType, cap.ActualModel, cap.Capability.MaxOutputTokens)
-				}
-			}
-			if target := upstream.ManualModel(originalModel); target != "" {
-				var rewriteErr error
-				attemptBody, rewriteErr = prepareManualAttemptBody(attemptBody, target)
-				if rewriteErr != nil {
-					return false, "", 0, nil, nil, fmt.Errorf("manual mapping request body rewrite failed: %w", rewriteErr)
-				}
+			var preprocessErr error
+			attemptBody, preprocessErr = prepareAttemptModelBody(c, attemptBody, kind, apiType, upstream, originalModel, capabilityRequestModel, cfgManager)
+			if preprocessErr != nil {
+				return false, "", 0, nil, nil, preprocessErr
 			}
 			RestoreRequestBody(c, attemptBody)
 			c.Set("requestBodyBytes", attemptBody)
@@ -904,29 +933,7 @@ func TryUpstreamWithAllKeys(
 				keyHash := autopilot.KeyHashFromAPIKey(apiKey)
 				euid := autopilot.GenerateEndpointUID(upstream.ChannelUID, currentBaseURL, keyHash)
 
-				// 优先使用新 API（原子 model+effort），回退到旧 API（仅 model）。
-				// lookup 同时带出解析链路的未命中原因（no_capable_model / no_model_profiles /
-				// exact_model_required / no_profile 等），供 fail-open 透传时落可观测性字段，
-				// 避免"为什么没映射"完全静默。
-				var target *autopilot.ResolvedRouteTarget
-				mappingFailReason := ""
-				if endpointPolicy.ResolvedTargetForBinding != nil {
-					target, mappingFailReason = endpointPolicy.ResolvedTargetForBinding(upstream.ChannelUID, currentBaseURL, apiKey)
-				}
-				if target == nil && endpointPolicy.ResolvedTargetByEndpointUID != nil {
-					if t, reason := endpointPolicy.ResolvedTargetByEndpointUID(euid); t != nil {
-						target = t
-						mappingFailReason = ""
-					} else if mappingFailReason == "" {
-						mappingFailReason = reason
-					}
-				}
-				if target == nil && endpointPolicy.ResolvedModelByEndpointUID != nil {
-					if mm := endpointPolicy.ResolvedModelByEndpointUID(euid); mm != "" {
-						target = &autopilot.ResolvedRouteTarget{Model: mm}
-						mappingFailReason = ""
-					}
-				}
+				target, mappingFailReason := resolveAttemptEndpointTarget(endpointPolicy, upstream.ChannelUID, currentBaseURL, apiKey, euid)
 				if target != nil && target.Model != "" && target.Model != redirectedModel {
 					lastError = fmt.Errorf("%w: endpoint model %q differs from allowed model %q", ErrRequestModelMismatch, target.Model, redirectedModel)
 					failedKeys[apiKey] = true
@@ -937,25 +944,16 @@ func TryUpstreamWithAllKeys(
 					// override 目标可能来自 policy 构建期预解析缓存，未经过本次请求
 					// 的模型过滤；只有同一路由×模型明确工具调用负向实测时才拒绝。
 					// 未进入正向白名单仅代表未知，不能据此否定其工具能力。
-					if BodyHasTools(requestBody) {
-						if wlCache := config.SharedChannelCompatCache(); wlCache != nil {
-							routeIdentity := config.ToolRouteIdentity(upstream, string(executionKind))
-							if state, ok := wlCache.Trait(routeIdentity, keyHash, target.Model, config.TraitNoToolCallSupport); ok && state.Enabled {
-								RequestLogf(c, "[%s-AutoModel] override %s -> %s 有工具调用不支持实测记录，放弃 override 按原始模型透传（渠道 %s）",
-									apiType, model, target.Model, upstream.Name)
-								target = nil
-								c.Set("mappingFailReason", "tool_call_unsupported")
-							}
-						}
+					if attemptTargetRejectsTools(requestBody, upstream, executionKind, keyHash, target.Model) {
+						RequestLogf(c, "[%s-AutoModel] override %s -> %s 有工具调用不支持实测记录，放弃 override 按原始模型透传（渠道 %s）", apiType, model, target.Model, upstream.Name)
+						target = nil
+						c.Set("mappingFailReason", "tool_call_unsupported")
 					}
 					// 五元组调度 pin：binding 解析未决档（passthrough）时用调度选中档填充。
 					// 拷贝填充，勿改 policy 缓存中的共享 target；模型以 per-key 解析为准
 					//（与调度同源 resolver，冲突时信任执行近实时结论）。
-					if target != nil && target.Effort == "" && tryOpts.executionEffort != "" {
-						pinnedTarget := *target
-						pinnedTarget.Effort = autopilot.EffortLevel(tryOpts.executionEffort)
-						pinnedTarget.EffortDecided = true
-						target = &pinnedTarget
+					if target != nil {
+						target = resolveAttemptEffort(target, redirectedModel, tryOpts.executionEffort)
 					}
 					// 此处请求体仍是入口协议形态，只改写 model。effort 必须等 buildRequest
 					// 完成协议转换后再按物理上游协议写入，否则 Responses→Chat/Gemini
@@ -996,9 +994,7 @@ func TryUpstreamWithAllKeys(
 				}
 			}
 
-			if resolvedAttemptTarget == nil && tryOpts.executionEffort != "" {
-				resolvedAttemptTarget = &autopilot.ResolvedRouteTarget{Model: redirectedModel, Effort: autopilot.EffortLevel(tryOpts.executionEffort), EffortDecided: true}
-			}
+			resolvedAttemptTarget = resolveAttemptEffort(resolvedAttemptTarget, redirectedModel, tryOpts.executionEffort)
 			// 工具能力负面实测必须与本次真正发送的 key、协议、模型完全匹配。
 			// 已配置目标不可用时跳过当前 Key，保持本次模型约束。
 			if BodyHasTools(attemptBody) {
@@ -1071,89 +1067,13 @@ func TryUpstreamWithAllKeys(
 				c.Set("requestBodyBytes", attemptBody)
 			}
 
-			// 已知厂商参数约束（主动侧）：无需先失败一次，按 model-registry 里的文档约束直接规避。
-			// 例如 Kimi K3/K2.7-code/K2.6 的 temperature/top_p/n 等为固定值，传入即 400。
-			// 约束数据随 model-registry 走 presetstore 刷新链路，运营者更新 JSON 即可生效，
-			// 不需要重新编译发版。
-			if paramCap := config.ResolveUpstreamCapability(attemptModel, upstream, cfgManager.UpstreamModelCapabilitiesSnapshot()); paramCap.Capability.ParamConstraints != nil {
-				if stripped, applied := ApplyKnownParamConstraints(attemptBody, paramCap.Capability.ParamConstraints); len(applied) > 0 {
-					attemptBody = stripped
-					RestoreRequestBody(c, attemptBody)
-					c.Set("requestBodyBytes", attemptBody)
-					RequestLogf(c, "[%s-ParamConstraint] 模型 %s 应用已知参数约束: %s",
-						apiType, attemptModel, strings.Join(applied, ","))
-				}
-			}
-
-			// 输出上限自学习（主动侧）：命中记忆时把最大输出 token 字段下调到该 渠道-Key-模型
-			// 组合的实测上限。注册表登记的是模型公开上限（如 Kimi K2.6 官方 262144），同一模型
-			// 在个别部署上更低（火山方舟 coding 端点 32768），只能由真实请求被拒后学到。
-			// 实测值只收紧不放宽：高于注册表上限时 clamp 不会改动任何字段。
-			if upstream.ChannelUID != "" {
-				keyHash := autopilot.KeyHashFromAPIKey(apiKey)
-				if state, ok := channelCompatCache.OutputLimit(upstream.ChannelUID, keyHash, attemptModel); ok && state.MaxOutputTokens > 0 {
-					if clamped, changed := clampMaxTokensInBody(attemptBody, kind, state.MaxOutputTokens); changed {
-						attemptBody = clamped
-						RestoreRequestBody(c, attemptBody)
-						c.Set("requestBodyBytes", attemptBody)
-						RequestLogf(c, "[%s-OutputLimit] 渠道 %s 模型 %s 按实测上限 %d 下调最大输出 token（来源 %s）",
-							apiType, upstream.Name, attemptModel, state.MaxOutputTokens, state.Source)
-					}
-				}
-			}
+			attemptBody = applyAttemptParamLimits(c, attemptBody, kind, apiType, upstream, apiKey, attemptModel, cfgManager)
 
 			// 内容启发式兼容项（无上游报错信号）：首次遇到该组合时异步探测一次并记忆，
 			// 不阻塞当前请求，结论对后续请求生效。替代原先要用户手工点诊断按钮的做法。
 			maybeTriggerCompatProbe(upstream, apiKey, currentBaseURL, attemptModel)
 
-			// 渠道兼容性自学习（主动侧）：命中记忆时把学习结论注入本次请求所用的上游副本
-			// （LearnedCompatTraits，仅当次请求生效，不落盘）。实际改写由各 provider 在
-			// 构造上游请求时执行（那里才知道协议形态），此处只传递结论。
-			//
-			// 注意 TraitStripCodexClientTools 不在此处注入：它没有独立的运行时字段，
-			// CodexToolCompat 是保留给用户手工控制的既有开关（无可靠错误信号，见
-			// compat_signal.go 说明），自学习信号不应该复用/覆盖这个手工语义的字段。
-			if upstream.ChannelUID != "" {
-				keyHash := autopilot.KeyHashFromAPIKey(apiKey)
-				learnedTraits := []config.CompatTrait{
-					config.TraitDowngradeDeveloperRole,
-					config.TraitStripImageGenTool,
-					config.TraitPassbackThinkingBlocks,
-					config.TraitPassbackReasoningContent,
-					config.TraitStripEmptyTextBlocks,
-					config.TraitNormalizeNonstandardChatRoles,
-					config.TraitCodexNativeToolPassthrough,
-					config.TraitUnsupportedBetaHeader,
-				}
-				for _, trait := range learnedTraits {
-					if state, ok := channelCompatCache.Trait(upstream.ChannelUID, keyHash, attemptModel, trait); ok {
-						upstreamCopy.SetLearnedCompatTrait(trait, state.Enabled)
-						channelCompatCache.MarkApplied(upstream.ChannelUID, keyHash, attemptModel, trait)
-						// TraitUnsupportedBetaHeader 附带被拒 token 名列表，provider 按 token 粒度剥离
-						if trait == config.TraitUnsupportedBetaHeader && state.Enabled {
-							if tokens := config.ExtractRejectedBetaTokens(state.Evidence); len(tokens) > 0 {
-								upstreamCopy.SetLearnedRejectedBetaTokens(tokens)
-							}
-						}
-					}
-				}
-			}
-
-			// 弃用参数自适应（主动侧）：命中记忆时在发送前剥离上游已拒绝的参数。
-			// 记忆键为 channelUID:keyHash:实际请求模型，不影响同渠道的其他模型/Key。
-			if upstream.ChannelUID != "" {
-				keyHash := autopilot.KeyHashFromAPIKey(apiKey)
-				if params := deprecatedParamCache.Params(upstream.ChannelUID, keyHash, attemptModel); len(params) > 0 {
-					if stripped, modified := StripDeprecatedParams(attemptBody, params); modified {
-						attemptBody = stripped
-						RestoreRequestBody(c, attemptBody)
-						c.Set("requestBodyBytes", attemptBody)
-						deprecatedParamCache.MarkStripped(upstream.ChannelUID, keyHash, attemptModel)
-						RequestLogf(c, "[%s-DeprecatedParam] 渠道 %s 模型 %s 预剥离已知弃用参数: %s",
-							apiType, upstream.Name, attemptModel, strings.Join(params, ","))
-					}
-				}
-			}
+			attemptBody = applyAttemptLearnedCompatibility(c, attemptBody, apiType, upstreamCopy, apiKey, attemptModel)
 
 			// 主动限速：在构建/发送请求前获取许可（渠道级 + Key/Quota scope）
 			if rateLimitMgr := channelScheduler.GetRateLimitManager(); rateLimitMgr != nil {
@@ -1254,6 +1174,12 @@ func TryUpstreamWithAllKeys(
 			}
 			if actualAttemptModel == "" {
 				actualAttemptModel = redirectedModel
+			}
+			if a := tryOpts.globalKeyAttempt; a != nil && actualAttemptModel != a.Model {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				return false, "", 0, nil, nil, ErrRequestModelMismatch
 			}
 			c.Set(autopilotActualModelKey, actualAttemptModel)
 			c.Set(autopilotActualEffortKey, actualReasoningEffort)
@@ -1532,6 +1458,12 @@ func TryUpstreamWithAllKeys(
 			}
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			diagnosticAttempt := startFailedAttempt(c, captureCtx)
+			var cacheDigest [32]byte
+			var cacheBodyKnown bool
+			if tryOpts.globalKeyAttempt != nil && kind == scheduler.ChannelKindResponses && executionKind == kind && upstream.ServiceType == "responses" && !isStream && !UpstreamStreamBridgeRequested(c) {
+				c.Set(globalKeyReportedCacheContext, false)
+				cacheDigest, cacheBodyKnown = captureGlobalCacheBody(req)
+			}
 			resp, err := SendRequestWithLifecycleTrace(req, requestUpstream, envCfg, isStream, apiType, lifecycleTrace)
 			if err != nil {
 				lastError = err
@@ -2015,6 +1947,9 @@ func TryUpstreamWithAllKeys(
 						deprioritizeCandidates[apiKey] = true
 						if selection.QuotaGroup != "" {
 							failedQuotaGroups[selection.QuotaGroup] = true
+							if tryOpts.globalKeyAttempt != nil {
+								c.Set(globalKeyFailedGroupContext, selection.QuotaGroup)
+							}
 						}
 					}
 					// 中转网关本地审核：过滤在网关侧前置执行且与 Key 无关，同渠道换 Key
@@ -2118,6 +2053,9 @@ func TryUpstreamWithAllKeys(
 				c.Writer = ObserveDownstreamSSEWriter(c.Writer, payloadObserver)
 			}
 			usage, err = handleSuccess(c, resp, upstreamCopy, apiKey, attemptBody)
+			if cacheBodyKnown && err == nil && c.GetBool(globalKeyReportedCacheContext) && resp.Request != nil && resp.Request.Response == nil && resp.Request.Method == req.Method && resp.Request.URL.String() == req.URL.String() && !IsEventStreamResponse(resp, nil) {
+				c.Set(globalKeyReportedCacheContext, globalCacheProof{digest: cacheDigest, until: time.Now().Add(time.Minute)})
+			}
 			if trial != nil {
 				trial.firstContentPending = !GetStreamTimeoutObserver(c).HasFirstContent()
 				err = classifySoftTrialCancellation(c.Request.Context(), err)
@@ -2247,7 +2185,9 @@ func TryUpstreamWithAllKeys(
 					// 空响应（流式 / 非流式）或无效响应体（如 HTML）或流式首字超时/断流：Header 未发送，可安全 failover
 					retryKey := currentBaseURL + "|" + apiKey
 					elapsed := time.Since(attemptStartedAt)
-					if shouldRetryShortEmptyResponse(kind, err) && !shortEmptyRetried[retryKey] && elapsed <= shortEmptyResponseRetryWindow && !c.Writer.Written() {
+					// A priced attempt must return ordinary upstream failures to the
+					// global selector. Keep legacy and unpriced retries unchanged.
+					if tryOpts.globalKeyAttempt == nil && shouldRetryShortEmptyResponse(kind, err) && !shortEmptyRetried[retryKey] && elapsed <= shortEmptyResponseRetryWindow && !c.Writer.Written() {
 						shortEmptyRetried[retryKey] = true
 						retrySelection = selection
 						retryAPIKey = apiKey
@@ -2270,6 +2210,10 @@ func TryUpstreamWithAllKeys(
 					}
 					// 记录渠道日志
 					CompleteLog(channelLogStore, metricsKey, logRequestID, http.StatusOK, false, err.Error(), isRetryAttempt)
+					if tryOpts.globalKeyAttempt != nil && c.Writer.Written() {
+						MarkFailedRequestTerminal(c, diagnosticKind, nil)
+						return true, "", 0, nil, usage, err
+					}
 					RequestLogf(c, "[%s-InvalidResponse] 上游返回无效响应 (Key: %s): %v，尝试下一个密钥", apiType, utils.MaskAPIKey(apiKey), err)
 					continue
 				} else if blErr, ok := err.(*ErrBlacklistKey); ok {

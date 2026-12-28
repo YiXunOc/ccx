@@ -1297,6 +1297,10 @@ func (r *SmartRouter) executeFilter(
 		}
 	}
 
+	if manualOrder != "" && mode == RoutingModeAuto && matchedIntent == nil && !fallbackUsed {
+		r.attachGlobalKeys(profile, manualOrder, result, scoredEntries, upstreamFor)
+	}
+
 	// 记录 trace 信息（v3：五元组展开后行数可膨胀，落盘前按渠道/全局上限截断）
 	trace.Candidates, trace.CandidatesTruncated = truncateTraceCandidates(candidates)
 	trace.CandidatesTotal = len(candidates)
@@ -1398,6 +1402,7 @@ func federatedRoute(ch scheduler.ChannelInfo, requestKind string) scheduler.Chan
 
 // channelScoreEntry 渠道评分输入条目。
 type channelScoreEntry struct {
+	relativePrice      *float64
 	ManualOrderQuality ManualOrderItem
 	ChannelOrder       int
 	KeyOrder           int

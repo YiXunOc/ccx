@@ -187,6 +187,7 @@ func (cm *ConfigManager) createPhysicalChannelForLogicalLocked(in CreateLogicalC
 		LogicalName:       in.Name,
 		Status:            defaultChannelStatus(p.Status, p.Enabled),
 	}
+	clearNewChannelKeyPrices(&up)
 	if up.Priority == 0 {
 		up.Priority = 1
 	}
@@ -707,11 +708,15 @@ func (cm *ConfigManager) updatePhysicalChannelForLogicalLocked(kind, channelUID 
 		up.BaseURL = logical.BaseURLs[0]
 	}
 
+	previousKeyConfigs := up.APIKeyConfigs
 	if len(p.APIKeys) > 0 {
 		up.APIKeys = append([]string(nil), p.APIKeys...)
 	}
 	if len(p.APIKeyConfigs) > 0 {
 		up.APIKeyConfigs = append([]APIKeyConfig(nil), p.APIKeyConfigs...)
+	}
+	if len(p.APIKeys) > 0 || len(p.APIKeyConfigs) > 0 {
+		preserveChannelKeyPrices(up, previousKeyConfigs)
 	}
 	if len(p.BaseURLs) > 0 {
 		up.BaseURLs = append([]string(nil), p.BaseURLs...)

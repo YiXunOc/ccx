@@ -142,8 +142,22 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 	if len(requestBody) > 0 {
 		hasImageContent = HasImageContent(c, requestBody)
 	}
-	EnsureAutopilotRequestProfile(c, kind, model, "", userID, requestBody)
+	profile := EnsureAutopilotRequestProfile(c, kind, model, "", userID, requestBody)
 	routing := channelScheduler.GetConfigManager().GetAutopilotRouting()
+	var globalKeys *scheduler.GlobalKeyState
+	if autopilot.ManualOrderPreference(routing, &profile) != "" && autopilot.GlobalKeyRequestAllowed(kind, profile.Operation, requestBody) {
+		affinity, proof := lookupGlobalKeyAffinity(c, channelScheduler, userID, profile)
+		globalKeys = &scheduler.GlobalKeyState{Affinity: affinity}
+		if proof != nil && kind == scheduler.ChannelKindResponses && !isStream && len(requestBody) <= maxGlobalCacheBody {
+			globalKeys.MatchCacheAffinity = func(candidate scheduler.GlobalKeyCandidate, upstream *config.UpstreamConfig) bool {
+				if !proof.until.After(time.Now()) {
+					return false
+				}
+				digest, ok := previewGlobalCacheBody(c, requestBody, model, channelScheduler.GetConfigManager(), upstream, candidate)
+				return ok && digest == proof.digest
+			}
+		}
+	}
 	recheck := routing.EffectiveLatencyRecheck()
 	trialAllowed := isStream && (routing.LatencyRecheck != nil || kind == scheduler.ChannelKindResponses) && recheck.Enabled && allowSoftTrial(c, requestBody, correlation, recheck.SamplePercent)
 
@@ -196,6 +210,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		selectionOpts := scheduler.SelectionOptions{
 			UserID:             userID,
 			FailedRoutes:       failedRoutes,
+			GlobalKeys:         globalKeys,
 			Kind:               kind,
 			Model:              model,
 			RoutePrefix:        c.Param("routePrefix"),
@@ -274,7 +289,15 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}
 		}
 		var result MultiChannelAttemptResult
-		if target := selection.LatencyRecheck; target != nil && selection.Reason == scheduler.LatencyRecheckReason {
+		if selection.GlobalKeyAttempt != nil || selection.GlobalKeyFallback {
+			c.Set(globalKeyStateContext, globalKeys)
+			c.Set(globalKeyFailedGroupContext, "")
+			c.Set(globalKeyReportedCacheContext, false)
+			result = trySelectedChannel(c, selection)
+			if result.SuccessKey != "" && result.LastError == nil && result.Handled && selection.GlobalKeyAttempt != nil {
+				rememberGlobalKeyAffinity(c, channelScheduler, userID, profile, *selection.GlobalKeyAttempt)
+			}
+		} else if target := selection.LatencyRecheck; target != nil && selection.Reason == scheduler.LatencyRecheckReason {
 			var reservedAt time.Time
 			trial := &softTrialAttempt{target: target, budget: softTrialBudget, reserve: func() bool {
 				reservedAt = time.Now()
@@ -312,6 +335,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			})
 		}
 		attemptDuration := time.Since(attemptStartedAt)
+		if (selection.GlobalKeyAttempt != nil || selection.GlobalKeyFallback) && c.Writer.Written() {
+			result.Handled = true
+		}
 		if result.Handled {
 			notifyRoutingOutcome(selection, buildRoutingOutcome(
 				c, selection, result, true, channelAttempt > 0,
@@ -327,7 +353,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			// 只有真正成功的普通请求才设置 Trace 亲和并追踪对话；title 请求没有用户消息，不污染卡片状态。
 			if result.SuccessKey != "" && (lastUserMsgStr != "" || userMsgCountInt > 0) {
 				// 含图请求成功不写普通 Trace 亲和，避免一次视觉请求覆盖文本亲和
-				if selection.Reason != scheduler.LatencyRecheckReason && (kind == scheduler.ChannelKindImages || !HasImageContentCached(c)) {
+				if selection.GlobalKeyAttempt == nil && !selection.GlobalKeyFallback && selection.Reason != scheduler.LatencyRecheckReason && (kind == scheduler.ChannelKindImages || !HasImageContentCached(c)) {
 					// subagent 使用隔离的亲和 key，避免覆盖主对话亲和
 					affinityUserID := userID
 					if agentRole == "subagent" {
@@ -359,7 +385,9 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		// selection once and let the sender skip that tuple while checking the
 		// remaining endpoint/key bindings. No ordinary attempt slot is consumed here.
 		retryOtherKeys := selection.Reason == scheduler.LatencyRecheckReason && selection.LatencyRecheck != nil && result.Attempted
-		if retryOtherKeys {
+		if selection.GlobalKeyAttempt != nil {
+			globalKeys.Record(*selection.GlobalKeyAttempt, result.Attempted, c.GetString(globalKeyFailedGroupContext))
+		} else if retryOtherKeys {
 			c.Set(skippedTrialKey, selection.LatencyRecheck)
 		} else {
 			failedRoutes[selection.Route.Key()] = true
@@ -383,7 +411,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			}
 		}
 
-		if result.Attempted && upstream != nil && !retryOtherKeys {
+		if result.Attempted && upstream != nil && !retryOtherKeys && selection.GlobalKeyAttempt == nil {
 			RequestLogf(c, "[%s-Failover] 警告: 渠道 [%d] %s 所有密钥都失败，尝试下一个渠道", apiType, channelIndex, upstream.Name)
 		}
 		pendingOutcome = &pendingRoutingAttempt{
@@ -393,7 +421,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			duration:        attemptDuration,
 			channelFallback: channelAttempt > 0,
 		}
-		if !retryOtherKeys {
+		if !retryOtherKeys && selection.GlobalKeyAttempt == nil {
 			channelAttempt++
 		}
 	}

@@ -38,7 +38,9 @@ type LatencyRecheckCandidate struct {
 
 // SelectionResult 渠道选择结果
 type SelectionResult struct {
-	ManualOrderPreference string `json:"-"`
+	GlobalKeyAttempt      *GlobalKeyCandidate `json:"-"`
+	GlobalKeyFallback     bool                `json:"-"`
+	ManualOrderPreference string              `json:"-"`
 	Upstream              *config.UpstreamConfig
 	Route                 ChannelRouteRef
 	ChannelIndex          int
@@ -107,6 +109,7 @@ func LatencyTrialSampled(ctx context.Context) bool {
 
 // SelectionOptions 描述一次渠道选择所需的上下文。
 type SelectionOptions struct {
+	GlobalKeys         *GlobalKeyState
 	UserID             string
 	FailedChannels     map[int]bool // legacy: indexes within Kind
 	FailedRoutes       map[routingref.Key]bool

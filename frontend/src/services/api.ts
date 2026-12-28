@@ -20,6 +20,7 @@ import type {
   ChannelDiscoveryFastRequest,
   ChannelDiscoveryFastResponse,
   ChannelKeyMetricsHistoryResponse,
+  ChannelKeyRelativePriceUpdate,
   ChannelLogsResponse,
   ChannelMetrics,
   ChannelModelsRequest,
@@ -27,6 +28,7 @@ import type {
   ChannelSequenceEntry,
   ChannelsResponse,
   ChannelStatus,
+  ChannelView,
   CockpitOverviewResponse,
   RecommendationsResponse,
   CopilotDeviceCodeResponse,
@@ -256,8 +258,15 @@ export class ApiService {
   // ============== 统一渠道 API（Channel Data Model v2 / ChannelUID 寻址）==============
 
   /** 获取统一渠道视图（渠道→key→endpoint→模型 + 共享能力） */
-  async getChannelsV2(): Promise<{ schemaVersion: number; channels: Record<string, unknown>[]; capabilities: Record<string, unknown>[] }> {
+  async getChannelsV2(): Promise<{ schemaVersion: number; channels: ChannelView[]; capabilities: Record<string, unknown>[] }> {
     return this.request('/channels')
+  }
+
+  async updateChannelKeyRelativePrices(items: ChannelKeyRelativePriceUpdate[]): Promise<{ updated: number }> {
+    return this.request('/channel-key-relative-prices', {
+      method: 'PUT',
+      body: JSON.stringify({ items }),
+    })
   }
 
   /** 获取单个渠道视图 */

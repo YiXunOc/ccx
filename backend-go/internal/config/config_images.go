@@ -171,6 +171,7 @@ func (cm *ConfigManager) RemoveImagesAPIKey(index int, apiKey string) error {
 	if !found {
 		return fmt.Errorf("API密钥不存在")
 	}
+	clearRelativePriceForKey(&cm.config.ImagesUpstream[index], apiKey)
 
 	alreadyInHistory := false
 	for _, hk := range cm.config.ImagesUpstream[index].HistoricalAPIKeys {

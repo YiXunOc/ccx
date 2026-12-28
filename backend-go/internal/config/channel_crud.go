@@ -174,6 +174,7 @@ func (cm *ConfigManager) addUpstreamCommonLocked(k ChannelKindConfig, upstream U
 
 	upstream.APIKeys = deduplicateStrings(upstream.APIKeys)
 	upstream.APIKeyConfigs = normalizeAPIKeyConfigs(upstream.APIKeys, upstream.APIKeyConfigs)
+	clearNewChannelKeyPrices(&upstream)
 	upstream.BaseURL = utils.CanonicalBaseURL(upstream.BaseURL, upstream.ServiceType)
 	upstream.BaseURLs = deduplicateBaseURLs(upstream.BaseURLs, upstream.ServiceType)
 	applyDefaultBaseURL(&upstream)
@@ -746,6 +747,7 @@ func (cm *ConfigManager) removeChannelKeyCommonLocked(k ChannelKindConfig, index
 	if !found {
 		return fmt.Errorf("API密钥不存在")
 	}
+	clearRelativePriceForKey(upstream, apiKey)
 
 	alreadyInHistory := false
 	for _, hk := range upstream.HistoricalAPIKeys {

@@ -1748,6 +1748,34 @@ export interface ScenarioPresetView {
 
 export type RoutingScenario = 'auto' | 'daily_dev' | 'hard_problem' | 'background' | 'batch_cheap'
 
+/** Safe /channels list projection. Each key is owned by a physical protocol route. */
+export interface ChannelView {
+  channelUid: string
+  name?: string
+  status?: string
+  keys?: {
+    channelUid?: string
+    keyHash?: string
+    keyMask?: string
+    enabled: boolean
+    relativePrice?: number
+  }[]
+  protocols?: {
+    channelUid?: string
+    kind: string
+    index: number
+    status?: string
+    priority?: number
+  }[]
+}
+
+export interface ChannelKeyRelativePriceUpdate {
+  channelUid: string
+  keyHash: string
+  relativePrice: number | null
+  previousRelativePrice: number | null
+}
+
 export interface SmartRoutingConfig {
   requestLogCollectionEnabled?: boolean
   requestLogCollectionActive?: boolean

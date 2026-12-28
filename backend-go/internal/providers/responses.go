@@ -41,6 +41,20 @@ type responsesStreamToolState struct {
 	closed  bool
 }
 
+// PreviewNativeResponsesBody uses the same native payload conversion without
+// session access, credential resolution or creating an outbound HTTP request.
+func (p *ResponsesProvider) PreviewNativeResponsesBody(body []byte, upstream *config.UpstreamConfig) ([]byte, error) {
+	if upstream.ServiceType != "responses" {
+		return nil, fmt.Errorf("cache preview requires native Responses")
+	}
+	// Tool normalization writes response-remapping metadata; keep it private to the preview.
+	payload, _, err := p.buildProviderRequestBody(&gin.Context{}, "/v1/responses", body, upstream)
+	if err != nil {
+		return nil, err
+	}
+	return utils.MarshalJSONNoEscape(payload)
+}
+
 // ConvertToProviderRequest 将请求转换为上游格式
 func (p *ResponsesProvider) ConvertToProviderRequest(
 	c *gin.Context,

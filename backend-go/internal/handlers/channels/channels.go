@@ -28,6 +28,7 @@ func RegisterRoutes(apiGroup *gin.RouterGroup, cfgManager *config.ConfigManager,
 	apiGroup.GET("/channels/:uid", h.Get)
 	apiGroup.POST("/channels", h.Create)
 	apiGroup.PUT("/channels/:uid", h.Update)
+	apiGroup.PUT("/channel-key-relative-prices", h.UpdateKeyRelativePrices)
 	apiGroup.DELETE("/channels/:uid", h.Delete)
 	apiGroup.POST("/channels/:uid/keys", h.AddKey)
 	apiGroup.DELETE("/channels/:uid/keys/:keyHash", h.RemoveKey)
@@ -42,7 +43,7 @@ type ListResponse struct {
 
 // List 返回全部渠道视图与共享能力。
 func (h *Handler) List(c *gin.Context) {
-	views, caps := h.cm.GetChannelViews()
+	views, caps := h.cm.GetChannelViewsWithPhysicalKeys()
 	c.JSON(http.StatusOK, ListResponse{
 		SchemaVersion: config.ChannelSchemaVersion,
 		Channels:      views,

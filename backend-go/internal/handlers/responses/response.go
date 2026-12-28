@@ -15,6 +15,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/types"
 	"github.com/BenedictKing/ccx/internal/utils"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -67,6 +68,9 @@ func handleSuccess(
 		return nil, err
 	}
 
+	if upstreamType == "responses" && (gjson.GetBytes(bodyBytes, "usage.input_tokens_details.cached_tokens").Int() > 0 || gjson.GetBytes(bodyBytes, "usage.cache_read_input_tokens").Int() > 0) {
+		common.MarkGlobalKeyReportedCacheRead(c)
+	}
 	// 安全分类能力观测（非流式）：同 messages 非流式路径，结论供执行器
 	// 成功路径的自学习读取（NonStreamSeverityOutcome）。
 	common.MarkNonStreamSeverityScan(c, originalRequestJSON, bodyBytes)

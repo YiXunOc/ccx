@@ -54,6 +54,7 @@ type SelectionTraceOrderCandidate struct {
 	ChannelIndex int             `json:"channelIndex"`
 	ChannelName  string          `json:"channelName"`
 	Priority     int             `json:"priority"`
+	GlobalKey    *GlobalKeyScore `json:"globalKey,omitempty"`
 }
 
 // SelectionTraceCandidate 记录单个候选渠道在某阶段被跳过的原因。

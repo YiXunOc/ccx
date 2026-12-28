@@ -106,11 +106,9 @@ func rewriteManualProviderRequest(req *http.Request, target string) error {
 		body = output.Bytes()
 		req.Header.Set("Content-Type", writer.FormDataContentType())
 	}
-	if gjson.GetBytes(body, "model").Exists() {
-		body, err = sjson.SetBytes(body, "model", target)
-		if err != nil {
-			return err
-		}
+	body, err = prepareManualAttemptBody(body, target)
+	if err != nil {
+		return err
 	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))

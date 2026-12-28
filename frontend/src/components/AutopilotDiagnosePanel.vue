@@ -451,6 +451,29 @@
                   </span>
                 </div>
 
+                <div v-if="globalKeyOrder?.length" class="mb-3">
+                  <div class="text-caption text-medium-emphasis mb-2">
+                    {{ t('autopilot.diagnose.preview.globalKeyOrder') }}
+                  </div>
+                  <v-table density="compact">
+                    <thead><tr>
+                      <th>#</th><th>Key</th>
+                      <th>{{ t('autopilot.diagnose.preview.globalKeyPrice') }}</th>
+                      <th>{{ t('autopilot.diagnose.preview.globalKeyQuality') }}</th>
+                      <th>{{ t('autopilot.diagnose.preview.globalKeyBonus') }}</th>
+                      <th>{{ t('autopilot.diagnose.preview.globalKeyScore') }}</th>
+                    </tr></thead>
+                    <tbody><tr v-for="(row, index) in globalKeyOrder" :key="index">
+                      <td>{{ index + 1 }}</td>
+                      <td>{{ row.channelName }} · {{ row.globalKey?.keyHash ?? '—' }}<br>{{ row.globalKey?.model }}</td>
+                      <td>{{ row.globalKey?.relativePrice ?? '—' }} <small v-if="row.globalKey">({{ row.globalKey.priceScore.toFixed(3) }})</small></td>
+                      <td>{{ row.globalKey?.qualityAdjustment.toFixed(3) ?? '—' }}</td>
+                      <td>{{ row.globalKey?.preferenceBonus.toFixed(3) ?? '—' }}</td>
+                      <td>{{ row.globalKey?.score.toFixed(3) ?? '—' }}</td>
+                    </tr></tbody>
+                  </v-table>
+                </div>
+
                 <!-- 被跳过候选 -->
                 <div v-if="schedulerTrace.candidates?.length">
                   <div class="text-caption text-medium-emphasis mb-2">
@@ -656,6 +679,8 @@ const schedulerDiagnose = computed<RoutePreviewSchedulerDiagnose | null | undefi
 })
 
 const schedulerTrace = computed(() => schedulerDiagnose.value?.trace ?? { stages: [], candidates: [] })
+const globalKeyOrder = computed(() => schedulerDiagnose.value?.trace?.orders
+  ?.find(order => order.name === 'manual_order_global_key')?.candidates)
 
 const responseMode = computed(() => {
   if (previewMode.value === 'manual') return manualResponse.value?.mode ?? ''

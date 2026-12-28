@@ -66,15 +66,19 @@ func channelViewAggregationKey(u *UpstreamConfig) string {
 
 // channelViewBuilder 累积单个 ChannelView 的合成中间态。
 type channelViewBuilder struct {
-	view      *ChannelView
-	keyByHash map[string]*ChannelKeyView // KeyHash -> 合并后的 key 视图
-	keyOrder  []string                   // KeyHash 首次出现顺序
-	baseSeen  map[string]struct{}
+	view     *ChannelView
+	keyRows  map[string]*ChannelKeyView // hash, or physical channel UID + hash
+	keyOrder []string
+	baseSeen map[string]struct{}
 }
 
 // BuildChannelViews 合成 ChannelView 列表与共享能力注册表。
 // 返回的 capabilities 以 CapabilityUID 为键，供健康检查/画像跨账号复用同一份协议+模型认知。
 func BuildChannelViews(cfg *Config) ([]ChannelView, map[string]EndpointCapability) {
+	return buildChannelViews(cfg, false)
+}
+
+func buildChannelViews(cfg *Config, physicalKeys bool) ([]ChannelView, map[string]EndpointCapability) {
 	if cfg == nil {
 		return nil, map[string]EndpointCapability{}
 	}
@@ -88,14 +92,14 @@ func BuildChannelViews(cfg *Config) ([]ChannelView, map[string]EndpointCapabilit
 		b := builders[aggKey]
 		if b == nil {
 			b = &channelViewBuilder{
-				view:      &ChannelView{},
-				keyByHash: make(map[string]*ChannelKeyView),
-				baseSeen:  make(map[string]struct{}),
+				view:     &ChannelView{},
+				keyRows:  make(map[string]*ChannelKeyView),
+				baseSeen: make(map[string]struct{}),
 			}
 			builders[aggKey] = b
 			order = append(order, aggKey)
 		}
-		mergeMemberIntoBuilder(b, m, now, capabilities)
+		mergeMemberIntoBuilder(b, m, now, capabilities, physicalKeys)
 	}
 
 	out := make([]ChannelView, 0, len(order))
@@ -129,9 +133,19 @@ func RebuildChannels(cfg *Config) {
 // GetChannelViews 按当前配置实时合成 ChannelView 列表与排序后的共享能力。
 // 与持久化镜像不同，本方法总是基于运行时权威（六数组）现算，不依赖 save 是否已执行。
 func (cm *ConfigManager) GetChannelViews() ([]ChannelView, []EndpointCapability) {
+	return cm.getChannelViews(false)
+}
+
+// GetChannelViewsWithPhysicalKeys keeps the logical grouping but disambiguates keys
+// shared by multiple member routes. Each row carries the physical write address.
+func (cm *ConfigManager) GetChannelViewsWithPhysicalKeys() ([]ChannelView, []EndpointCapability) {
+	return cm.getChannelViews(true)
+}
+
+func (cm *ConfigManager) getChannelViews(physicalKeys bool) ([]ChannelView, []EndpointCapability) {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
-	views, caps := BuildChannelViews(&cm.config)
+	views, caps := buildChannelViews(&cm.config, physicalKeys)
 	sortedCaps := make([]EndpointCapability, 0, len(caps))
 	for _, uid := range sortedCapabilityUIDs(caps) {
 		sortedCaps = append(sortedCaps, caps[uid])
@@ -140,7 +154,7 @@ func (cm *ConfigManager) GetChannelViews() ([]ChannelView, []EndpointCapability)
 }
 
 // mergeMemberIntoBuilder 把一个物理渠道并入 ChannelView 中间态。
-func mergeMemberIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.Time, caps map[string]EndpointCapability) {
+func mergeMemberIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.Time, caps map[string]EndpointCapability, physicalKeys bool) {
 	u := m.channel
 	v := b.view
 
@@ -194,13 +208,13 @@ func mergeMemberIntoBuilder(b *channelViewBuilder, m channelViewMember, now time
 	})
 	v.MemberRoutes = append(v.MemberRoutes, ChannelRouteRefView{Kind: m.kind, Index: m.index, ChannelUID: u.ChannelUID})
 
-	mergeKeysIntoBuilder(b, m, now, caps)
+	mergeKeysIntoBuilder(b, m, now, caps, physicalKeys)
 }
 
 // apiKeyConfigForKey 返回某明文 key 的 APIKeyConfig（找不到返回零值副本）。
 func apiKeyConfigForKey(u *UpstreamConfig, apiKey string) APIKeyConfig {
 	for _, kc := range u.APIKeyConfigs {
-		if kc.Key == apiKey {
+		if strings.TrimSpace(kc.Key) == apiKey {
 			return kc
 		}
 	}
@@ -208,20 +222,24 @@ func apiKeyConfigForKey(u *UpstreamConfig, apiKey string) APIKeyConfig {
 }
 
 // mergeKeysIntoBuilder 把物理渠道的每个 key 并入 view，并注册其 endpoint 能力。
-func mergeKeysIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.Time, caps map[string]EndpointCapability) {
+func mergeKeysIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.Time, caps map[string]EndpointCapability, physicalKeys bool) {
 	u := m.channel
 	protocol := ProtocolForChannelKind(m.kind)
 	serviceType := serviceTypeOrFallback(u.ServiceType, m.kind)
 
 	for _, apiKey := range u.APIKeys {
 		apiKey = strings.TrimSpace(apiKey)
-		if apiKey == "" {
+		if apiKey == "" || (physicalKeys && containsAPIKey(u.HistoricalAPIKeys, apiKey)) {
 			continue
 		}
 		kc := apiKeyConfigForKey(u, apiKey)
 		hash := ChannelKeyHash(apiKey)
 
-		kv := b.keyByHash[hash]
+		rowID := hash
+		if physicalKeys {
+			rowID = u.ChannelUID + ":" + hash
+		}
+		kv := b.keyRows[rowID]
 		if kv == nil {
 			kv = &ChannelKeyView{
 				KeyUID:                 kc.KeyUID,
@@ -236,8 +254,12 @@ func mergeKeysIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.T
 				RateLimitRPM:           kc.RateLimitRPM,
 				RateLimitMaxConcurrent: kc.RateLimitMaxConcurrent,
 			}
-			b.keyByHash[hash] = kv
-			b.keyOrder = append(b.keyOrder, hash)
+			if physicalKeys {
+				kv.ChannelUID = u.ChannelUID
+				kv.RelativePrice = cloneFloat64Value(kc.RelativePrice)
+			}
+			b.keyRows[rowID] = kv
+			b.keyOrder = append(b.keyOrder, rowID)
 		}
 
 		for _, baseURL := range u.BaseURLsForKey(apiKey) {
@@ -262,7 +284,7 @@ func finalizeChannelView(b *channelViewBuilder) ChannelView {
 	v := *b.view
 	v.Keys = make([]ChannelKeyView, 0, len(b.keyOrder))
 	for _, hash := range b.keyOrder {
-		v.Keys = append(v.Keys, *b.keyByHash[hash])
+		v.Keys = append(v.Keys, *b.keyRows[hash])
 	}
 	v.Status = aggregateStatus(v.Protocols)
 	if v.Account != nil {

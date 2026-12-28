@@ -247,6 +247,19 @@ export interface RoutePreviewSelectionTrace {
   model?: string
   routePrefix?: string
   stages?: Array<{ name: string; count: number }>
+  orders?: Array<{ name: string; candidates: Array<{
+    channelName: string
+    globalKey?: {
+      keyHash: string
+      endpointUid: string
+      model: string
+      relativePrice: number
+      priceScore: number
+      qualityAdjustment: number
+      preferenceBonus: number
+      score: number
+    }
+  }> }>
   candidates?: Array<{
     channelIndex: number
     channelName: string

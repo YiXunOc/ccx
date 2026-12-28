@@ -157,7 +157,12 @@ func handleRoutePreview(smartRouter *SmartRouter, sch *scheduler.ChannelSchedule
 			}
 		default:
 			selectionCtx := ContextWithRequestProfile(c.Request.Context(), profile)
+			var globalKeys *scheduler.GlobalKeyState
+			if ManualOrderPreference(autopilotCfg, &profile) != "" && sch.IsMultiChannelMode(kind) && GlobalKeyRequestAllowed(kind, operation, bodyBytes) {
+				globalKeys = &scheduler.GlobalKeyState{}
+			}
 			result, err := sch.SelectChannelWithOptions(selectionCtx, scheduler.SelectionOptions{
+				GlobalKeys:      globalKeys,
 				Kind:            kind,
 				Model:           model,
 				HasImageContent: profile.VisionNeed,

@@ -157,6 +157,7 @@ func (cm *ConfigManager) RemoveChatAPIKey(index int, apiKey string) error {
 	if !found {
 		return fmt.Errorf("API密钥不存在")
 	}
+	clearRelativePriceForKey(&cm.config.ChatUpstream[index], apiKey)
 
 	alreadyInHistory := false
 	for _, hk := range cm.config.ChatUpstream[index].HistoricalAPIKeys {

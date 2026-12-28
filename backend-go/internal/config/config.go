@@ -298,6 +298,8 @@ type APIKeyConfig struct {
 	// GroupMultiplier 是该 Key 所属上游分组的成本倍率（成本折算与调度偏好使用）。
 	// 是否允许参与调度由渠道级 UpstreamConfig.MaxGroupMultiplier 统一判定（nil=不启用闸门）。
 	GroupMultiplier *float64 `json:"groupMultiplier,omitempty"`
+	// RelativePrice is optional pricing metadata on this physical route; zero is a configured price.
+	RelativePrice *float64 `json:"relativePrice,omitempty"`
 	// MaxGroupMultiplier 已废弃：上限统一为渠道级 UpstreamConfig.MaxGroupMultiplier。
 	// 字段仅为兼容读取旧配置保留；加载期 ensureChannelGroupMultiplierLimits 会把存量值
 	// 聚合提升到渠道级后清空，运行时不再参与任何判定。
@@ -924,7 +926,8 @@ func NormalizeAPIKeyConfigsForView(upstream UpstreamConfig) []APIKeyConfig {
 	return out
 }
 
-// IsAPIKeyConfigEffective 判断 key 配置是否包含有效运行时语义，避免 view 层把默认空白配置一并返回。
+// IsAPIKeyConfigEffective is the legacy runtime predicate. RelativePrice alone
+// does not opt a raw key into Keypool or change legacy selection.
 func IsAPIKeyConfigEffective(cfg APIKeyConfig) bool {
 	if cfg.Enabled != nil {
 		return true
@@ -959,7 +962,7 @@ func IsAPIKeyConfigEffective(cfg APIKeyConfig) bool {
 // CredentialUID/BaseURL 不属于管理视图字段，但不能随暂停状态一起删除。
 func shouldPersistAPIKeyConfig(cfg APIKeyConfig) bool {
 	cfg.ConsumptionPolicy = NormalizeKeyConsumptionPolicy(cfg.ConsumptionPolicy)
-	return IsAPIKeyConfigEffective(cfg) ||
+	return cfg.RelativePrice != nil || IsAPIKeyConfigEffective(cfg) ||
 		strings.TrimSpace(cfg.KeyUID) != "" ||
 		strings.TrimSpace(cfg.CredentialUID) != "" ||
 		strings.TrimSpace(cfg.BaseURL) != ""
@@ -972,6 +975,7 @@ func restoreAPIKeyConfig(configs []APIKeyConfig, key string, saved *APIKeyConfig
 		for i, cfg := range configs {
 			if cfg.Key == key {
 				configs[i] = *saved
+				configs[i].RelativePrice = cloneFloat64Value(saved.RelativePrice)
 				configs[i].Key = key
 				found = true
 				break
@@ -979,6 +983,7 @@ func restoreAPIKeyConfig(configs []APIKeyConfig, key string, saved *APIKeyConfig
 		}
 		if !found {
 			copyCfg := *saved
+			copyCfg.RelativePrice = cloneFloat64Value(saved.RelativePrice)
 			copyCfg.Key = key
 			configs = append(configs, copyCfg)
 		}

@@ -310,7 +310,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	var activeChannels []ChannelInfo
 	overflowRedirected := false
 	candidateCount := 0
-	finish := func(upstream *config.UpstreamConfig, channelIndex int, reason string) *SelectionResult {
+	finish := func(upstream *config.UpstreamConfig, channelIndex int, reason string, exact ...ChannelInfo) *SelectionResult {
 		// 执行 kind/模型必须来自候选自身的物理路由，否则联邦 sibling 会被误记为请求协议。
 		executionKind := kind
 		executionModel := ""
@@ -320,8 +320,14 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		executionEffort := ""
 		manualOrderPreference := ""
 		overflowRedirect := false
+		var globalAttempt *GlobalKeyCandidate
+		globalFallback := false
 		if upstream != nil {
-			for _, ch := range activeChannels {
+			options := activeChannels
+			if len(exact) > 0 {
+				options = exact
+			}
+			for _, ch := range options {
 				route := normalizedChannelRoute(ch, kind)
 				if route.Index != channelIndex {
 					continue
@@ -337,6 +343,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 				executionEffort = ch.PinnedEffort
 				manualOrderPreference = ch.ManualOrderPreference
 				overflowRedirect = ch.OverflowRedirect
+				globalAttempt, globalFallback = ch.globalKeyAttempt, ch.globalKeyFallback
 				break
 			}
 		}
@@ -349,6 +356,10 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		result.ExecutionEffort = executionEffort
 		result.ManualOrderPreference = manualOrderPreference
 		result.OverflowRedirect = overflowRedirect
+		result.GlobalKeyAttempt, result.GlobalKeyFallback = globalAttempt, globalFallback
+		if globalAttempt != nil {
+			result.Reason = "manual_order_global_key"
+		}
 		if !opts.DryRun && candidateSelectionObserver != nil {
 			actualChannelUID := fmt.Sprintf("ch_%d", channelIndex)
 			if upstream != nil && upstream.ChannelUID != "" {
@@ -360,7 +371,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		if upstream != nil {
 			channelName = upstream.Name
 		}
-		trace.selectChannel(result.Route, channelName, reason)
+		trace.selectChannel(result.Route, channelName, result.Reason)
 		result.Trace = trace
 		return result
 	}
@@ -665,6 +676,11 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	// 确保显式用户意图不受 SmartRouter 过滤影响。
 	// shadow 模式：记录 RoutingDecisionTrace，返回原始列表（不影响真实调度）。
 	if opts.SmartFilter != nil {
+		if opts.GlobalKeys != nil && !bindingSnapshot.AutopilotRouting.KillSwitch && !overflowRedirected && candidateModels == nil && routePrefix == "" && channelName == "" {
+			for i := range activeChannels {
+				activeChannels[i].CollectGlobalKeys = true
+			}
+		}
 		filtered := opts.SmartFilter(ctx, activeChannels)
 		if len(filtered) > 0 {
 			activeChannels = filtered
@@ -771,6 +787,20 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		}
 		activeChannels = uniqueRoutes
 		candidateCount = len(activeChannels)
+	}
+
+	if opts.GlobalKeys != nil && !bindingSnapshot.AutopilotRouting.KillSwitch && !overflowRedirected && candidateModels == nil && routePrefix == "" && channelName == "" {
+		activeChannels = s.orderGlobalKeys(activeChannels, opts.GlobalKeys, &bindingSnapshot, outputFallback)
+		if opts.GlobalKeys.Active {
+			trace.setOrder("manual_order_global_key", activeChannels)
+			order := &trace.Orders[len(trace.Orders)-1]
+			for i, ch := range activeChannels {
+				if ch.globalKeyAttempt != nil {
+					score := opts.GlobalKeys.Score(*ch.globalKeyAttempt)
+					order.Candidates[i].GlobalKey = &score
+				}
+			}
+		}
 	}
 
 	// 1. 亲和优先开关开启时，仅在当前模式已生成的候选顺序中提升亲和路由。
@@ -947,7 +977,12 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		}
 
 		if !bindingSnapshot.AutopilotRouting.KillSwitch {
-			if deferred, ratio, scope, cooldown := s.channelRateLimitSoftDeferred(upstream, executionKind, route.Index, attemptModel, time.Now()); deferred {
+			now := time.Now()
+			deferred, ratio, scope, cooldown := s.channelRateLimitSoftDeferred(upstream, executionKind, route.Index, attemptModel, now)
+			if !deferred && ch.globalKeyAttempt != nil {
+				deferred, ratio, scope, cooldown = s.globalKeyRateLimit(upstream, executionKind, route.Index, ch.globalKeyAttempt, now)
+			}
+			if deferred {
 				prefix := kindSchedulerLogPrefix(kind)
 				if cooldown {
 					log.Printf("[%s-RateLimit] 软跳过高水位渠道: [%d] %s scope=%s usage=%.0f%% cooldown (high=%.0f%%, recover<%.0f%%/%s)",
@@ -1018,7 +1053,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		}
 		prefix := kindSchedulerLogPrefix(kind)
 		log.Printf("[%s-Channel] 选择渠道: [%d] %s (优先级: %d)", prefix, ch.Index, upstream.Name, ch.Priority)
-		return finish(upstream, ch.Index, "priority_order"), nil
+		return finishGlobalKey(finish, ch, upstream, "priority_order"), nil
 	}
 
 	if len(recheckEligible) > 0 {
@@ -1048,7 +1083,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		prefix := kindSchedulerLogPrefix(kind)
 		log.Printf("[%s-RateLimit] 所有低水位候选不可用，回退选择高水位渠道: [%d] %s scope=%s usage=%.0f%%",
 			prefix, skipped.channel.Index, skipped.upstream.Name, skipped.scope, skipped.ratio*100)
-		return finish(skipped.upstream, skipped.channel.Index, "rate_limit_pressure"), nil
+		return finishGlobalKey(finish, skipped.channel, skipped.upstream, "rate_limit_pressure"), nil
 	}
 
 	// 配额饱和回退：所有非饱和渠道不可用时，尝试配额饱和的渠道（fail-open）。
@@ -1061,7 +1096,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		prefix := kindSchedulerLogPrefix(kind)
 		log.Printf("[%s-Quota] 所有非饱和渠道不可用，回退选择配额饱和渠道: [%d] %s truth=%s",
 			prefix, sunk.channel.Index, sunk.upstream.Name, sunk.scope)
-		return finish(sunk.upstream, sunk.channel.Index, "quota_saturated_fallback"), nil
+		return finishGlobalKey(finish, sunk.channel, sunk.upstream, "quota_saturated_fallback"), nil
 	}
 
 	// 3. 所有健康渠道都失败，选择失败率最低的作为降级
@@ -1743,6 +1778,10 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 		selected.ExecutionEffort = bestChannel.PinnedEffort
 		selected.ManualOrderPreference = bestChannel.ManualOrderPreference
 		selected.OverflowRedirect = bestChannel.OverflowRedirect
+		selected.GlobalKeyAttempt, selected.GlobalKeyFallback = bestChannel.globalKeyAttempt, bestChannel.globalKeyFallback
+		if selected.GlobalKeyAttempt != nil {
+			selected.Reason = "manual_order_global_key"
+		}
 		return selected, nil
 	}
 
@@ -1752,6 +1791,10 @@ func (s *ChannelScheduler) selectFallbackChannelWithRouteRecord(
 // ChannelInfo 渠道信息（用于排序）
 // Priority 约定为非负整数，数字越小优先级越高；0 表示未显式配置，将回退为渠道索引。
 type ChannelInfo struct {
+	CollectGlobalKeys     bool                 `json:"-"`
+	GlobalKeyCandidates   []GlobalKeyCandidate `json:"-"`
+	globalKeyAttempt      *GlobalKeyCandidate
+	globalKeyFallback     bool
 	ManualOrderPreference string          `json:"-"`
 	Route                 ChannelRouteRef `json:"route"`
 	Index                 int             `json:"index"`

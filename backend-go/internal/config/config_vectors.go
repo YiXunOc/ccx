@@ -174,6 +174,7 @@ func (cm *ConfigManager) RemoveVectorsAPIKey(index int, apiKey string) error {
 	if !found {
 		return fmt.Errorf("API密钥不存在")
 	}
+	clearRelativePriceForKey(&cm.config.VectorsUpstream[index], apiKey)
 
 	alreadyInHistory := false
 	for _, hk := range cm.config.VectorsUpstream[index].HistoricalAPIKeys {

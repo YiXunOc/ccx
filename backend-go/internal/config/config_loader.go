@@ -257,6 +257,15 @@ func (cm *ConfigManager) loadConfig() error {
 		log.Printf("[Config-ChannelName] 启动期已修正 channels/channelsV3 镜像名称")
 	}
 
+	if err := validateChannelKeyPrices(&cm.config); err != nil {
+		owner.mu.Unlock()
+		return err
+	}
+
+	if discardDetachedChannelKeyPrices(&cm.config) {
+		needSaveDefaults = true
+	}
+
 	// No active state or disk changes until every migration and binding check succeeds.
 	if normalizeNewApiAccountUIDsConfig(&cm.config) {
 		needSaveDefaults = true
@@ -1476,7 +1485,15 @@ func (cm *ConfigManager) validateChannelKeys() bool {
 // saveConfigLocked 保存配置（已加锁）
 func (cm *ConfigManager) saveConfigLocked(config Config) error {
 	// All normalization and convergence operate on an isolated candidate.
-	config = config.deepCopy()
+	if err := validateChannelKeyPrices(&config); err != nil {
+		return err
+	}
+	var err error
+	config, err = config.checkedDeepCopy()
+	if err != nil {
+		return err
+	}
+	discardDetachedChannelKeyPrices(&config)
 	normalizeNewApiAccountUIDsConfig(&config)
 	if err := validateProtocolModelPreferences(&config); err != nil {
 		return err
@@ -1520,8 +1537,6 @@ func (cm *ConfigManager) saveConfigLocked(config Config) error {
 	// 同步托管渠道 Key 到 ManagedAccounts.Credentials:Phase 3c 反转后,加载时
 	// hydrateManagedAccountCredentials 从这里补 Key,必须有源才不丢。幂等可重跑。
 	syncManagedAccountCredentialsFromChannels(&config)
-	// Phase B.2：落盘 + 提交到 cm.config 后，发布 logical_channel_rebuilt 事件。
-	defer cm.publishLogicalChannelRebuilt()
 	persisted := config.deepCopy()
 	syncManagedAccountCredentialsFromChannels(&persisted)
 	persisted.stripManagedChannelSecrets()
@@ -1551,6 +1566,7 @@ func (cm *ConfigManager) saveConfigLocked(config Config) error {
 	}
 	cm.recordSelfWrite(data)
 	cm.config = config
+	cm.publishLogicalChannelRebuilt()
 	cm.publishUpstreamChangeIfChanged(&snapshotBeforeWrite)
 	return nil
 }
@@ -1773,20 +1789,28 @@ func (cm *ConfigManager) Close() error {
 
 // deepCopy 创建配置的深拷贝
 func (c Config) deepCopy() Config {
-	data, err := json.Marshal(c)
+	copy, err := c.checkedDeepCopy()
 	if err != nil {
 		return c
 	}
+	return copy
+}
+
+func (c Config) checkedDeepCopy() (Config, error) {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return Config{}, err
+	}
 	var copy Config
 	if err := json.Unmarshal(data, &copy); err != nil {
-		return c
+		return Config{}, err
 	}
 	// JSON round-tripping intentionally omits runtime-only presence metadata.
 	// Preserve it explicitly so an explicit [] is not mistaken for an absent
 	// exchangeRateQuotes field during save-time validation/defaulting.
 	copy.AutopilotRouting.CostOptimization.ExchangeRateQuotesConfigured =
 		c.AutopilotRouting.CostOptimization.ExchangeRateQuotesConfigured
-	return copy
+	return copy, nil
 }
 
 // hasConfigChanged 检测配置是否发生了实质性变化

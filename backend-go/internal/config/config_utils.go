@@ -910,6 +910,7 @@ func applyModelCapabilityUpdates(upstream *UpstreamConfig, updates UpstreamUpdat
 //
 // 六类渠道 Update 函数共用，避免新增字段时遗漏其中某一处。
 func applyAPIKeyConfigUpdate(upstream *UpstreamConfig, updates UpstreamUpdate) {
+	previous := upstream.APIKeyConfigs
 	if updates.APIKeyConfigs != nil {
 		if updates.SkipAPIKeyConfigMerge {
 			upstream.APIKeyConfigs = normalizeAPIKeyConfigs(upstream.APIKeys, updates.APIKeyConfigs)
@@ -920,6 +921,9 @@ func applyAPIKeyConfigUpdate(upstream *UpstreamConfig, updates UpstreamUpdate) {
 		}
 	} else if updates.APIKeys != nil {
 		upstream.APIKeyConfigs = normalizeAPIKeyConfigs(upstream.APIKeys, upstream.APIKeyConfigs)
+	}
+	if updates.APIKeyConfigs != nil || updates.APIKeys != nil {
+		preserveChannelKeyPrices(upstream, previous)
 	}
 }
 
@@ -935,6 +939,7 @@ func cloneEmbeddingCapability(capability EmbeddingCapability) EmbeddingCapabilit
 }
 
 func cloneAPIKeyConfig(cfg APIKeyConfig) APIKeyConfig {
+	cfg.RelativePrice = cloneFloat64Value(cfg.RelativePrice)
 	if cfg.Enabled != nil {
 		v := *cfg.Enabled
 		cfg.Enabled = &v
