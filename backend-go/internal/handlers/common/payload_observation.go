@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/observability"
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/gin-gonic/gin"
 	"io"
 	"net/http"
@@ -31,6 +32,15 @@ func EnsureRequestCorrelation(c *gin.Context) string {
 func startPayloadAttempt(c *gin.Context, envCfg *config.EnvConfig, ctx observability.Context, req *http.Request) (*http.Request, *observability.Observer) {
 	if envCfg == nil || req == nil {
 		return req, nil
+	}
+	if c != nil && c.Request != nil {
+		if s := rawarchive.FromContext(c.Request.Context()); s != nil {
+			id := ctx.AttemptID
+			if id == "" {
+				id = s.NewID()
+			}
+			req = req.WithContext(rawarchive.WithAttempt(rawarchive.WithSession(req.Context(), s), id))
+		}
 	}
 	var observer *observability.Observer
 	if observability.ParseCaptureMode(envCfg.PayloadCaptureMode) == observability.CaptureModeOff && c != nil && failedRequestFromGin(c) != nil {

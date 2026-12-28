@@ -165,6 +165,13 @@ func GetProxyKeyMask(c *gin.Context) string {
 	return s
 }
 
+const proxyAuthenticatedHookKey = "ccx.proxy_authenticated_hook"
+
+// OnProxyAuthenticated registers an optional route-local hook; it is never run on rejection.
+func OnProxyAuthenticated(c *gin.Context, hook func()) {
+	c.Set(proxyAuthenticatedHookKey, hook)
+}
+
 // ProxyAuthMiddleware 代理访问控制中间件
 func ProxyAuthMiddleware(envCfg *config.EnvConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -186,7 +193,11 @@ func ProxyAuthMiddleware(envCfg *config.EnvConfig) gin.HandlerFunc {
 		if mask := envCfg.ProxyKeyMaskForRequest(providedKey); mask != "" {
 			c.Set(ContextKeyProxyKeyMask, mask)
 		}
-
+		if value, ok := c.Get(proxyAuthenticatedHookKey); ok {
+			if hook, ok := value.(func()); ok {
+				hook()
+			}
+		}
 		c.Next()
 	}
 }

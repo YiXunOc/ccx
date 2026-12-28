@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/utils"
 )
 
@@ -33,6 +34,9 @@ type directFirstRoundTripper struct {
 
 // RoundTrip 实现 http.RoundTripper。
 func (t *directFirstRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if archive := rawarchive.FromContext(req.Context()); archive != nil && rawarchive.Attempt(req.Context()) == "" {
+		req = req.WithContext(rawarchive.WithAttempt(req.Context(), archive.NewID()))
+	}
 	resp, err := t.direct.RoundTrip(req)
 	if err == nil && !isProxyFallbackStatus(resp.StatusCode) {
 		return resp, nil

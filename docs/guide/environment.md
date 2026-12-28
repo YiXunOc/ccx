@@ -343,6 +343,24 @@ if envCfg.EnableRequestLogs {
 - `CCX_FAILED_REQUEST_BODY_MAX_MB` 默认 8（1–32 MiB）；单次错误体上限 256 KiB。图片等二进制、multipart、无法安全脱敏或超限的内容仅记录元数据与省略原因。不存完整成功响应或原始 SSE。
 - 独立轮转（100 MiB、最多 5 个归档、归档最长 7 天，轮转时清理）。Unix 文件权限 `0600`；Windows 应限制目录 ACL。脱敏后会话仍可能含敏感信息，不应转发到通用日志系统。超限、队列拥塞或磁盘写入失败可能丢记录，但不影响代理。
 
+#### 原始请求与响应归档（独立、默认关闭）
+
+仅在需要逐字节排查代理行为时启用。与 `request-logs.jsonl`、`CCX_PAYLOAD_CAPTURE_MODE` 独立，不改变普通日志和代理策略。不追溯旧请求。
+
+| 环境变量 | 说明 |
+|---|---|
+| `CCX_RAW_ARCHIVE_DIR` | 未设置即关闭。启用时必须指定独立绝对路径，使用专用加密卷、限制账号权限并排除常规备份；一实例一目录。Unix 目录 `0700`、文件 `0600`；Windows 需自行设置访问 ACL 和加密卷。CCX 不对正文二次加密 |
+| `CCX_RAW_ARCHIVE_PROTOCOLS` | 启用时必填，逗号分隔。可选 `chat`、`responses`、`responses.websocket`、`responses.compact`、`messages`、`messages.count_tokens`、`gemini`、`images`、`vectors`、`alpha`、`models`、`models.detail`。`*` 表示全部，不建议排障时使用 |
+| `CCX_RAW_ARCHIVE_MAX_MIB` | 归档目录默认 1024 MiB；另有 4096 个文件槽位和 32 MiB 排队正文预算。达到配额时放弃受影响的归档，不影响请求 |
+| `CCX_RAW_ARCHIVE_RETENTION` | Go 时长格式，默认 `24h`，最小 `1m`。启用期间启动和定时清理到期文件；关闭后不会继续清理，需要按数据保留策略处理旧文件 |
+
+例如仅在隔离测试实例的加密卷归档 Chat：`CCX_RAW_ARCHIVE_DIR=/mnt/private-diagnostics/ccx-raw`、`CCX_RAW_ARCHIVE_PROTOCOLS=chat`。开关在进程启动时读取；清除目录变量并重启即关闭，不会删除已有数据。未经授权不要启用或外传正文，正文内的凭据、对话和附件不脱敏。
+
+- 每个 `*.json` 是一个边界或 WebSocket 消息的索引，`body` 指向原始字节文件，按 `correlation_id` 查询。上游使用 `attempt_id` / `transport_id` 区分换路及显式重放，WebSocket 用 `websocket_message_sequence` 排序。`body` 为空表示未写任何可用正文字节，须结合 `terminal`、`complete` 和 `loss` 判读。没有对应 JSON 的 `.part` 文件不是完整记录。
+- HTTP 保存 CCX 读到的入口、出站读取、上游响应读取和客户端写出边界正文，不保存 TLS、HTTP 分帧、请求头或 Cookie。入口在解压前，若响应由 Go HTTP 传输自动解压，则 `http_auto_uncompressed=true`。WebSocket 记录应用消息载荷，不采集协议控制帧；内部 SSE 桥接不会冒充客户端数据。
+- `complete=true` 表示**该边界在已观察范围内**无归档丢失，不表示业务成功或客户端已经收到。`terminal=read_error`、`closed_unread`、`closed_before_eof` 等说明数据流本身异常或提前关闭；不额外读取、不补齐。没有响应体的网络错误也记录独立传输。Go 内部不可见的重试不保证可追溯。
+- 队列满、归档配额不足或磁盘故障时业务继续；不等待磁盘，不改变 SSE 刷新、路由和重试。已落盘的前缀在可写时标为不完整，完全无法写盘时通过 `[RawArchive]` 限频告警暴露，不能把缺失记录当作空响应。
+
 ##### 3. 环境门控（开发专用）
 ```go
 // 代码示例

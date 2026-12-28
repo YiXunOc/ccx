@@ -11,7 +11,9 @@ import (
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/errutil"
+	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/gin-gonic/gin"
@@ -36,7 +38,7 @@ func setupChatTestConfigManager(t *testing.T, upstream []config.UpstreamConfig) 
 	return cm
 }
 
-func newChatTestRouter(t *testing.T, upstream config.UpstreamConfig) *gin.Engine {
+func newChatTestRouter(t *testing.T, upstream config.UpstreamConfig, stores ...*rawarchive.Store) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	cfgManager := setupChatTestConfigManager(t, []config.UpstreamConfig{upstream})
@@ -56,7 +58,11 @@ func newChatTestRouter(t *testing.T, upstream config.UpstreamConfig) *gin.Engine
 	}
 
 	r := gin.New()
-	r.POST("/v1/chat/completions", Handler(envCfg, cfgManager, channelScheduler))
+	handler := Handler(envCfg, cfgManager, channelScheduler)
+	if len(stores) > 0 {
+		handler = common.WithRawArchive(stores[0], "chat", handler)
+	}
+	r.POST("/v1/chat/completions", handler)
 	return r
 }
 

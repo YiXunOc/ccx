@@ -17,6 +17,8 @@ import (
 	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/middleware"
+	"github.com/BenedictKing/ccx/internal/observability"
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/BenedictKing/ccx/internal/utils"
@@ -52,7 +54,12 @@ func WebSocketHandlerWithRequestLog(
 	sessionManager *session.SessionManager,
 	channelScheduler *scheduler.ChannelScheduler,
 	getSink func() *logger.FailedRequestLog,
+	archives ...*rawarchive.Store,
 ) gin.HandlerFunc {
+	var store *rawarchive.Store
+	if len(archives) > 0 {
+		store = archives[0]
+	}
 	limit := 0
 	if getSink != nil && envCfg != nil {
 		limit = envCfg.FailedRequestBodyLimit
@@ -72,15 +79,16 @@ func WebSocketHandlerWithRequestLog(
 			return
 		}
 
-		conn, err := responsesWebSocketUpgrader.Upgrade(c.Writer, c.Request, nil)
+		socket, err := responsesWebSocketUpgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
 			return
 		}
+		conn := &archivedResponsesSocket{Conn: socket, store: store}
 		defer errutil.IgnoreDeferred(conn.Close)
 		conn.SetReadLimit(responsesWebSocketReadLimit)
 
 		for {
-			messageType, payload, err := conn.ReadMessage()
+			messageType, payload, err := conn.readMessage()
 			if err != nil {
 				if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					closeWithWebSocketError(conn, http.StatusBadRequest, "websocket_read_error", err.Error())
@@ -176,7 +184,7 @@ func requestLogSink(get func() *logger.FailedRequestLog) *logger.FailedRequestLo
 
 func serveResponsesWebSocketBridgeLoop(
 	c *gin.Context,
-	conn *websocket.Conn,
+	conn *archivedResponsesSocket,
 	bridgeRouter http.Handler,
 	firstPayload []byte,
 	getSink func() *logger.FailedRequestLog,
@@ -185,7 +193,7 @@ func serveResponsesWebSocketBridgeLoop(
 	payload := firstPayload
 	for {
 		if payload == nil {
-			messageType, nextPayload, err := conn.ReadMessage()
+			messageType, nextPayload, err := conn.readMessage()
 			if err != nil {
 				if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					closeWithWebSocketError(conn, http.StatusBadRequest, "websocket_read_error", err.Error())
@@ -231,11 +239,14 @@ func serveResponsesWebSocketBridgeLoop(
 
 func serveResponseCreateOverWebSocket(
 	parent *gin.Context,
-	conn *websocket.Conn,
+	conn *archivedResponsesSocket,
 	httpHandler http.Handler,
 	requestBody, originalFrame []byte,
 ) error {
 	ctx := parent.Request.Context()
+	if conn.archive != nil {
+		ctx = rawarchive.WithSession(observability.WithCorrelation(ctx, conn.archive.CorrelationID()), conn.archive)
+	}
 	if originalFrame != nil {
 		ctx = common.WithFailedWebSocketBody(ctx, originalFrame)
 	}
@@ -270,7 +281,7 @@ func copyWebSocketRequestHeaders(src http.Header, dst http.Header) {
 }
 
 type responsesWebSocketWriter struct {
-	conn        *websocket.Conn
+	conn        *archivedResponsesSocket
 	header      http.Header
 	status      int
 	size        int
@@ -281,7 +292,7 @@ type responsesWebSocketWriter struct {
 	currentData strings.Builder
 }
 
-func newResponsesWebSocketWriter(conn *websocket.Conn) *responsesWebSocketWriter {
+func newResponsesWebSocketWriter(conn *archivedResponsesSocket) *responsesWebSocketWriter {
 	return &responsesWebSocketWriter{
 		conn:   conn,
 		header: make(http.Header),
@@ -445,7 +456,7 @@ func takeSSELine(buf *bytes.Buffer) (string, bool) {
 	return "", false
 }
 
-func writeWebSocketError(conn *websocket.Conn, status int, code, message string) error {
+func writeWebSocketError(conn *archivedResponsesSocket, status int, code, message string) error {
 	payload, err := json.Marshal(gin.H{
 		"type":        "error",
 		"status_code": status,
@@ -461,7 +472,7 @@ func writeWebSocketError(conn *websocket.Conn, status int, code, message string)
 	return conn.WriteMessage(websocket.TextMessage, payload)
 }
 
-func writeWebSocketWarmupResponse(conn *websocket.Conn) error {
+func writeWebSocketWarmupResponse(conn *archivedResponsesSocket) error {
 	created := gin.H{
 		"type": "response.created",
 		"response": gin.H{
@@ -497,7 +508,7 @@ func writeWebSocketWarmupResponse(conn *websocket.Conn) error {
 	return nil
 }
 
-func closeWithWebSocketError(conn *websocket.Conn, status int, code, message string) {
+func closeWithWebSocketError(conn *archivedResponsesSocket, status int, code, message string) {
 	_ = writeWebSocketError(conn, status, code, message)
 	closePayload := websocket.FormatCloseMessage(websocket.CloseUnsupportedData, message)
 	_ = conn.WriteControl(websocket.CloseMessage, closePayload, time.Now().Add(responsesWebSocketWriteTimeout))
