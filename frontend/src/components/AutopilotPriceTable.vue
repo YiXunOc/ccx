@@ -1,7 +1,8 @@
 <template>
   <v-card variant="outlined" rounded="lg" data-testid="price-panel">
-    <v-card-title>
-      <h2 class="text-subtitle-1 font-weight-bold">{{ t('autopilot.priceTable.title') }}</h2>
+    <v-card-title class="d-flex align-center text-subtitle-1 font-weight-bold pb-0" role="heading" aria-level="2">
+      <v-icon size="20" class="mr-2" color="primary" aria-hidden="true">mdi-currency-usd</v-icon>
+      {{ t('autopilot.priceTable.title') }}
     </v-card-title>
     <v-card-text>
       <p class="font-weight-medium">

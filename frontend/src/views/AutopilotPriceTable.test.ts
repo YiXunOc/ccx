@@ -93,6 +93,7 @@ describe('Autopilot price table', () => {
     const wrapper = await openView()
     const panel = wrapper.get('[data-testid="price-panel"]')
     expect(panel.text()).toContain('智能路由价格表')
+    expect(panel.get('div.d-flex.align-center.text-subtitle-1.font-weight-bold.pb-0').text()).toBe('智能路由价格表')
     expect(panel.text()).toContain(zh['autopilot.priceTable.inactive'])
     expect(panel.element.previousElementSibling?.tagName).toBe('AUTOPILOT-MODE-PANEL-STUB')
     expect(panel.element.nextElementSibling?.tagName).toBe('AUTOPILOT-DIAGNOSE-PANEL-STUB')
