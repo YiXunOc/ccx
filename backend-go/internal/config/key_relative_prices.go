@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// ChannelKeyRelativePriceUpdate targets a physical channel using the same key
-// hash as its admin row. ComparePrevious distinguishes omitted from null.
+// ChannelKeyRelativePriceUpdate addresses a live Key through a physical row.
+// A write also updates the same Key on sibling protocols in its logical channel.
 type ChannelKeyRelativePriceUpdate struct {
 	ChannelUID            string
 	KeyHash               string
@@ -28,6 +28,13 @@ func validRelativePrice(price *float64) bool {
 
 // RelativePriceForKey reads routing metadata without enabling the legacy pool.
 func (u *UpstreamConfig) RelativePriceForKey(key string) *float64 {
+	if u.relativePriceConflicts[key] {
+		return nil
+	}
+	return u.configuredRelativePrice(key)
+}
+
+func (u *UpstreamConfig) configuredRelativePrice(key string) *float64 {
 	for _, c := range u.APIKeyConfigs {
 		if c.Key != "" && c.Key == key {
 			return c.RelativePrice
@@ -59,6 +66,9 @@ func (cfg *Config) RelativePriceBounds() (float64, float64) {
 			add(u.RelativePriceForKey(k))
 		}
 		for _, k := range u.DisabledAPIKeys {
+			if u.relativePriceConflicts[k.Key] {
+				continue
+			}
 			if k.Config != nil && k.Config.RelativePrice != nil {
 				add(k.Config.RelativePrice)
 			} else {
@@ -174,6 +184,8 @@ func applyChannelKeyPrices(next *Config, items []ChannelKeyRelativePriceUpdate) 
 			routes[uid] = member.channel
 		}
 	}
+	type target struct{ channel, key string }
+	seen := make(map[target]bool, len(items))
 	for _, item := range items {
 		route := routes[item.ChannelUID]
 		if route == nil {
@@ -210,13 +222,141 @@ func applyChannelKeyPrices(next *Config, items []ChannelKeyRelativePriceUpdate) 
 		if item.ComparePrevious && !equalRelativePrice(previous, item.PreviousRelativePrice) {
 			return ErrStaleChannelKeyRelativePrice
 		}
-		if keyConfig != nil {
-			keyConfig.RelativePrice = cloneFloat64Value(item.RelativePrice)
-		} else if item.RelativePrice != nil {
-			route.APIKeyConfigs = append(route.APIKeyConfigs, APIKeyConfig{Key: key, RelativePrice: cloneFloat64Value(item.RelativePrice)})
+		id := target{relativePriceChannelID(route), key}
+		if seen[id] {
+			return ErrInvalidChannelKeyRelativePrice
+		}
+		seen[id] = true
+		for _, sibling := range routes {
+			if sibling != nil && relativePriceChannelID(sibling) == id.channel {
+				setChannelKeyPrice(sibling, key, item.RelativePrice)
+			}
 		}
 	}
 	return nil
+}
+
+func relativePriceChannelID(route *UpstreamConfig) string {
+	if route.LogicalChannelUID != "" {
+		return "logical:" + route.LogicalChannelUID
+	}
+	return "physical:" + route.ChannelUID
+}
+
+func setChannelKeyPrice(route *UpstreamConfig, key string, value *float64) bool {
+	changed := false
+	if containsAPIKey(route.APIKeys, key) && !containsAPIKey(route.HistoricalAPIKeys, key) {
+		found := false
+		for i := range route.APIKeyConfigs {
+			kc := &route.APIKeyConfigs[i]
+			if strings.TrimSpace(kc.Key) != key {
+				continue
+			}
+			found = true
+			if !equalRelativePrice(kc.RelativePrice, value) {
+				kc.RelativePrice = cloneFloat64Value(value)
+				changed = true
+			}
+		}
+		if !found && value != nil {
+			route.APIKeyConfigs = append(route.APIKeyConfigs, APIKeyConfig{Key: key, RelativePrice: cloneFloat64Value(value)})
+			changed = true
+		}
+	}
+	for i := range route.DisabledAPIKeys {
+		dk := &route.DisabledAPIKeys[i]
+		if strings.TrimSpace(dk.Key) != key {
+			continue
+		}
+		if dk.Config == nil && value != nil {
+			dk.Config = &APIKeyConfig{Key: key}
+			changed = true
+		}
+		if dk.Config != nil && !equalRelativePrice(dk.Config.RelativePrice, value) {
+			dk.Config.RelativePrice = cloneFloat64Value(value)
+			changed = true
+		}
+		// Keep the retained route-local copy in sync for older restore paths.
+		for j := range route.APIKeyConfigs {
+			kc := &route.APIKeyConfigs[j]
+			if strings.TrimSpace(kc.Key) == key && !equalRelativePrice(kc.RelativePrice, value) {
+				kc.RelativePrice = cloneFloat64Value(value)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// Carry a single existing price into a newly added protocol without choosing
+// between conflicting legacy values or creating a separate price store.
+func convergeSharedKeyPrices(cfg *Config) bool {
+	type priceGroup struct {
+		price    *float64
+		conflict bool
+		routes   []*UpstreamConfig
+	}
+	groups := make(map[string]map[string]*priceGroup)
+	for _, member := range collectPhysicalChannelsForView(cfg) {
+		u := member.channel
+		u.relativePriceConflicts = nil
+		if u.LogicalChannelUID == "" {
+			continue
+		}
+		byKey := groups[u.LogicalChannelUID]
+		if byKey == nil {
+			byKey = make(map[string]*priceGroup)
+			groups[u.LogicalChannelUID] = byKey
+		}
+		visit := func(key string, price *float64) {
+			key = strings.TrimSpace(key)
+			if key == "" {
+				return
+			}
+			g := byKey[key]
+			if g == nil {
+				g = &priceGroup{}
+				byKey[key] = g
+			}
+			g.routes = append(g.routes, u)
+			if price == nil {
+				return
+			}
+			if g.price == nil {
+				g.price = price
+			} else if !equalRelativePrice(g.price, price) {
+				g.conflict = true
+			}
+		}
+		for _, key := range u.APIKeys {
+			if !containsAPIKey(u.HistoricalAPIKeys, key) {
+				visit(key, u.RelativePriceForKey(strings.TrimSpace(key)))
+			}
+		}
+		for _, dk := range u.DisabledAPIKeys {
+			price := u.RelativePriceForKey(strings.TrimSpace(dk.Key))
+			if dk.Config != nil && dk.Config.RelativePrice != nil {
+				price = dk.Config.RelativePrice
+			}
+			visit(dk.Key, price)
+		}
+	}
+	changed := false
+	for _, byKey := range groups {
+		for key, g := range byKey {
+			for _, u := range g.routes {
+				if g.conflict {
+					if u.relativePriceConflicts == nil {
+						u.relativePriceConflicts = make(map[string]bool)
+					}
+					u.relativePriceConflicts[key] = true
+				} else if g.price != nil {
+					changed = setChannelKeyPrice(u, key, g.price) || changed
+				}
+			}
+		}
+	}
+	return changed
 }
 
 // preserveChannelKeyPrices carries the latest route-local price through an ordinary

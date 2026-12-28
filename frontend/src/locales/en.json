@@ -1408,6 +1408,7 @@
   "autopilot.priceTable.pending": "{count} pending changes",
   "autopilot.priceTable.saved": "Saved prices for {count} keys.",
   "autopilot.priceTable.rankHint": "Rank is based only on the relative prices shown here, including unsaved edits. Lower prices rank first; ties share a rank, and unset prices are unranked. See Routing Diagnosis for actual routing decisions.",
+  "autopilot.priceTable.conflictingPrices": "Protocol prices disagree. Set one shared price or clear it.",
   "autopilot.empty.title": "Smart routing not configured",
   "autopilot.empty.description": "Autopilot configuration could not be loaded. Refresh or check the backend connection.",
   "autopilot.mode.off": "Off",

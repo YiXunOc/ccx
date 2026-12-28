@@ -20,6 +20,7 @@ import (
 
 // UpstreamConfig 上游配置
 type UpstreamConfig struct {
+	relativePriceConflicts map[string]bool // immutable after publishing the config snapshot
 	// AccountUID 自动托管账号的稳定身份。一个 provider 账号下的多协议渠道共享该值。
 	AccountUID string `json:"accountUid,omitempty"`
 	// ChannelUID 渠道稳定身份标识，创建后不因渠道重排、改名、API Key 变更而改变。
@@ -298,7 +299,7 @@ type APIKeyConfig struct {
 	// GroupMultiplier 是该 Key 所属上游分组的成本倍率（成本折算与调度偏好使用）。
 	// 是否允许参与调度由渠道级 UpstreamConfig.MaxGroupMultiplier 统一判定（nil=不启用闸门）。
 	GroupMultiplier *float64 `json:"groupMultiplier,omitempty"`
-	// RelativePrice is optional pricing metadata on this physical route; zero is a configured price.
+	// RelativePrice is shared by the same Key across protocol members; zero is a configured price.
 	RelativePrice *float64 `json:"relativePrice,omitempty"`
 	// MaxGroupMultiplier 已废弃：上限统一为渠道级 UpstreamConfig.MaxGroupMultiplier。
 	// 字段仅为兼容读取旧配置保留；加载期 ensureChannelGroupMultiplierLimits 会把存量值

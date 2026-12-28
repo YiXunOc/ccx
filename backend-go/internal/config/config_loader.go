@@ -274,6 +274,9 @@ func (cm *ConfigManager) loadConfig() error {
 		owner.mu.Unlock()
 		return err
 	}
+	if convergeSharedKeyPrices(&cm.config) {
+		needSaveDefaults = true
+	}
 	if savedDuringLoad || needSaveDefaults {
 		if err := owner.saveConfigLocked(cm.config); err != nil {
 			owner.mu.Unlock()
@@ -1524,6 +1527,7 @@ func (cm *ConfigManager) saveConfigLocked(config Config) error {
 	if err := RebuildLogicalChannels(&config); err != nil {
 		return err
 	}
+	convergeSharedKeyPrices(&config)
 	// A newly grouped physical route must inherit the shared mapping before
 	projectAllLogicalGroupModelPolicies(&config)
 	// ChannelsV3 and LogicalChannel.Settings are persisted.

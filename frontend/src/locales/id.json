@@ -1408,6 +1408,7 @@
   "autopilot.priceTable.pending": "{count} perubahan belum disimpan",
   "autopilot.priceTable.saved": "Harga untuk {count} kunci disimpan.",
   "autopilot.priceTable.rankHint": "Peringkat hanya berdasarkan harga relatif yang ditampilkan, termasuk perubahan yang belum disimpan. Harga terendah di urutan pertama; harga sama berbagi peringkat, dan harga yang belum diatur tidak diperingkat. Lihat Diagnosis Perutean untuk keputusan perutean yang sebenarnya.",
+  "autopilot.priceTable.conflictingPrices": "Harga protokol berbeda. Tetapkan satu harga bersama atau kosongkan.",
   "autopilot.empty.title": "Smart routing belum dikonfigurasi",
   "autopilot.empty.description": "Konfigurasi Autopilot tidak dapat dimuat. Segarkan atau periksa koneksi backend.",
   "autopilot.mode.off": "Mati",

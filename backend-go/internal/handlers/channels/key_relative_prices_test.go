@@ -221,7 +221,7 @@ func TestChannelKeyRelativePriceAuthAndSinglePublish(t *testing.T) {
 	}
 }
 
-func TestChannelKeyRelativePricePhysicalScope(t *testing.T) {
+func TestChannelKeyRelativePriceSharedAcrossProtocols(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	up := config.UpstreamConfig{AccountUID: "shared-account", BaseURL: "https://example.test", APIKeys: []string{priceTestKey}}
 	_, cm := newPriceTestManager(t, config.Config{Upstream: []config.UpstreamConfig{up}, ChatUpstream: []config.UpstreamConfig{up}})
@@ -235,11 +235,61 @@ func TestChannelKeyRelativePricePhysicalScope(t *testing.T) {
 	if w := priceTestBatch(r, priceTestItem(second, hash, `,"relativePrice":2.5`)); w.Code != 200 {
 		t.Fatalf("write = %d %s", w.Code, w.Body.String())
 	}
-	if row := priceTestRow(t, r, first, hash); row["relativePrice"] != nil {
-		t.Fatal("sibling price was changed")
+	if row := priceTestRow(t, r, first, hash); string(row["relativePrice"]) != "2.5" {
+		t.Fatal("same Key must share its price across protocols")
 	}
 	if row := priceTestRow(t, r, second, hash); string(row["relativePrice"]) != "2.5" {
 		t.Fatal("target price missing")
+	}
+}
+
+func TestChannelKeyRelativePriceConflictResolvesWithoutChangingOtherChannels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	low, high, separate := 2.0, 5.0, 9.0
+	fixture := func(account, url string, price *float64) config.UpstreamConfig {
+		return config.UpstreamConfig{AccountUID: account, BaseURL: url, APIKeys: []string{priceTestKey}, APIKeyConfigs: []config.APIKeyConfig{{Key: priceTestKey, RelativePrice: price}}}
+	}
+	path, cm := newPriceTestManager(t, config.Config{
+		Upstream:     []config.UpstreamConfig{fixture("shared", "https://same.example.test", &low), fixture("separate", "https://other.example.test", &separate)},
+		ChatUpstream: []config.UpstreamConfig{fixture("shared", "https://same.example.test/v1", &high)},
+	})
+	cfg := cm.GetConfig()
+	chat := cfg.ChatUpstream[0]
+	hash := config.ChannelKeyHash(priceTestKey)
+	r := priceTestRouter(cm)
+	row := priceTestRow(t, r, chat.ChannelUID, hash)
+	if string(row["relativePriceConflict"]) != "true" || string(row["relativePrice"]) != "5" {
+		t.Fatal("legacy conflict must be visible without rewriting its stored value")
+	}
+	if cfg.Upstream[0].RelativePriceForKey(priceTestKey) != nil || chat.RelativePriceForKey(priceTestKey) != nil {
+		t.Fatal("routing must ignore both conflicting values")
+	}
+	if lo, hi := cfg.RelativePriceBounds(); lo != 9 || hi != 9 {
+		t.Fatalf("conflicts influenced normalization: %v..%v", lo, hi)
+	}
+	if w := priceTestBatch(r, priceTestItem(chat.ChannelUID, hash, `,"relativePrice":0,"previousRelativePrice":5`)); w.Code != 200 {
+		t.Fatalf("resolve conflict: %d %s", w.Code, w.Body.String())
+	}
+	if err := cm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cm = openPriceTestManager(t, path)
+	cfg = cm.GetConfig()
+	for _, up := range []config.UpstreamConfig{cfg.Upstream[0], cfg.ChatUpstream[0]} {
+		if p := up.RelativePriceForKey(priceTestKey); p == nil || *p != 0 {
+			t.Fatal("unified price did not survive reload")
+		}
+	}
+	if p := cfg.Upstream[1].RelativePriceForKey(priceTestKey); p == nil || *p != 9 {
+		t.Fatal("update leaked across logical channels")
+	}
+	r = priceTestRouter(cm)
+	if w := priceTestBatch(r, priceTestItem(chat.ChannelUID, hash, `,"relativePrice":null,"previousRelativePrice":0`)); w.Code != 200 {
+		t.Fatalf("clear: %d %s", w.Code, w.Body.String())
+	}
+	cfg = cm.GetConfig()
+	if cfg.Upstream[0].RelativePriceForKey(priceTestKey) != nil || cfg.ChatUpstream[0].RelativePriceForKey(priceTestKey) != nil {
+		t.Fatal("clear left a protocol-specific value")
 	}
 }
 
@@ -408,8 +458,8 @@ func TestChannelKeyRelativePriceManagedRefreshRotationAndReload(t *testing.T) {
 	if row := priceTestRow(t, r, first, hash); string(row["relativePrice"]) != "5" {
 		t.Fatal("managed refresh lost price")
 	}
-	if row := priceTestRow(t, r, second, hash); row["relativePrice"] != nil {
-		t.Fatal("managed refresh copied price to sibling")
+	if row := priceTestRow(t, r, second, hash); string(row["relativePrice"]) != "5" {
+		t.Fatal("managed refresh lost shared price on sibling")
 	}
 	const rotated = "tp-new-test-key"
 	if err := cm.BindManagedAccountMiMoConsole(account, cred, rotated, config.MiMoConsoleCredential{}); err != nil {
@@ -427,8 +477,8 @@ func TestChannelKeyRelativePriceManagedRefreshRotationAndReload(t *testing.T) {
 	if row := priceTestRow(t, r, first, newHash); string(row["relativePrice"]) != "5" {
 		t.Fatal("rotated/hydrated price missing")
 	}
-	if row := priceTestRow(t, r, second, newHash); row["relativePrice"] != nil {
-		t.Fatal("managed rotation copied price to sibling")
+	if row := priceTestRow(t, r, second, newHash); string(row["relativePrice"]) != "5" {
+		t.Fatal("managed rotation lost shared price on sibling")
 	}
 	if err := cm.BlacklistKey("Messages", 0, rotated, "permission_error", ""); err != nil {
 		t.Fatal(err)
@@ -452,7 +502,7 @@ func TestChannelKeyRelativePriceManagedRefreshRotationAndReload(t *testing.T) {
 	}
 }
 
-func TestChannelKeyRelativePriceManagedAdditionDoesNotCopySiblingPrice(t *testing.T) {
+func TestChannelKeyRelativePriceManagedAdditionInheritsSharedPrice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const account = "shared-custom-account"
 	up := config.UpstreamConfig{AccountUID: account, AutoManaged: true, BaseURL: "https://example.test", APIKeys: []string{priceTestKey}}
@@ -469,15 +519,15 @@ func TestChannelKeyRelativePriceManagedAdditionDoesNotCopySiblingPrice(t *testin
 	if err := cm.ApplyAccountChannelChanges(account, []config.AccountChannelUpdate{{ChannelUID: first, Name: up.Name, APIKeys: up.APIKeys}}, []config.AccountChannelAddition{{Kind: "chat", Upstream: seed}}); err != nil {
 		t.Fatal(err)
 	}
-	if row := priceTestRow(t, r, seed.ChannelUID, hash); row["relativePrice"] != nil {
-		t.Fatal("new sibling inherited source price")
+	if row := priceTestRow(t, r, seed.ChannelUID, hash); string(row["relativePrice"]) != "5" {
+		t.Fatal("new sibling did not inherit the shared price")
 	}
 	if got := string(priceTestRow(t, r, first, hash)["relativePrice"]); got != "5" {
 		t.Fatalf("source price after addition = %q", got)
 	}
 }
 
-func TestChannelKeyRelativePriceManagedFullRemovalDoesNotInherit(t *testing.T) {
+func TestChannelKeyRelativePriceManagedReaddUsesStillConfiguredSiblingPrice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const account = "managed-custom-fixture"
 	up := config.UpstreamConfig{AccountUID: account, AutoManaged: true, BaseURL: "https://example.test", APIKeys: []string{priceTestKey, "spare"}}
@@ -486,8 +536,11 @@ func TestChannelKeyRelativePriceManagedFullRemovalDoesNotInherit(t *testing.T) {
 	first, second := cfg.Upstream[0].ChannelUID, cfg.ChatUpstream[0].ChannelUID
 	hash := config.ChannelKeyHash(priceTestKey)
 	r := priceTestRouter(cm)
-	if w := priceTestBatch(r, priceTestItem(first, hash, `,"relativePrice":5`), priceTestItem(second, hash, `,"relativePrice":8`)); w.Code != 200 {
-		t.Fatalf("write = %d %s", w.Code, w.Body.String())
+	if w := priceTestBatch(r, priceTestItem(first, hash, `,"relativePrice":5`), priceTestItem(second, hash, `,"relativePrice":8`)); w.Code != 400 {
+		t.Fatalf("duplicate shared Key write = %d %s", w.Code, w.Body.String())
+	}
+	if w := priceTestBatch(r, priceTestItem(second, hash, `,"relativePrice":8,"previousRelativePrice":null`)); w.Code != 200 {
+		t.Fatalf("shared write = %d %s", w.Code, w.Body.String())
 	}
 	updates := func(keys []string) []config.AccountChannelUpdate {
 		return []config.AccountChannelUpdate{{ChannelUID: first, APIKeys: keys}, {ChannelUID: second, APIKeys: up.APIKeys}}
@@ -506,8 +559,8 @@ func TestChannelKeyRelativePriceManagedFullRemovalDoesNotInherit(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = priceTestRouter(cm)
-	if row := priceTestRow(t, r, first, hash); row["relativePrice"] != nil {
-		t.Fatal("managed re-add inherited deleted price")
+	if row := priceTestRow(t, r, first, hash); string(row["relativePrice"]) != "8" {
+		t.Fatal("managed re-add did not use still-configured sibling price")
 	}
 	if got := string(priceTestRow(t, r, second, hash)["relativePrice"]); got != "8" {
 		t.Fatalf("sibling price = %q", got)

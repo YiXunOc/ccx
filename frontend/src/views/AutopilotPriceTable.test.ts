@@ -44,7 +44,7 @@ function mockFetch(initial = channels(), config = routingConfig) {
         if (writeStatus !== 200) return Response.json({ error: 'request failed' }, { status: writeStatus })
         const { items } = JSON.parse(String(options?.body)) as { items: { channelUid: string; keyHash: string; relativePrice: number | null }[] }
         response = { ...response, channels: response.channels.map(channel => ({ ...channel, keys: channel.keys.map(key => {
-          const item = items.find(row => row.channelUid === key.channelUid && row.keyHash === key.keyHash)
+          const item = items.find(row => row.keyHash === key.keyHash && channel.keys.some(member => member.channelUid === row.channelUid && member.keyHash === row.keyHash))
           return item ? { ...key, relativePrice: item.relativePrice ?? undefined } : key
         }) })) }
         return Response.json({ updated: items.length })
@@ -181,7 +181,7 @@ describe('Autopilot price table', () => {
     wrapper.unmount()
   })
 
-  it('disambiguates a shared key on sibling physical routes and ranks only configured prices, with ties', async () => {
+  it('shows one editable row for a Key shared by sibling protocols', async () => {
     const data = channels(10)
     const grouped = data.channels[0]
     grouped.channelUid = 'logical-group'
@@ -196,36 +196,36 @@ describe('Autopilot price table', () => {
     const panel = wrapper.get('[data-testid="price-panel"]')
     expect(panel.text()).toContain(zh['autopilot.priceTable.active'])
     const rows = panel.findAll('tbody tr')
-    expect(rows.map(row => row.get('[data-testid="price-rank"]').text())).toEqual(['2', '2', '1', '—'])
-    expect(rows[1].text()).toContain('messages')
-    expect(rows[1].get('[data-testid="price-position"]').text()).toBe('1')
-    expect(rows[1].text()).toContain(zh['status.paused'])
-    expect(rows[1].text()).toContain(zh['autopilot.priceTable.keyUnavailable'])
+    expect(rows.map(row => row.get('[data-testid="price-rank"]').text())).toEqual(['2', '1', '—'])
+    expect(panel.find('[data-testid="price-protocol"]').exists()).toBe(false)
     await panel.get('[data-testid="price-search"]').setValue('MASKED-CHAT')
-    expect(panel.findAll('tbody tr')).toHaveLength(2)
-    await panel.get('[data-testid="price-protocol"]').setValue('messages')
     expect(panel.findAll('tbody tr')).toHaveLength(1)
     await panel.get('tbody input:not([type="checkbox"])').setValue('5')
     await panel.get('[data-testid="price-save"]').trigger('click')
     await flushPromises()
     expect(backend.writes()).toEqual([{ items: [{
-      channelUid: 'physical-messages', keyHash: 'hash-chat', relativePrice: 5, previousRelativePrice: 10,
+      channelUid: 'physical-chat', keyHash: 'hash-chat', relativePrice: 5, previousRelativePrice: 10,
     }] }])
     wrapper.unmount()
   })
 
-  it('reflects reordered channel positions from the live facade priority', async () => {
+  it('does not choose a legacy protocol price when same-Key values conflict', async () => {
     const data = channels(10)
-    const [facade] = data.channels[0].protocols
+    const grouped = data.channels[0]
+    grouped.keys.push({ ...grouped.keys[0], channelUid: 'physical-messages', relativePrice: 20 })
     const backend = mockFetch(data)
     const wrapper = await openView()
-    const position = wrapper.get('[data-testid="price-position"]')
-    expect(position.text()).toBe('3')
-    const reordered = { ...facade, priority: 1 }
-    data.channels[0].protocols = [reordered]
-    await wrapper.get('button[prepend-icon="mdi-refresh"]').trigger('click')
+    const panel = wrapper.get('[data-testid="price-panel"]')
+    expect(panel.findAll('tbody tr')).toHaveLength(1)
+    expect(panel.text()).toContain(zh['autopilot.priceTable.conflictingPrices'])
+    expect(panel.get<HTMLInputElement>('tbody input:not([type="checkbox"])').element.value).toBe('')
+    await panel.get('tbody input[type="checkbox"]').setValue(true)
+    await panel.get('[data-testid="price-batch-clear"]').trigger('click')
+    await panel.get('[data-testid="price-save"]').trigger('click')
     await flushPromises()
-    expect(position.text()).toBe('1')
+    expect(backend.writes()).toEqual([{ items: [{
+      channelUid: 'physical-chat', keyHash: 'hash-chat', relativePrice: null, previousRelativePrice: 10,
+    }] }])
     wrapper.unmount()
   })
 

@@ -1759,6 +1759,7 @@ export interface ChannelView {
     keyMask?: string
     enabled: boolean
     relativePrice?: number
+    relativePriceConflict?: boolean
   }[]
   protocols?: {
     channelUid?: string

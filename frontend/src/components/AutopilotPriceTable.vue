@@ -26,13 +26,6 @@
             {{ t('autopilot.priceTable.search') }}
             <input v-model="search" type="search" class="price-field" data-testid="price-search" />
           </label>
-          <label>
-            {{ t('autopilot.priceTable.protocol') }}
-            <select v-model="protocolFilter" class="price-field" data-testid="price-protocol">
-              <option value="">{{ t('autopilot.priceTable.allProtocols') }}</option>
-              <option v-for="protocol in protocols" :key="protocol" :value="protocol">{{ protocol }}</option>
-            </select>
-          </label>
         </div>
         <div class="price-controls mt-3">
           <button type="button" class="price-btn" :disabled="locked || !visibleRows.length" @click="toggleVisible">
@@ -70,11 +63,11 @@
               <tr>
                 <th scope="col">{{ t('autopilot.priceTable.selection') }}</th>
                 <th scope="col">{{ t('autopilot.priceTable.channel') }}</th>
-                <th scope="col">{{ t('autopilot.priceTable.protocol') }}</th>
+
                 <th scope="col">{{ t('autopilot.priceTable.key') }}</th>
                 <th scope="col">{{ t('autopilot.priceTable.price') }}</th>
                 <th scope="col">{{ t('autopilot.priceTable.rank') }}</th>
-                <th scope="col">{{ t('autopilot.priceTable.position') }}</th>
+
                 <th scope="col">{{ t('autopilot.priceTable.status') }}</th>
               </tr>
             </thead>
@@ -90,8 +83,8 @@
                   />
                 </td>
                 <th scope="row">{{ row.channel }}</th>
-                <td>{{ row.protocol }}</td>
-                <td>{{ row.mask }}</td>
+
+                <td>{{ row.mask }}<small v-if="row.conflict" class="text-error d-block">{{ t('autopilot.priceTable.conflictingPrices') }}</small></td>
                 <td>
                   <input
                     class="price-field price-number"
@@ -105,7 +98,7 @@
                   />
                 </td>
                 <td data-testid="price-rank">{{ row.price === null ? '—' : ranks.get(row.price) ?? '—' }}</td>
-                <td data-testid="price-position">{{ row.position ?? '—' }}</td>
+
                 <td>
                   {{ t(statusLabels[row.status ?? ''] ?? 'status.unknown') }}
                   <template v-if="!row.enabled"> · {{ t('autopilot.priceTable.keyUnavailable') }}</template>
@@ -143,13 +136,14 @@ interface PriceRow {
   channelUid: string
   keyHash: string
   channel: string
-  protocol: string
+
   mask: string
   label: string
-  position: number | null
+
   status?: string
   enabled: boolean
   readonly original: number | null
+  conflict: boolean
 }
 
 const statusLabels: Record<string, string> = {
@@ -165,7 +159,7 @@ const rows = ref<PriceRow[]>([])
 const drafts = reactive(new Map<string, { value: string; readonly original: number | null }>())
 const selected = ref(new Set<string>())
 const search = ref('')
-const protocolFilter = ref('')
+
 const batchValue = ref('')
 const loading = ref(false)
 const saving = ref(false)
@@ -190,14 +184,13 @@ function parsePrice(value: string) {
 const batchPrice = computed(() => parsePrice(batchValue.value))
 const editedRows = computed(() => rows.value.map(row => {
   const draft = drafts.get(row.id)
-  const value = draft?.value ?? String(row.original ?? '')
-  return { ...row, draft, value, price: draft ? parsePrice(value) : row.original }
+  const value = draft?.value ?? (row.conflict ? '' : String(row.original ?? ''))
+  return { ...row, draft, value, price: draft ? parsePrice(value) : row.conflict ? null : row.original }
 }))
-const protocols = computed(() => [...new Set(rows.value.map(row => row.protocol))].sort())
+
 const visibleRows = computed(() => {
   const query = search.value.trim().toLowerCase()
-  return editedRows.value.filter(row => (!protocolFilter.value || row.protocol === protocolFilter.value)
-    && row.label.toLowerCase().includes(query))
+  return editedRows.value.filter(row => row.label.toLowerCase().includes(query))
 })
 const selectedVisible = computed(() => visibleRows.value.filter(row => selected.value.has(row.id)))
 const allVisibleSelected = computed(() => visibleRows.value.length > 0 && selectedVisible.value.length === visibleRows.value.length)
@@ -206,8 +199,8 @@ const ranks = computed(() => {
   prices.sort((left, right) => left - right)
   return new Map(prices.map((price, index) => [price, index + 1]))
 })
-const items = computed<ChannelKeyRelativePriceUpdate[]>(() => editedRows.value.flatMap(({ channelUid, keyHash, draft, price }) => {
-  if (!draft || price === draft.original) return []
+const items = computed<ChannelKeyRelativePriceUpdate[]>(() => editedRows.value.flatMap(({ channelUid, keyHash, draft, price, conflict }) => {
+  if (!draft || (!conflict && price === draft.original)) return []
   return [{ channelUid, keyHash, relativePrice: price, previousRelativePrice: draft.original }]
 }))
 const invalidDraft = computed(() => items.value.some(item => Number.isNaN(item.relativePrice)))
@@ -216,7 +209,7 @@ const canSave = computed(() => !locked.value && !invalidDraft.value && items.val
 function edit(row: PriceRow, value: string) {
   const draft = drafts.get(row.id)
   const original = draft ? draft.original : row.original
-  if (value === String(row.original ?? '')) drafts.delete(row.id)
+  if (!row.conflict && value === String(row.original ?? '')) drafts.delete(row.id)
   else drafts.set(row.id, { value, original })
   updated.value = null
 }
@@ -239,35 +232,38 @@ async function load() {
   try {
     const { channels } = await api.getChannelsV2()
     rows.value = (channels ?? []).flatMap((channel) => {
-      const routes = new Map(channel.protocols?.map(route => [route.channelUid, route]))
-      return (channel.keys ?? []).flatMap((key) => {
+      const grouped = new Map<string, PriceRow>()
+      for (const key of channel.keys ?? []) {
         const { channelUid, keyHash } = key
-        if (!channelUid || !keyHash) return []
-        const route = routes.get(channelUid)
+        if (!channelUid || !keyHash) continue
         const name = channel.name || channel.channelUid
-        const protocol = route?.kind ?? '—'
         const mask = key.keyMask || '—'
-        return [{
-          id: JSON.stringify([channelUid, keyHash]), channelUid, keyHash,
-          channel: name, protocol, mask, label: `${name} / ${protocol} / ${mask}`,
-          position: route ? (route.priority || route.index + 1) : null,
-          status: route?.status ?? channel.status,
-          enabled: key.enabled,
-          original: key.relativePrice ?? null,
-        }]
-      })
+        const original = key.relativePrice ?? null
+        const row = grouped.get(keyHash)
+        if (row) {
+          row.enabled ||= key.enabled
+          row.conflict ||= key.relativePriceConflict === true || row.original !== original
+          continue
+        }
+        grouped.set(keyHash, {
+          id: JSON.stringify([channel.channelUid, keyHash]), channelUid, keyHash,
+          channel: name, mask, label: `${name} / ${mask}`,
+          status: channel.status, enabled: key.enabled, original, conflict: key.relativePriceConflict === true,
+        })
+      }
+      return [...grouped.values()]
     })
     const liveRows = new Map(rows.value.map(row => [row.id, row]))
     for (const [id, draft] of drafts) {
       const live = liveRows.get(id)
       // A routine refresh never rebases a pending write onto a newer live price.
-      if (!live || parsePrice(draft.value) === draft.original || refreshRequired.value === 'readbackError' ||
+      if (!live || (!live.conflict && parsePrice(draft.value) === draft.original) || refreshRequired.value === 'readbackError' ||
         (refreshRequired.value === 'stale' && live.original !== draft.original)) drafts.delete(id)
     }
     for (const id of selected.value) {
       if (!liveRows.has(id)) selected.value.delete(id)
     }
-    if (!protocols.value.includes(protocolFilter.value)) protocolFilter.value = ''
+
     loadError.value = false
     writeError.value = ''
     refreshRequired.value = null

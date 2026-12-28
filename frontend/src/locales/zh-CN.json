@@ -1408,6 +1408,7 @@
   "autopilot.priceTable.pending": "{count} 项修改未保存",
   "autopilot.priceTable.saved": "已保存 {count} 个 Key 的价格。",
   "autopilot.priceTable.rankHint": "排名仅按表内相对价格计算，包含未保存的编辑。价格越低排名越靠前，同价并列，未设置不参与排名。实际路由决策请查看路由诊断。",
+  "autopilot.priceTable.conflictingPrices": "历史协议价格不一致，请设置统一值或清空",
   "autopilot.empty.title": "智能路由未配置",
   "autopilot.empty.description": "无法加载 Autopilot 配置，请刷新或检查后端连接。",
   "autopilot.mode.off": "关闭",

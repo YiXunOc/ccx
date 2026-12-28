@@ -51,6 +51,7 @@ type ChannelRouteRefView struct {
 type ChannelKeyView struct {
 	ChannelUID             string                   `json:"channelUid,omitempty"` // physical owner on the admin list
 	RelativePrice          *float64                 `json:"relativePrice,omitempty"`
+	RelativePriceConflict  bool                     `json:"relativePriceConflict,omitempty"`
 	KeyUID                 string                   `json:"keyUid,omitempty"`
 	CredentialUID          string                   `json:"credentialUid,omitempty"`
 	KeyMask                string                   `json:"keyMask,omitempty"`

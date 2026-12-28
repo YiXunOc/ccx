@@ -257,6 +257,7 @@ func mergeKeysIntoBuilder(b *channelViewBuilder, m channelViewMember, now time.T
 			if physicalKeys {
 				kv.ChannelUID = u.ChannelUID
 				kv.RelativePrice = cloneFloat64Value(kc.RelativePrice)
+				kv.RelativePriceConflict = u.relativePriceConflicts[apiKey]
 			}
 			b.keyRows[rowID] = kv
 			b.keyOrder = append(b.keyOrder, rowID)
