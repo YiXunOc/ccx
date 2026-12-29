@@ -4,10 +4,23 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/middleware"
 	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/gin-gonic/gin"
 )
+
+// WithRequestLogCollection snapshots both writers once for a new HTTP request.
+func WithRequestLogCollection(collection *logger.RequestLogCollection, limit int, protocol string, next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		capture := collection.Capture()
+		if capture.Sink == nil {
+			next(c)
+			return
+		}
+		WithRawArchive(capture.Archive, protocol, WithRequestLog(func() *logger.FailedRequestLog { return capture.Sink }, limit, protocol, next))(c)
+	}
+}
 
 func WithRawArchive(store *rawarchive.Store, protocol string, next gin.HandlerFunc) gin.HandlerFunc {
 	if !store.Matches(protocol) {
@@ -23,6 +36,9 @@ func WithRawArchive(store *rawarchive.Store, protocol string, next gin.HandlerFu
 			id := EnsureRequestCorrelation(c)
 			session := store.Start(id, protocol)
 			c.Request = c.Request.WithContext(rawarchive.WithSession(c.Request.Context(), session))
+			if index := failedRequestFromGin(c); index != nil {
+				index.rawIndex = true
+			}
 			ingress := session.Stream(rawarchive.StreamInfo{Boundary: rawarchive.ClientRequest, Encoding: c.GetHeader("Content-Encoding")})
 			if c.Request.Body == nil || c.Request.Body == http.NoBody {
 				ingress.Finish("no_body", 0)

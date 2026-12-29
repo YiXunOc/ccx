@@ -159,20 +159,27 @@ func handleFoldedResponsesStreamSuccess(
 			return nil, nil, err
 		}
 		req = common.WithRequestLogContext(req, c)
+		model, _ := body["model"].(string)
+		req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, "Responses", model, apiKey)
 		roundResp, err := common.SendRequest(req, upstream, envCfg, true, "Responses")
 		if err != nil {
+			finishLog(0, err, nil)
 			return nil, nil, err
 		}
 		if roundResp.StatusCode < 200 || roundResp.StatusCode >= 300 {
-			respBody, _ := io.ReadAll(roundResp.Body)
+			respBody, readErr := io.ReadAll(roundResp.Body)
 			_ = roundResp.Body.Close()
 			respBody = utils.DecompressGzipIfNeeded(roundResp, respBody)
+			finishLog(roundResp.StatusCode, readErr, respBody)
 			return nil, nil, fmt.Errorf("continuation upstream HTTP %d: %s", roundResp.StatusCode, strings.TrimSpace(string(respBody)))
 		}
 		if err := utils.DecompressResponseBodyIfNeeded(roundResp); err != nil {
 			_ = roundResp.Body.Close()
+			finishLog(roundResp.StatusCode, err, nil)
 			return nil, nil, err
 		}
+		// The fold still owns the combined stream outcome; this row records the continuation dispatch.
+		finishLog(roundResp.StatusCode, nil, nil)
 		return roundResp, bodyBytes, nil
 	}
 

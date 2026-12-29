@@ -1142,7 +1142,7 @@ func requestModelsWithKey(ctx context.Context, client *http.Client, candidateURL
 			utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
 		}
 
-		finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, channelType, "", apiKey)
+		req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, channelType, "", apiKey)
 		resp, err := client.Do(req)
 		if err != nil {
 			finishLog(0, err, nil)

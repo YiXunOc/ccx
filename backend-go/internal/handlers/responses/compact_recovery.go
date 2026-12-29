@@ -70,7 +70,7 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		finish(false)
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
-	finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, route.apiType, model, apiKey)
+	req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, route.apiType, model, apiKey)
 	resp, err := common.SendRequest(req, upstream, env, stream, route.apiType)
 	if err != nil {
 		finishLog(0, err, nil)

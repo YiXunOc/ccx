@@ -1,6 +1,7 @@
 package responses
 
 import (
+	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/observability"
 	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/gorilla/websocket"
@@ -13,18 +14,22 @@ const responsesWebSocketArchiveProtocol = "responses.websocket"
 // internal request/response as client traffic.
 type archivedResponsesSocket struct {
 	*websocket.Conn
-	store    *rawarchive.Store
-	archive  *rawarchive.Session
-	sequence uint64
+	collection *logger.RequestLogCollection
+	sink       *logger.FailedRequestLog
+	archive    *rawarchive.Session
+	sequence   uint64
 }
 
 func (c *archivedResponsesSocket) readMessage() (int, []byte, error) {
 	kind, p, err := c.Conn.ReadMessage()
 	c.archive = nil
 	c.sequence = 0
-	if c.store.Matches(responsesWebSocketArchiveProtocol) {
-		c.archive = c.store.Start(observability.NewCorrelationID(), responsesWebSocketArchiveProtocol)
-		if err == nil {
+	c.sink = nil
+	if err == nil && c.collection != nil {
+		capture := c.collection.Capture()
+		c.sink = capture.Sink
+		if capture.Archive.Matches(responsesWebSocketArchiveProtocol) {
+			c.archive = capture.Archive.Start(observability.NewCorrelationID(), responsesWebSocketArchiveProtocol)
 			c.sequence++
 			c.archive.Message(rawarchive.StreamInfo{Boundary: rawarchive.ClientRequest}, kind, c.sequence, p, "message_read")
 		}

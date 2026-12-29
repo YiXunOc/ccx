@@ -17,6 +17,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/metrics"
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/gin-gonic/gin"
@@ -78,11 +79,13 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_empty\",\"status\":\"completed\",\"output\":[]}}\n\n")
 	}))
 	defer upstream.Close()
-	sink, path, env, cm, s := newFailedResponsesFixture(t, upstream.URL)
-	var active atomic.Pointer[logger.FailedRequestLog]
+	_, _, env, cm, s := newFailedResponsesFixture(t, upstream.URL)
+	dir := t.TempDir()
+	collection := logger.NewRequestLogCollection(dir, "app.log")
+	defer collection.Close(context.Background())
 	r := gin.New()
 	done := make(chan struct{})
-	handler := WebSocketHandlerWithRequestLog(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s, active.Load)
+	handler := WebSocketHandlerWithLogCollection(env, cm, session.NewSessionManager(time.Hour, 100, 100000), s, collection)
 	r.GET("/:routePrefix/v1/responses", func(c *gin.Context) { defer close(done); handler(c) })
 	server := httptest.NewServer(r)
 	defer server.Close()
@@ -97,7 +100,9 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = readWebSocketJSONUntilType(t, conn, "response.completed")
-	active.Store(sink)
+	if err := collection.SetEnabled(true, nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, v := range []string{"frame-A", "frame-B"} {
 		if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "gpt-5", "input": v, "client_metadata": map[string]string{"fixture": v}}); err != nil {
 			t.Fatal(err)
@@ -110,10 +115,10 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("bridge did not finish")
 	}
-	if err := sink.Close(context.Background()); err != nil {
+	if err := collection.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Join(dir, "request-logs.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +126,7 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("records=%d", len(lines))
 	}
-	ids := map[string]bool{}
+	ids := map[string]string{}
 	for i, line := range lines {
 		var row struct {
 			Correlation string `json:"correlation_id"`
@@ -133,10 +138,46 @@ func TestFailedRequestWebSocketOriginalFrame(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &row); err != nil {
 			t.Fatal(err)
 		}
-		if row.Correlation == "" || ids[row.Correlation] || row.Request.Transport != "websocket" || row.Request.Body["type"] != "response.create" || row.Request.Body["input"] != []string{"frame-A", "frame-B"}[i] || row.Request.Body["client_metadata"] == nil {
-			t.Fatalf("invalid frame diagnostic %d", i)
+		if row.Correlation == "" || ids[row.Correlation] != "" || row.Request.Transport != "websocket" || row.Request.Body != nil {
+			t.Fatalf("invalid frame index %d", i)
 		}
-		ids[row.Correlation] = true
+		ids[row.Correlation] = []string{"frame-A", "frame-B"}[i]
+	}
+	archiveDir := filepath.Join(dir, logger.RequestArchiveDirectory)
+	files, err := filepath.Glob(filepath.Join(archiveDir, "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m rawarchive.Manifest
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Boundary != rawarchive.ClientRequest {
+			continue
+		}
+		data, err = os.ReadFile(filepath.Join(archiveDir, m.Body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Type, Input    string
+			ClientMetadata map[string]string `json:"client_metadata"`
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			t.Fatal(err)
+		}
+		if ids[m.CorrelationID] == "" || body.Type != "response.create" || body.Input != ids[m.CorrelationID] || body.ClientMetadata["fixture"] != body.Input {
+			t.Fatalf("wrong raw frame for index %s", m.CorrelationID)
+		}
+		delete(ids, m.CorrelationID)
+	}
+	if len(ids) != 0 {
+		t.Fatal("missing indexed WebSocket frames")
 	}
 }
 

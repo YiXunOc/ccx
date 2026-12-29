@@ -151,6 +151,16 @@ func open(opts Options, beforeJob func()) (*Store, error) {
 	return s, nil
 }
 
+// CheckWritable probes the private directory on the management path, not on a proxy request.
+func (s *Store) CheckWritable() error {
+	id := s.prefix + strconv.FormatUint(s.seq.Add(1), 10) + ".tmp"
+	f, err := s.root.OpenFile(id, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Close(), s.root.Remove(id))
+}
+
 func (s *Store) Matches(protocol string) bool {
 	return s != nil && (s.protocols["*"] || s.protocols[protocol])
 }

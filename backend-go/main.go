@@ -46,7 +46,6 @@ import (
 	"github.com/BenedictKing/ccx/internal/quota"
 	"github.com/BenedictKing/ccx/internal/racing"
 	"github.com/BenedictKing/ccx/internal/ratelimit"
-	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/BenedictKing/ccx/internal/thinkingcache"
@@ -405,6 +404,13 @@ func resolveRuntimePaths(opts cliOptions, envCfg *config.EnvConfig) (runtimePath
 	}, nil
 }
 
+func restoreRequestLogCollection(collection *logger.RequestLogCollection, cfg config.AutopilotRoutingConfig) error {
+	if cfg.RequestLogCollectionEnabled && cfg.RequestLogRawConfirmed {
+		return collection.SetEnabled(true, nil)
+	}
+	return collection.MaintainExisting()
+}
+
 func main() {
 	cliOpts, err := parseCLIArgs(os.Args[1:])
 	if err != nil {
@@ -462,14 +468,8 @@ func main() {
 	defer errutil.IgnoreDeferred(cfgManager.Close)
 
 	requestLogs := logger.NewRequestLogCollection(paths.LogDir, envCfg.LogFile)
-	rawArchive, rawArchiveErr := rawarchive.OpenFromEnvironment()
-	if rawArchiveErr != nil {
-		log.Print("[RawArchive] capture is unavailable; check scope and private archive directory")
-	}
-	if cfgManager.GetPersistedAutopilotRouting().RequestLogCollectionEnabled {
-		if err := requestLogs.Enable(cfgManager.EnableRequestLogCollection); err != nil {
-			log.Print("[RequestLog] persisted collection could not start; check log directory")
-		}
+	if err := restoreRequestLogCollection(requestLogs, cfgManager.GetPersistedAutopilotRouting()); err != nil {
+		log.Print("[RequestLog] collection or archive maintenance could not start; check log directory")
 	}
 
 	// 初始化 Guardrails 注册表：credential-masker（最小集）
@@ -1878,7 +1878,7 @@ func main() {
 	}
 
 	withRequestLog := func(protocol string, next gin.HandlerFunc) gin.HandlerFunc {
-		return common.WithRawArchive(rawArchive, protocol, common.WithRequestLog(requestLogs.Sink, envCfg.FailedRequestBodyLimit, protocol, next))
+		return common.WithRequestLogCollection(requestLogs, envCfg.FailedRequestBodyLimit, protocol, next)
 	}
 
 	// 代理端点 - Messages API
@@ -1905,7 +1905,7 @@ func main() {
 	r.POST("/:routePrefix/v1/responses", responsesHandler)
 
 	// Responses WebSocket: 支持 Codex 原生 response.create over WebSocket。
-	responsesWebSocketHandler := responses.WebSocketHandlerWithRequestLog(envCfg, cfgManager, sessionManager, channelScheduler, requestLogs.Sink, rawArchive)
+	responsesWebSocketHandler := responses.WebSocketHandlerWithLogCollection(envCfg, cfgManager, sessionManager, channelScheduler, requestLogs)
 	r.GET("/v1/responses", responsesWebSocketHandler)
 	r.GET("/:routePrefix/v1/responses", responsesWebSocketHandler)
 
@@ -2074,11 +2074,6 @@ func main() {
 			log.Print("[RequestLog] shutdown drain timed out")
 		}
 		logCancel()
-		archiveCtx, archiveCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := rawArchive.Close(archiveCtx); err != nil {
-			log.Print("[RawArchive] shutdown drain timed out; uncommitted files are incomplete")
-		}
-		archiveCancel()
 
 		// 停止远程预置更新器（取消进行中的 HTTP 请求并等待 worker 退出）。
 		presetUpdater.Stop()

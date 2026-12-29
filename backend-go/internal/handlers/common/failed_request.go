@@ -18,6 +18,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/middleware"
 	"github.com/BenedictKing/ccx/internal/observability"
+	"github.com/BenedictKing/ccx/internal/rawarchive"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/gin-gonic/gin"
 )
@@ -32,6 +33,7 @@ const (
 
 type failedRequest struct {
 	sink                      *logger.FailedRequestLog
+	rawIndex                  bool
 	limit                     int
 	started                   time.Time
 	mu                        sync.Mutex
@@ -108,6 +110,7 @@ type failedRecord struct {
 	Time            time.Time       `json:"time"`
 	DurationMS      int64           `json:"duration_ms"`
 	Correlation     string          `json:"correlation_id"`
+	RawArchive      bool            `json:"raw_archive,omitempty"`
 	Outcome         string          `json:"outcome"`
 	Request         failedIngress   `json:"request"`
 	Attempts        []failedAttempt `json:"attempts"`
@@ -197,7 +200,7 @@ func newFailedRequest(sink *logger.FailedRequestLog, limit int, protocol string,
 	if limit <= 0 {
 		limit = 8 << 20
 	}
-	r := &failedRequest{sink: sink, limit: limit, started: time.Now(), ingress: failedIngress{
+	r := &failedRequest{sink: sink, limit: limit, started: time.Now(), rawIndex: rawarchive.FromContext(req.Context()) != nil, ingress: failedIngress{
 		Method: req.Method, Path: req.URL.Path, Protocol: protocol, Transport: "http", CaptureStatus: "not_read",
 		ContentType: req.Header.Get("Content-Type"), ContentEncoding: req.Header.Get("Content-Encoding"), DeclaredLength: req.ContentLength,
 	}}
@@ -219,28 +222,32 @@ func newFailedRequest(sink *logger.FailedRequestLog, limit int, protocol string,
 	return r
 }
 
-func CaptureFailedWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, status int, err error) {
-	recordWebSocketFrame(sink, limit, c, body, "invalid_websocket_frame", status, err)
+func CaptureFailedWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, status int, err error, correlation string) {
+	recordWebSocketFrame(sink, limit, c, body, "invalid_websocket_frame", status, err, correlation)
 }
 
-func RecordWebSocketRequestFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, err error) {
+func RecordWebSocketRequestFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, err error, correlation string) {
 	kind, status := "", http.StatusOK
 	if err != nil {
 		kind, status = "websocket_write_error", http.StatusInternalServerError
 	}
-	recordWebSocketFrame(sink, limit, c, body, kind, status, err)
+	recordWebSocketFrame(sink, limit, c, body, kind, status, err, correlation)
 }
 
-func recordWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, kind string, status int, err error) {
+func recordWebSocketFrame(sink *logger.FailedRequestLog, limit int, c *gin.Context, body []byte, kind string, status int, err error, correlation string) {
 	if sink == nil {
 		return
 	}
 	r := newFailedRequest(sink, limit, "responses", c.Request)
+	r.rawIndex = correlation != ""
 	r.ingress.Transport = "websocket"
 	r.ingress.ContentType = "application/json"
 	r.ingress.DeclaredLength = int64(len(body))
 	r.snapshot(body, "captured")
-	r.finish(c, observability.NewCorrelationID(), failedTerminal{Kind: kind, Status: status, Causes: r.causes(err, "")})
+	if correlation == "" {
+		correlation = observability.NewCorrelationID()
+	}
+	r.finish(c, correlation, failedTerminal{Kind: kind, Status: status, Causes: r.causes(err, "")})
 }
 
 func failedRequestFromGin(c *gin.Context) *failedRequest {
@@ -252,6 +259,10 @@ func failedRequestFromGin(c *gin.Context) *failedRequest {
 func (r *failedRequest) snapshot(body []byte, status string) {
 	r.ingress.BodyBytes = len(body)
 	r.ingress.CaptureStatus = status
+	if r.rawIndex {
+		r.ingress.CaptureStatus = "see_raw_archive"
+		return
+	}
 	if strings.HasPrefix(strings.ToLower(r.ingress.ContentType), "multipart/") {
 		r.ingress.CaptureStatus = "multipart_omitted"
 		return
@@ -343,10 +354,11 @@ func finishFailedAttempt(c *gin.Context, a failedAttempt, kind string, status in
 
 // BeginRequestLogAttempt attaches an independently dispatched upstream call to
 // the owning request, including model discovery workers that never touch Gin.
-func BeginRequestLogAttempt(ctx context.Context, channel, protocol, model, secret string) func(int, error, []byte) {
+func BeginRequestLogAttempt(req *http.Request, channel, protocol, model, secret string) (*http.Request, func(int, error, []byte)) {
+	ctx := req.Context()
 	r, _ := ctx.Value(requestCaptureContextKey{}).(*failedRequest)
 	if r == nil {
-		return func(int, error, []byte) {}
+		return req, func(int, error, []byte) {}
 	}
 	r.mu.Lock()
 	r.seq++
@@ -354,7 +366,10 @@ func BeginRequestLogAttempt(ctx context.Context, channel, protocol, model, secre
 	r.mu.Unlock()
 	start := time.Now()
 	a := failedAttempt{Sequence: seq, ID: observability.NewCorrelationID(), ChannelUID: channel, Protocol: protocol, Model: model}
-	return func(status int, err error, body []byte) {
+	if rawarchive.FromContext(ctx) != nil {
+		req = req.WithContext(rawarchive.WithAttempt(ctx, a.ID))
+	}
+	return req, func(status int, err error, body []byte) {
 		kind := "success"
 		switch {
 		case errors.Is(err, context.Canceled):
@@ -379,7 +394,9 @@ func (r *failedRequest) appendAttempt(a failedAttempt, kind string, status int, 
 	a.Diagnostic = r.clean(detail, secret)
 	if len(body) > 0 {
 		a.ErrorBodyBytes = len(body)
-		if len(body) > failedDetailLimit {
+		if r.rawIndex {
+			a.ErrorBodyStatus = "see_raw_archive"
+		} else if len(body) > failedDetailLimit {
 			a.ErrorBodyStatus = "over_limit"
 		} else {
 			a.ErrorBody, a.ErrorBodyStatus = r.cleanJSON(body, secret)
@@ -498,7 +515,7 @@ func (r *failedRequest) finish(c *gin.Context, id string, terminal failedTermina
 	}
 	r.ingress.Round = round
 	slices.SortFunc(attempts, func(a, b failedAttempt) int { return a.Sequence - b.Sequence })
-	record := failedRecord{Version: 1, Time: time.Now().UTC(), DurationMS: time.Since(r.started).Milliseconds(), Correlation: id, Outcome: outcome, Request: r.ingress, Attempts: attempts, AttemptsOmitted: omitted, Final: terminal}
+	record := failedRecord{Version: 1, Time: time.Now().UTC(), DurationMS: time.Since(r.started).Milliseconds(), Correlation: id, RawArchive: r.rawIndex, Outcome: outcome, Request: r.ingress, Attempts: attempts, AttemptsOmitted: omitted, Final: terminal}
 	size := len(r.body) + detailBytes + len(terminal.Stack) + 4096
 	for _, cause := range terminal.Causes {
 		size += len(cause.Message)

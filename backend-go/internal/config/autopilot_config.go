@@ -163,6 +163,7 @@ type AutopilotRoutingConfig struct {
 	// 默认 false：保持既有 Priority 覆盖亲和行为；true 时仅在当前模式生成的正常可尝试候选内优先亲和。
 	AffinityPriorityEnabled     bool `json:"affinityPriorityEnabled"`
 	RequestLogCollectionEnabled bool `json:"requestLogCollectionEnabled"`
+	RequestLogRawConfirmed      bool `json:"requestLogRawConfirmed,omitempty"`
 }
 
 // IsLogicalChannelIdentityEnabled 返回 LogicalChannel 身份透传是否启用。
@@ -1070,20 +1071,17 @@ func (cm *ConfigManager) SetAffinityPriorityEnabled(enabled bool) error {
 	return nil
 }
 
-// EnableRequestLogCollection persists the enabled state at startup.
-func (cm *ConfigManager) EnableRequestLogCollection() error {
-	return cm.SetRequestLogCollectionEnabled(true)
-}
-
-// SetRequestLogCollectionEnabled persists explicit enable/disable state.
+// SetRequestLogCollectionEnabled persists an explicit operator decision for raw capture.
+// A legacy enabled bit alone does not authorize writing unredacted bodies.
 func (cm *ConfigManager) SetRequestLogCollectionEnabled(enabled bool) error {
 	cm.mu.Lock()
-	if cm.config.AutopilotRouting.RequestLogCollectionEnabled == enabled {
+	if cm.config.AutopilotRouting.RequestLogCollectionEnabled == enabled && cm.config.AutopilotRouting.RequestLogRawConfirmed == enabled {
 		cm.mu.Unlock()
 		return nil
 	}
 	candidate := cm.config
 	candidate.AutopilotRouting.RequestLogCollectionEnabled = enabled
+	candidate.AutopilotRouting.RequestLogRawConfirmed = enabled
 	if err := cm.saveConfigLocked(candidate); err != nil {
 		cm.mu.Unlock()
 		return err

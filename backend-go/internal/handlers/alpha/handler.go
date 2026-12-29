@@ -251,7 +251,7 @@ func tryAlphaWithKey(
 	utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
 	req = common.WithRequestLogContext(req, c)
 
-	finishLog := common.BeginRequestLogAttempt(req.Context(), upstream.ChannelUID, "Responses", "", apiKey)
+	req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, "Responses", "", apiKey)
 	resp, err := common.SendRequest(req, upstream, envCfg, false, "Alpha")
 	if err != nil {
 		finishLog(0, err, nil)
