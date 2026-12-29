@@ -29,6 +29,7 @@ func Handler(envCfg *config.EnvConfig, cfgManager *config.ConfigManager, channel
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 
 		startTime := time.Now()
 

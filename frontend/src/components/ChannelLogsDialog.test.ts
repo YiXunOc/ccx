@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import ChannelLogsDialog from './ChannelLogsDialog.vue'
 const VChip = defineComponent({ props: { tag: { type: String, default: 'span' } }, template: '<component :is="tag"><slot /></component>' })
 
-const mocks = vi.hoisted(() => ({ getChannelLogs: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getChannelLogs: vi.fn(), getRequestAttempts: vi.fn() }))
 vi.mock('../services/api', () => ({ api: mocks }))
 vi.mock('../i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('../composables/useGlobalTick', () => ({ useGlobalTick: () => ({ onTick: vi.fn(), start: vi.fn(), stop: vi.fn() }) }))
@@ -14,7 +14,7 @@ const slot = defineComponent({ template: '<div><slot /></div>' })
 async function mountSelectionLogs(logs: Record<string, unknown>[]) {
   mocks.getChannelLogs.mockResolvedValue({ logs: logs.map(log => ({ timestamp: '2026-01-01', model: 'test', status: 'completed', ...log })) })
   const stubs = Object.fromEntries(['VDialog', 'VCard', 'VCardTitle', 'VCardText', 'VBtnToggle', 'VBtn', 'VList', 'VListItem', 'VListItemTitle', 'VExpandTransition'].map(name => [name, slot]))
-  const wrapper = mount(ChannelLogsDialog, { props: { modelValue: false, channelIndex: 0, channelName: 'test', channelType: 'messages' }, global: { components: { VChip }, stubs: { ...stubs, VTooltip: true, VProgressCircular: true, VAlert: true, VIcon: true, VDivider: true, AutopilotTraceDetailDialog: true } } })
+  const wrapper = mount(ChannelLogsDialog, { props: { modelValue: false, channelIndex: 0, channelName: 'test', channelType: 'messages' }, global: { components: { VChip }, stubs: { ...stubs, VTooltip: true, VProgressCircular: true, VAlert: true, VIcon: true, VDivider: true, AutopilotTraceDetailDialog: true, RequestAttemptsDialog: true } } })
   await wrapper.setProps({ modelValue: true })
   await flushPromises()
   return wrapper
@@ -81,6 +81,38 @@ describe('ChannelLogsDialog usage', () => {
     for (const [i, key] of ['total', 'input', 'output', 'cacheRead'].entries()) {
       expect(wrapper.text()).toContain('channelLogs.tokens.' + key + ' ' + values[i])
     }
+    wrapper.unmount()
+  })
+})
+
+describe('ChannelLogsDialog request chain', () => {
+  it('keeps the latest result and shows errors instead of a permanent spinner', async () => {
+    const pending = new Map<string, (value: unknown) => void>()
+    mocks.getRequestAttempts.mockImplementation((_kind: string, id: string) =>
+      new Promise((resolve) => pending.set(id, resolve))
+    )
+    const wrapper = await mountSelectionLogs([
+      { requestId: 'one', requestCorrelationId: 'first' },
+      { requestId: 'two', requestCorrelationId: 'second' }
+    ])
+    const links = wrapper.findAll('.log-item button').filter(node => node.text() === 'channelLogs.requestChain')
+    expect(links).toHaveLength(2)
+    await links[0].trigger('click')
+    await links[1].trigger('click')
+    const dialog = wrapper.findComponent({ name: 'RequestAttemptsDialog' })
+    expect(dialog.props()).toMatchObject({ modelValue: true, loading: true })
+    const ids = mocks.getRequestAttempts.mock.calls.map(call => call[1])
+    const [older, newer] = ids.slice(-2)
+    const newerResult = { requestCorrelationId: newer, attempts: [] }
+    pending.get(newer)?.(newerResult)
+    await flushPromises()
+    pending.get(older)?.({ requestCorrelationId: older, attempts: [] })
+    await flushPromises()
+    expect(dialog.props()).toMatchObject({ data: newerResult, loading: false, error: false })
+    mocks.getRequestAttempts.mockRejectedValueOnce(new Error('network unavailable'))
+    dialog.vm.$emit('refresh')
+    await flushPromises()
+    expect(dialog.props()).toMatchObject({ data: null, loading: false, error: true })
     wrapper.unmount()
   })
 })

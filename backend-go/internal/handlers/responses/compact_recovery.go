@@ -19,7 +19,7 @@ import (
 // sendCompactAttempt qualifies the final outbound model/key, not a candidate.
 // The two leases are settled on the actual upstream result, independently of
 // any native-to-local fallback that follows this attempt.
-func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiKey, model string, route compactRoute, env *config.EnvConfig, stream bool) (*http.Response, error, *compactError, func(bool)) {
+func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiKey, model string, route compactRoute, env *config.EnvConfig, stream bool, trace *common.RequestLifecycleTrace) (*http.Response, error, *compactError, func(bool)) {
 	req = common.WithRequestModelConstraint(req, model)
 	if err := common.ValidateRequestModelConstraint(req); err != nil {
 		return nil, nil, compactModelMismatch(err), nil
@@ -71,7 +71,7 @@ func sendCompactAttempt(req *http.Request, upstream *config.UpstreamConfig, apiK
 		return nil, nil, &compactError{status: http.StatusServiceUnavailable, shouldFailover: true, notSent: true}, nil
 	}
 	req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, route.apiType, model, apiKey)
-	resp, err := common.SendRequest(req, upstream, env, stream, route.apiType)
+	resp, err := common.SendRequestWithLifecycleTrace(req, upstream, env, stream, route.apiType, trace)
 	if err != nil {
 		finishLog(0, err, nil)
 		if errors.Is(err, common.ErrRequestModelMismatch) {

@@ -43,6 +43,7 @@ func Handler(
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 
 		operation := extractOperation(c.Request.URL.Path)
 		if operation == "" {

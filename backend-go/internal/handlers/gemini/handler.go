@@ -34,6 +34,7 @@ func Handler(
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 
 		startTime := time.Now()
 

@@ -1696,6 +1696,12 @@ func main() {
 		apiGroup.GET("/vectors/models/stats/history", handlers.GetModelStatsHistory(vectorsMetricsManager))
 		apiGroup.GET("/vectors/channels/:id/logs", handlers.GetChannelLogs(channelScheduler.GetChannelLogStore(scheduler.ChannelKindVectors), cfgManager, scheduler.ChannelKindVectors, channelScheduler.GetVectorsMetricsManager()))
 
+		// The request chain spans execution protocols; every entry uses the same lookup.
+		requestAttempts := handlers.GetRequestAttempts(channelScheduler.GetAllChannelLogStores())
+		for _, kind := range []string{"messages", "responses", "gemini", "chat", "images", "vectors"} {
+			apiGroup.GET("/"+kind+"/requests/:correlationId/attempts", requestAttempts)
+		}
+
 		// 逻辑渠道管理 API（任务 #11）
 		logicalchannels.RegisterRoutes(apiGroup, cfgManager, channelScheduler)
 

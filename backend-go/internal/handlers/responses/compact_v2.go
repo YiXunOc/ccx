@@ -69,18 +69,19 @@ func tryLocalCompactV2WithAllKeys(
 			break
 		}
 
-		attemptStart := time.Now()
 		keyUpstream := compactUpstreamForKey(upstream, apiKey)
-		success, compactErr := tryLocalCompactV2WithKey(c, keyUpstream, apiKey, targetModel, bodyBytes, envCfg, sessionManager, route)
 		metricsKey := metrics.GenerateMetricsIdentityKey(keyUpstream.BaseURL, apiKey, route.metricsService)
+		trace, recordLog := common.NewDispatchedChannelLog(c, channelLogStore, physicalRoute, metricsKey, upstream.Name,
+			targetModel, requestModel, apiKey, keyUpstream.BaseURL, route.apiType, "summarize", "Responses")
+		success, compactErr := tryLocalCompactV2WithKey(c, keyUpstream, apiKey, targetModel, bodyBytes, envCfg, sessionManager, route, trace)
 		if success {
-			common.RecordChannelLog(channelLogStore, metricsKey, route.index, targetModel, requestModel, http.StatusOK, time.Since(attemptStart).Milliseconds(), true, apiKey, keyUpstream.BaseURL, "", route.apiType, attempt > 0, upstream.Name)
+			recordLog(http.StatusOK, true, "")
 			route.manager.RecordSuccessWithUsage(keyUpstream.BaseURL, apiKey, route.metricsService, targetModel, nil)
 			return true, apiKey, nil
 		}
-
 		if compactErr != nil {
 			lastErr = compactErr
+			recordLog(compactErr.status, false, compactErr.errorInfo())
 			if compactErr.notSent {
 				if compactErr.shouldFailover {
 					failedKeys[apiKey] = true
@@ -89,7 +90,7 @@ func tryLocalCompactV2WithAllKeys(
 				c.Data(compactErr.status, "application/json", compactErr.body)
 				return true, "", nil
 			}
-			common.RecordChannelLog(channelLogStore, metricsKey, route.index, targetModel, requestModel, compactErr.status, time.Since(attemptStart).Milliseconds(), false, apiKey, keyUpstream.BaseURL, compactErr.errorInfo(), route.apiType, attempt > 0, upstream.Name)
+
 			route.manager.RecordFailureWithClass(keyUpstream.BaseURL, apiKey, route.metricsService, targetModel, compactFailureClass(compactErr.status, "", compactErr.body))
 			if compactErr.shouldFailover {
 				failedKeys[apiKey] = true
@@ -112,6 +113,7 @@ func tryLocalCompactV2WithKey(
 	envCfg *config.EnvConfig,
 	sessionManager *session.SessionManager,
 	route compactRoute,
+	trace *common.RequestLifecycleTrace,
 ) (bool, *compactError) {
 	var originalReq types.ResponsesRequest
 	if err := json.Unmarshal(bodyBytes, &originalReq); err != nil {
@@ -133,7 +135,7 @@ func tryLocalCompactV2WithKey(
 	}
 	req = common.WithRequestLogContext(req, c)
 
-	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, targetModel, route, envCfg, originalReq.Stream)
+	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, targetModel, route, envCfg, originalReq.Stream, trace)
 	common.SetCompactAttemptTelemetry(c, targetModel, denied == nil && (resp != nil || err != nil))
 	if finish != nil {
 		defer finish(false)

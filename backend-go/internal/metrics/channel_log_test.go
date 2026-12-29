@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -34,11 +35,24 @@ func TestChannelLogStoreRecordAndGet(t *testing.T) {
 	}
 }
 
+func TestChannelLogStoreGetByCorrelationSortsByAttempt(t *testing.T) {
+	store := NewChannelLogStore()
+	store.Record("key-b", &ChannelLog{RequestID: "b2", RequestCorrelationID: "corr-1", AttemptSeq: 2, StartTime: time.Now().Add(-3 * time.Second)})
+	store.Record("key-a", &ChannelLog{RequestID: "a1", RequestCorrelationID: "corr-1", AttemptSeq: 1, StartTime: time.Now()})
+	store.Record("key-c", &ChannelLog{RequestID: "c1", RequestCorrelationID: "corr-2", AttemptSeq: 1})
+
+	logs := store.GetByCorrelation("corr-1")
+	if len(logs) != 2 || logs[0].RequestID != "a1" || logs[1].RequestID != "b2" {
+		t.Fatalf("correlated attempts = %+v, want a1,b2", logs)
+	}
+	if got := store.GetByCorrelation("missing"); len(got) != 0 {
+		t.Fatalf("missing correlation = %+v, want empty", got)
+	}
+}
+
 func TestChannelLogStoreGetMerged(t *testing.T) {
 	store := NewChannelLogStore()
 	now := time.Now()
-
-	// key-a: 2 条
 	store.Record("key-a", &ChannelLog{RequestID: "r1", Timestamp: now.Add(-2 * time.Second)})
 	store.Record("key-a", &ChannelLog{RequestID: "r2", Timestamp: now.Add(-1 * time.Second)})
 
@@ -253,5 +267,25 @@ func TestChannelLogStoreRemoveSkipsInflightAtOtherKeys(t *testing.T) {
 	}
 	if actualKey != "key-b" {
 		t.Fatalf("r-pending2 actualKey = %s, want key-b", actualKey)
+	}
+}
+
+func TestChannelLogCorrelationIndexIsBoundedByRetention(t *testing.T) {
+	store := NewChannelLogStore()
+	for i := 0; i < 3*maxChannelLogs; i++ {
+		id := fmt.Sprint(i)
+		store.Record("bucket", &ChannelLog{RequestID: id, RequestCorrelationID: id, Status: StatusCompleted})
+	}
+	if len(store.correlations) != maxChannelLogs || len(store.GetByCorrelation("0")) != 0 {
+		t.Fatalf("evicted correlations retained: %d", len(store.correlations))
+	}
+	store.Remove([]string{"bucket"})
+	if len(store.correlations) != 0 {
+		t.Fatal("bucket deletion left orphaned index entries")
+	}
+	store.Record("bucket", &ChannelLog{RequestID: "restart", RequestCorrelationID: "restart", Status: StatusCompleted})
+	store.ClearAll()
+	if len(store.correlations) != 0 {
+		t.Fatal("clear left orphaned index entries")
 	}
 }

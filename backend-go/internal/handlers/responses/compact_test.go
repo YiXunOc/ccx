@@ -765,6 +765,9 @@ func TestCompactHandler_MultiChannelFailoverRecordsFailedChannelLogs(t *testing.
 	if successLogs[0].StatusCode != http.StatusOK {
 		t.Fatalf("success channel status = %d, want %d", successLogs[0].StatusCode, http.StatusOK)
 	}
+	if failedLogs[1].IsRetry || !failedLogs[0].IsRetry || !successLogs[0].IsRetry {
+		t.Error("only the first compact attempt should be unmarked; local and cross-channel fallback should be retries")
+	}
 
 	failedMetrics := sch.GetResponsesMetricsManager().ToResponseMultiURL(0, []string{failedUpstream.URL}, []string{"sk-fail"}, "responses", 0)
 	if failedMetrics.RequestCount != 2 || failedMetrics.FailureCount != 2 {
@@ -774,5 +777,49 @@ func TestCompactHandler_MultiChannelFailoverRecordsFailedChannelLogs(t *testing.
 	successMetrics := sch.GetResponsesMetricsManager().ToResponseMultiURL(1, []string{successUpstream.URL}, []string{"sk-ok"}, "responses", 0)
 	if successMetrics.RequestCount != 1 || successMetrics.SuccessCount != 1 {
 		t.Fatalf("success channel metrics = %+v, want requestCount=1 successCount=1", successMetrics)
+	}
+}
+
+func TestCompactAttemptVisibleBeforeUpstreamResponds(t *testing.T) {
+	for _, v2 := range []bool{false, true} {
+		name := "native"
+		if v2 {
+			name = "v2"
+		}
+		t.Run(name, func(t *testing.T) {
+			const key = "fixture-compact-live"
+			var store *metrics.ChannelLogStore
+			var metricsKey string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rows := store.Get(metricsKey)
+				if len(rows) != 1 || rows[0].AttemptSeq != 1 || rows[0].RequestCorrelationID == "" || rows[0].RequestTerminal || rows[0].CompletedAt != nil {
+					t.Errorf("outbound log is not visible before reply: %+v", rows)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if v2 {
+					_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"resp_compact","status":"completed","output":[]}`)
+			}))
+			defer upstream.Close()
+			service := "responses"
+			if v2 {
+				service = "openai"
+			}
+			router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{Name: "live", BaseURL: upstream.URL, APIKeys: []string{key}, ServiceType: service, Status: "active"}})
+			store = sch.GetChannelLogStore(scheduler.ChannelKindResponses)
+			metricsKey = metrics.GenerateMetricsIdentityKey(upstream.URL, key, service)
+			var w *httptest.ResponseRecorder
+			if v2 {
+				w = performResponsesHandlerRequest(t, router, `{"model":"gpt-5","input":[{"type":"message","role":"user","content":"hello"},{"type":"compaction_trigger"}]}`)
+			} else {
+				w = performCompactRequest(t, router, `{"model":"gpt-5","input":"hello"}`)
+			}
+			rows := store.Get(metricsKey)
+			if w.Code != http.StatusOK || len(rows) != 1 || rows[0].Status != metrics.StatusCompleted || !rows[0].RequestTerminal || rows[0].ExpectedAttemptCount != 1 {
+				t.Fatalf("response %d; terminal log: %+v", w.Code, rows)
+			}
+		})
 	}
 }

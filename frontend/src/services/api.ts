@@ -23,6 +23,7 @@ import type {
   ChannelKeyRelativePriceUpdate,
   ChannelLogsResponse,
   ChannelMetrics,
+  RequestAttemptsResponse,
   ChannelModelsRequest,
   ChannelPlacement,
   ChannelSequenceEntry,
@@ -719,6 +720,10 @@ export class ApiService {
 
   async getChannelLogs(type: 'messages' | 'responses' | 'gemini' | 'chat' | 'images' | 'vectors', channelId: number): Promise<ChannelLogsResponse> {
     return this.request(`/${type}/channels/${channelId}/logs`)
+  }
+
+  async getRequestAttempts(type: 'messages' | 'responses' | 'gemini' | 'chat' | 'images' | 'vectors', correlationId: string): Promise<RequestAttemptsResponse> {
+    return this.request(`/${type}/requests/${encodeURIComponent(correlationId)}/attempts`)
   }
 
   async diagnoseSchedulerSelection(type: 'messages' | 'responses' | 'gemini' | 'chat' | 'images' | 'vectors', payload: SchedulerDiagnoseRequest): Promise<SchedulerDiagnoseResponse> {

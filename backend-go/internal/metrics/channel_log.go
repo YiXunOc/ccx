@@ -28,37 +28,61 @@ func (s *ChannelLogStore) UpdateUsage(metricsKey, requestID string, usage *types
 	})
 }
 
+// RequestDeliveryOutcome describes the client-visible logical request, independently of HTTP headers.
+type RequestDeliveryOutcome string
+
+const (
+	DeliveryCompleted   RequestDeliveryOutcome = "completed"
+	DeliveryFailed      RequestDeliveryOutcome = "failed"
+	DeliveryCancelled   RequestDeliveryOutcome = "cancelled"
+	DeliveryOutputLimit RequestDeliveryOutcome = "output_limit"
+	DeliveryUnknown     RequestDeliveryOutcome = "unknown"
+)
+
 // ChannelLog 单次上游请求日志
 type ChannelLog struct {
 	Usage *ChannelLogUsage `json:"usage,omitempty"`
 
-	RequestID               string    `json:"requestId"` // 请求唯一标识
-	ChannelIndex            int       `json:"-"`         // 创建时的渠道索引（不序列化，仅用于内部排查）
-	ChannelName             string    `json:"-"`         // 创建时的渠道名称（不序列化，用于共享 metricsKey 日志归属）
-	MetricsKey              string    `json:"-"`         // 指标身份键（不序列化，仅用于日志分桶）
-	Timestamp               time.Time `json:"timestamp"`
-	Model                   string    `json:"model"`                             // 实际使用的模型（重定向后）
-	OriginalModel           string    `json:"originalModel,omitempty"`           // 原始请求模型（仅当重定向时有值）
-	Operation               string    `json:"operation,omitempty"`               // Images 端点（generations/edits/variations）
-	OriginalReasoningEffort string    `json:"originalReasoningEffort,omitempty"` // 原始请求的思考强度
-	ActualReasoningEffort   string    `json:"actualReasoningEffort,omitempty"`   // 实际发往上游的思考强度
-	EffortDecisionSource    string    `json:"effortDecisionSource,omitempty"`    // autopilot | client | passthrough
-	EffortClampedByClient   bool      `json:"effortClampedByClient,omitempty"`   // true if effort clamped by client upper bound
-	MappingFailReason       string    `json:"mappingFailReason,omitempty"`       // 自动映射未命中原因（fail-open 透传原始模型时非空）
-	StatusCode              int       `json:"statusCode"`
-	DurationMs              int64     `json:"durationMs"`
-	Success                 bool      `json:"success"`
-	KeyMask                 string    `json:"keyMask"`
-	BaseURL                 string    `json:"baseUrl"`
-	ErrorInfo               string    `json:"errorInfo"`
-	IsRetry                 bool      `json:"isRetry"`
-	RequestKind             string    `json:"requestKind,omitempty"`   // 客户端进入 CCX 的请求协议
-	InterfaceType           string    `json:"interfaceType"`           // 实际发往上游的目标协议
-	RequestSource           string    `json:"requestSource,omitempty"` // 请求来源（proxy/capability_test）
-	SelectionReason         string    `json:"selectionReason,omitempty"`
-	SelectionTraceSummary   string    `json:"selectionTraceSummary,omitempty"`
-	RacingRole              string    `json:"racingRole,omitempty"`   // 竞速角色（primary/shadow，空=未参与竞速）
-	RacingStatus            string    `json:"racingStatus,omitempty"` // 竞速结果（won/lost）
+	RequestID                string                 `json:"requestId"` // 请求唯一标识
+	ChannelIndex             int                    `json:"-"`         // 创建时的渠道索引（不序列化，仅用于内部排查）
+	ChannelName              string                 `json:"-"`         // 创建时的渠道名称（不序列化，用于共享 metricsKey 日志归属）
+	MetricsKey               string                 `json:"-"`         // 指标身份键（不序列化，仅用于日志分桶）
+	Timestamp                time.Time              `json:"timestamp"`
+	Model                    string                 `json:"model"`                             // 实际使用的模型（重定向后）
+	OriginalModel            string                 `json:"originalModel,omitempty"`           // 原始请求模型（仅当重定向时有值）
+	Operation                string                 `json:"operation,omitempty"`               // Images 端点（generations/edits/variations）
+	OriginalReasoningEffort  string                 `json:"originalReasoningEffort,omitempty"` // 原始请求的思考强度
+	ActualReasoningEffort    string                 `json:"actualReasoningEffort,omitempty"`   // 实际发往上游的思考强度
+	EffortDecisionSource     string                 `json:"effortDecisionSource,omitempty"`    // autopilot | client | passthrough
+	EffortClampedByClient    bool                   `json:"effortClampedByClient,omitempty"`   // true if effort clamped by client upper bound
+	MappingFailReason        string                 `json:"mappingFailReason,omitempty"`       // 自动映射未命中原因（fail-open 透传原始模型时非空）
+	StatusCode               int                    `json:"statusCode"`
+	DurationMs               int64                  `json:"durationMs"`
+	Success                  bool                   `json:"success"`
+	KeyMask                  string                 `json:"keyMask"`
+	BaseURL                  string                 `json:"baseUrl"`
+	ErrorInfo                string                 `json:"errorInfo"`
+	IsRetry                  bool                   `json:"isRetry"`
+	AttemptSeq               int                    `json:"attemptSeq,omitempty"`
+	RetryCount               int                    `json:"retryCount,omitempty"`
+	ChannelRetryCount        int                    `json:"channelRetryCount,omitempty"`
+	AttemptKind              string                 `json:"attemptKind,omitempty"`
+	RetryOfRequestID         string                 `json:"retryOfRequestId,omitempty"`
+	ParallelGroupID          string                 `json:"parallelGroupId,omitempty"`
+	RequestTerminal          bool                   `json:"requestTerminal,omitempty"`
+	ExpectedAttemptCount     int                    `json:"expectedAttemptCount,omitempty"`
+	RequestFinalHTTPStatus   int                    `json:"-"`
+	RequestFinalOutcome      RequestDeliveryOutcome `json:"-"`
+	RequestRetryCount        int                    `json:"-"`
+	RequestChannelRetryCount int                    `json:"-"`
+	ChannelUID               string                 `json:"channelUid,omitempty"`
+	RequestKind              string                 `json:"requestKind,omitempty"`   // 客户端进入 CCX 的请求协议
+	InterfaceType            string                 `json:"interfaceType"`           // 实际发往上游的目标协议
+	RequestSource            string                 `json:"requestSource,omitempty"` // 请求来源（proxy/capability_test）
+	SelectionReason          string                 `json:"selectionReason,omitempty"`
+	SelectionTraceSummary    string                 `json:"selectionTraceSummary,omitempty"`
+	RacingRole               string                 `json:"racingRole,omitempty"`   // 竞速角色（primary/shadow，空=未参与竞速）
+	RacingStatus             string                 `json:"racingStatus,omitempty"` // 竞速结果（won/lost）
 
 	// 请求生命周期状态
 	Status      string     `json:"status"`                // pending/connecting/first_byte/streaming/completed/failed/cancelled
@@ -123,15 +147,17 @@ func isTerminalStatus(status string) bool {
 // ChannelLogStore 渠道日志存储（内存环形缓冲区）。
 // 分桶键与指标统计保持一致：metricsKey = identity(baseURL, apiKey, serviceType)。
 type ChannelLogStore struct {
-	mu               sync.RWMutex
-	logs             map[string][]*ChannelLog // key: metricsKey
-	requestLocations map[string]string        // requestID -> current metricsKey；仅跟踪在途请求
+	mu           sync.RWMutex
+	logs         map[string][]*ChannelLog          // key: metricsKey
+	inFlight     map[string]*ChannelLog            // Includes evicted pending logs until completion or explicit deletion.
+	correlations map[string]map[string]*ChannelLog // correlationID -> requestID -> log
 }
 
 func NewChannelLogStore() *ChannelLogStore {
 	return &ChannelLogStore{
-		logs:             make(map[string][]*ChannelLog),
-		requestLocations: make(map[string]string),
+		logs:         make(map[string][]*ChannelLog),
+		inFlight:     make(map[string]*ChannelLog),
+		correlations: make(map[string]map[string]*ChannelLog),
 	}
 }
 
@@ -142,45 +168,106 @@ func (s *ChannelLogStore) Record(metricsKey string, log *ChannelLog) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordLocked(metricsKey, log)
+}
+
+func (s *ChannelLogStore) recordLocked(metricsKey string, log *ChannelLog) {
 	if log != nil {
 		log.MetricsKey = metricsKey
+		if log.RequestCorrelationID != "" && log.RequestID != "" {
+			entries := s.correlations[log.RequestCorrelationID]
+			if entries == nil {
+				entries = make(map[string]*ChannelLog)
+				s.correlations[log.RequestCorrelationID] = entries
+			}
+			entries[log.RequestID] = log
+		}
 		if log.RequestID != "" {
 			if !isTerminalStatus(log.Status) {
-				s.requestLocations[log.RequestID] = metricsKey
+				s.inFlight[log.RequestID] = log
 			} else {
-				delete(s.requestLocations, log.RequestID)
+				delete(s.inFlight, log.RequestID)
 			}
 		}
 	}
 	s.logs[metricsKey] = append(s.logs[metricsKey], log)
 	if len(s.logs[metricsKey]) > maxChannelLogs {
+		for _, evicted := range s.logs[metricsKey][:len(s.logs[metricsKey])-maxChannelLogs] {
+			s.unindexCorrelation(evicted)
+		}
 		s.logs[metricsKey] = s.logs[metricsKey][len(s.logs[metricsKey])-maxChannelLogs:]
 	}
 }
 
-// Remove 删除指定 metricsKey 集合对应的日志桶与在途请求位置。
-func (s *ChannelLogStore) Remove(metricsKeys []string) {
-	if len(metricsKeys) == 0 {
+// unindexCorrelation is called under the store lock.
+func (s *ChannelLogStore) unindexCorrelation(entry *ChannelLog) {
+	if entry == nil || entry.RequestCorrelationID == "" {
 		return
 	}
+	entries := s.correlations[entry.RequestCorrelationID]
+	if entries[entry.RequestID] != entry {
+		return
+	}
+	delete(entries, entry.RequestID)
+	if len(entries) == 0 {
+		delete(s.correlations, entry.RequestCorrelationID)
+	}
+}
 
+// Remove deletes entire buckets, including any evicted in-flight attempts.
+func (s *ChannelLogStore) Remove(metricsKeys []string) {
+	s.RemoveChannel(metricsKeys, "", "")
+}
+
+// RemoveChannel additionally deletes only the specified channel's rows from
+// shared buckets. Drop their in-flight entries under the same lock as Complete.
+func (s *ChannelLogStore) RemoveChannel(exclusiveKeys []string, channelUID, channelName string) {
+	if len(exclusiveKeys) == 0 && channelUID == "" && channelName == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	removeSet := make(map[string]struct{}, len(metricsKeys))
-	for _, metricsKey := range metricsKeys {
-		if metricsKey == "" {
-			continue
+	exclusive := make(map[string]bool, len(exclusiveKeys))
+	for _, key := range exclusiveKeys {
+		if key != "" {
+			exclusive[key] = true
 		}
-		removeSet[metricsKey] = struct{}{}
-		delete(s.logs, metricsKey)
 	}
-	if len(removeSet) == 0 || len(s.requestLocations) == 0 {
-		return
+	matches := func(log *ChannelLog) bool {
+		if log == nil {
+			return false
+		}
+		if channelUID != "" && log.ChannelUID != "" {
+			return log.ChannelUID == channelUID
+		}
+		return channelName != "" && log.ChannelName == channelName
 	}
-	for requestID, metricsKey := range s.requestLocations {
-		if _, shouldRemove := removeSet[metricsKey]; shouldRemove {
-			delete(s.requestLocations, requestID)
+	if channelUID != "" || channelName != "" {
+		for key, rows := range s.logs {
+			if exclusive[key] {
+				continue
+			}
+			kept := rows[:0]
+			for _, row := range rows {
+				if matches(row) {
+					s.unindexCorrelation(row)
+				} else {
+					kept = append(kept, row)
+				}
+			}
+			clear(rows[len(kept):])
+			s.logs[key] = kept
+		}
+	}
+	for key := range exclusive {
+		for _, row := range s.logs[key] {
+			s.unindexCorrelation(row)
+		}
+		delete(s.logs, key)
+	}
+	for id, log := range s.inFlight {
+		if exclusive[log.MetricsKey] || matches(log) {
+			delete(s.inFlight, id)
 		}
 	}
 }
@@ -206,13 +293,57 @@ func (s *ChannelLogStore) ClearAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.logs = make(map[string][]*ChannelLog)
-	s.requestLocations = make(map[string]string)
+	s.inFlight = make(map[string]*ChannelLog)
+	s.correlations = make(map[string]map[string]*ChannelLog)
 }
 
 func (s *ChannelLogStore) Get(metricsKey string) []*ChannelLog {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return copyLogsNewestFirst(s.logs[metricsKey], maxChannelLogs)
+}
+
+// FinalizeCorrelation stamps retained attempts with the request-wide count.
+func (s *ChannelLogStore) FinalizeCorrelation(correlationID string, expected, httpStatus, retries, channelRetries int, outcome RequestDeliveryOutcome) {
+	if s == nil || correlationID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, log := range s.correlations[correlationID] {
+		if log.AttemptSeq > 0 {
+			log.RequestTerminal = true
+			log.ExpectedAttemptCount = expected
+			log.RequestFinalHTTPStatus = httpStatus
+			log.RequestFinalOutcome = outcome
+			log.RequestRetryCount = retries
+			log.RequestChannelRetryCount = channelRetries
+		}
+	}
+}
+
+// GetByCorrelation returns all attempts of one logical request across channel buckets.
+func (s *ChannelLogStore) GetByCorrelation(correlationID string) []*ChannelLog {
+	if s == nil || correlationID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	entries := s.correlations[correlationID]
+	logs := make([]*ChannelLog, 0, len(entries))
+	for _, entry := range entries {
+		if entry != nil {
+			copyEntry := *entry
+			logs = append(logs, &copyEntry)
+		}
+	}
+	s.mu.RUnlock()
+	sort.SliceStable(logs, func(i, j int) bool {
+		if logs[i].AttemptSeq != logs[j].AttemptSeq && (logs[i].AttemptSeq > 0 || logs[j].AttemptSeq > 0) {
+			return logs[i].AttemptSeq < logs[j].AttemptSeq
+		}
+		return logs[i].StartTime.Before(logs[j].StartTime)
+	})
+	return logs
 }
 
 func (s *ChannelLogStore) GetMerged(metricsKeys []string) []*ChannelLog {
@@ -292,41 +423,45 @@ const (
 	UpdateMissingDeleted
 )
 
-// Update 更新指定请求日志（通过 RequestID 匹配）。
-// 优先使用在途请求 metricsKey 定位；若请求已不在途，则区分为淘汰或删除。
-// 返回值为 (状态, 当前实际 metricsKey)。
-func (s *ChannelLogStore) Update(metricsKey string, requestID string, updateFn func(*ChannelLog)) (UpdateStatus, string) {
+// Update applies lifecycle changes to an in-flight log, including one no longer
+// visible in the ring. An evicted log is only reinserted by Complete.
+func (s *ChannelLogStore) Update(metricsKey, requestID string, updateFn func(*ChannelLog)) (UpdateStatus, string) {
+	return s.update(metricsKey, requestID, updateFn, false)
+}
+
+// Complete settles and, if necessary, restores an evicted in-flight log using
+// the same lock as Remove/ClearAll. A deleted request cannot be restored.
+func (s *ChannelLogStore) Complete(metricsKey, requestID string, updateFn func(*ChannelLog)) {
+	s.update(metricsKey, requestID, updateFn, true)
+}
+
+func (s *ChannelLogStore) update(metricsKey, requestID string, updateFn func(*ChannelLog), restore bool) (UpdateStatus, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if requestID == "" {
+	log := s.inFlight[requestID]
+	if log == nil {
 		return UpdateMissingDeleted, ""
 	}
-
-	actualMetricsKey, tracking := s.requestLocations[requestID]
-	if !tracking {
-		return UpdateMissingDeleted, ""
+	if log.MetricsKey != "" {
+		metricsKey = log.MetricsKey
 	}
-	if actualMetricsKey == "" {
-		actualMetricsKey = metricsKey
-	}
-
-	logs, ok := s.logs[actualMetricsKey]
+	logs, ok := s.logs[metricsKey]
 	if !ok {
-		delete(s.requestLocations, requestID)
+		delete(s.inFlight, requestID)
 		return UpdateMissingDeleted, ""
 	}
-
-	for i := range logs {
-		if logs[i] != nil && logs[i].RequestID == requestID {
-			updateFn(logs[i])
-			if isTerminalStatus(logs[i].Status) {
-				delete(s.requestLocations, requestID)
-			}
-			return UpdateFound, actualMetricsKey
+	updateFn(log)
+	terminal := isTerminalStatus(log.Status)
+	if terminal {
+		delete(s.inFlight, requestID)
+	}
+	for _, row := range logs {
+		if row == log {
+			return UpdateFound, metricsKey
 		}
 	}
-
-	// 仍被标记为在途，但已不在缓冲区中，说明是环形缓冲淘汰。
-	return UpdateMissingEvicted, actualMetricsKey
+	if terminal && restore {
+		s.recordLocked(metricsKey, log)
+	}
+	return UpdateMissingEvicted, metricsKey
 }

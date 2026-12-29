@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/errutil"
@@ -49,6 +48,7 @@ func Handler(
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 
 		bodyBytes, err := common.ReadRequestBody(c, envCfg.MaxRequestBodySize)
 		if err != nil {
@@ -103,12 +103,7 @@ func handleSingleChannel(
 		if err != nil {
 			break
 		}
-		attemptStart := time.Now()
-		handled, status, body := tryAlphaWithKey(c, upstream, apiKey, bodyBytes, envCfg, operation)
-		metricsKey := metrics.GenerateMetricsIdentityKey(upstream.BaseURL, apiKey, alphaMetricsServiceType)
-		common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, "", operation,
-			status, time.Since(attemptStart).Milliseconds(), handled, apiKey, upstream.BaseURL,
-			"", "Responses", attempt > 0, upstream.Name)
+		handled, status, body := tryAlphaWithKey(c, upstream, channelIndex, apiKey, bodyBytes, envCfg, operation, channelLogStore)
 		if handled {
 			return
 		}
@@ -204,12 +199,7 @@ func tryAlphaChannelWithAllKeys(
 		if err != nil {
 			break
 		}
-		attemptStart := time.Now()
-		handled, status, body := tryAlphaWithKey(c, upstream, apiKey, bodyBytes, envCfg, operation)
-		metricsKey := metrics.GenerateMetricsIdentityKey(upstream.BaseURL, apiKey, alphaMetricsServiceType)
-		common.RecordChannelLog(channelLogStore, metricsKey, channelIndex, "", operation,
-			status, time.Since(attemptStart).Milliseconds(), handled, apiKey, upstream.BaseURL,
-			"", "Responses", attempt > 0, upstream.Name)
+		handled, status, body := tryAlphaWithKey(c, upstream, channelIndex, apiKey, bodyBytes, envCfg, operation, channelLogStore)
 		if handled {
 			return true, apiKey, status, body
 		}
@@ -227,10 +217,11 @@ func tryAlphaChannelWithAllKeys(
 func tryAlphaWithKey(
 	c *gin.Context,
 	upstream *config.UpstreamConfig,
+	channelIndex int,
 	apiKey string,
 	bodyBytes []byte,
 	envCfg *config.EnvConfig,
-	operation string) (bool, int, []byte) {
+	operation string, channelLogStore *metrics.ChannelLogStore) (bool, int, []byte) {
 	targetURL := buildAlphaURL(upstream, c)
 	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -252,9 +243,17 @@ func tryAlphaWithKey(
 	req = common.WithRequestLogContext(req, c)
 
 	req, finishLog := common.BeginRequestLogAttempt(req, upstream.ChannelUID, "Responses", "", apiKey)
-	resp, err := common.SendRequest(req, upstream, envCfg, false, "Alpha")
+	route := scheduler.ChannelRouteRef{Kind: string(scheduler.ChannelKindResponses), Index: channelIndex, ChannelUID: upstream.ChannelUID}
+	metricsKey := metrics.GenerateMetricsIdentityKey(upstream.BaseURL, apiKey, alphaMetricsServiceType)
+	trace, finishChannelLog := common.NewDispatchedChannelLog(c, channelLogStore, route, metricsKey, upstream.Name, "", "", apiKey, upstream.BaseURL, "Responses", operation, "alpha")
+	resp, err := common.SendRequestWithLifecycleTrace(req, upstream, envCfg, false, "Alpha", trace)
 	if err != nil {
 		finishLog(0, err, nil)
+		status, info := 0, err.Error()
+		if c.Request.Context().Err() != nil {
+			status = 499
+		}
+		finishChannelLog(status, false, info)
 		common.RequestLogf(c, "[Alpha] %s 请求失败: %v", operation, err)
 		return false, 0, nil
 	}
@@ -269,6 +268,7 @@ func tryAlphaWithKey(
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		finishChannelLog(resp.StatusCode, false, resp.Status)
 		shouldFailover, _ := common.ShouldRetryWithNextKey(resp.StatusCode, respBody, "Responses")
 		// 404 = 上游未实现 alpha 端点（中转站常态），也允许换渠道尝试
 		if !shouldFailover && resp.StatusCode != http.StatusNotFound {
@@ -280,6 +280,11 @@ func tryAlphaWithKey(
 		return false, resp.StatusCode, respBody
 	}
 
+	if readErr != nil {
+		finishChannelLog(resp.StatusCode, false, readErr.Error())
+	} else {
+		finishChannelLog(resp.StatusCode, true, "")
+	}
 	utils.ForwardResponseHeaders(resp.Header, c.Writer)
 	c.Data(resp.StatusCode, "application/json", respBody)
 	return true, resp.StatusCode, respBody

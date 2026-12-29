@@ -362,6 +362,7 @@ func tryLocalCompactWithKey(
 	envCfg *config.EnvConfig,
 	sessionManager *session.SessionManager,
 	route compactRoute,
+	trace *common.RequestLifecycleTrace,
 ) (bool, *compactError) {
 	// 解析原始请求判断 stream
 	var originalReq types.ResponsesRequest
@@ -389,7 +390,7 @@ func tryLocalCompactWithKey(
 	req = common.WithRequestLogContext(req, c)
 
 	// 发送请求
-	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, targetModel, route, envCfg, stream)
+	resp, err, denied, finish := sendCompactAttempt(req, upstream, apiKey, targetModel, route, envCfg, stream, trace)
 	common.SetCompactAttemptTelemetry(c, targetModel, denied == nil && (resp != nil || err != nil))
 	if finish != nil {
 		defer finish(false)

@@ -292,6 +292,10 @@ func TestSoftTrialFlushedHeadersBudgetFailureAndFallback(t *testing.T) {
 	if got == nil || got.FailureCount != 1 || got.SuccessCount != 0 || got.ConsecutiveFailures != 1 || got.CircuitState != metrics.CircuitStateClosed || !m.ModelCircuit().IsAvailable("ch_target", metrics.ModelCircuitKeyHash("fixture-target"), "gpt-5") {
 		t.Fatalf("trial failure/breaker attribution=%+v", got)
 	}
+	rows := env.scheduler.GetChannelLogStore(scheduler.ChannelKindResponses).GetByCorrelation(common.EnsureRequestCorrelation(c))
+	if len(rows) != 2 || rows[0].AttemptSeq != 1 || rows[1].AttemptSeq != 2 || rows[1].AttemptKind != "channel_fallback" || rows[1].RetryOfRequestID != rows[0].RequestID || !rows[1].RequestTerminal {
+		t.Fatalf("trial/fallback attempt chain: %+v", rows)
+	}
 	normalMetrics := m.GetKeyMetrics(normal.URL, "fixture-normal", "responses")
 	if normalMetrics == nil || normalMetrics.SuccessCount != 1 || normalMetrics.FailureCount != 0 {
 		t.Fatalf("fallback attribution=%+v", normalMetrics)

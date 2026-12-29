@@ -147,6 +147,12 @@ func (w *racingBranchWriter) Size() int {
 	return len(w.buf)
 }
 
+func (w *racingBranchWriter) isCommitted() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.committed && !w.discarded
+}
+
 func (w *racingBranchWriter) Written() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

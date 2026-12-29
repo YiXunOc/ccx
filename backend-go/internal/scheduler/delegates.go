@@ -193,6 +193,13 @@ func (s *ChannelScheduler) GetChannelLogStore(kind ChannelKind) *metrics.Channel
 	}
 }
 
+// GetAllChannelLogStores returns every execution-protocol log store for request correlation queries.
+func (s *ChannelScheduler) GetAllChannelLogStores() []*metrics.ChannelLogStore {
+	if s == nil {
+		return nil
+	}
+	return []*metrics.ChannelLogStore{s.messagesChannelLogStore, s.responsesChannelLogStore, s.geminiChannelLogStore, s.chatChannelLogStore, s.imagesChannelLogStore, s.vectorsChannelLogStore}
+}
 func (s *ChannelScheduler) GetMetricsManagerForRoute(route ChannelRouteRef) *metrics.MetricsManager {
 	return s.getMetricsManager(ChannelKind(route.Kind))
 }
@@ -300,8 +307,7 @@ func (s *ChannelScheduler) DeleteChannelMetrics(upstream *config.UpstreamConfig,
 	}
 }
 
-// DeleteChannelLogs 删除渠道的独占日志数据（内存态）。
-// 与 DeleteChannelMetrics 口径一致：仅删除不再被其他存活渠道引用的 metricsKey 对应的日志桶。
+// DeleteChannelLogs 删除渠道日志（内存态）。仅清空独占桶；共享桶按渠道身份删除。
 // 前置条件：调用此方法前，被删除的渠道应已从 config 中移除。
 func (s *ChannelScheduler) DeleteChannelLogs(upstream *config.UpstreamConfig, kind ChannelKind) {
 	if upstream == nil {
@@ -339,11 +345,9 @@ func (s *ChannelScheduler) DeleteChannelLogs(upstream *config.UpstreamConfig, ki
 	}
 
 	channelLogStore := s.GetChannelLogStore(kind)
-	if channelLogStore != nil && len(exclusiveMetricsKeys) > 0 {
-		channelLogStore.Remove(exclusiveMetricsKeys)
-		log.Printf("[%s-Delete] 渠道 %s 的 %d 个独占日志桶已清理", prefix, upstream.Name, len(exclusiveMetricsKeys))
-	} else {
-		log.Printf("[%s-Delete] 渠道 %s 的日志数据被其他渠道共享，已保留", prefix, upstream.Name)
+	if channelLogStore != nil {
+		channelLogStore.RemoveChannel(exclusiveMetricsKeys, upstream.ChannelUID, upstream.Name)
+		log.Printf("[%s-Delete] 渠道 %s 的日志已清理（%d 个独占日志桶，保留共享桶的其他渠道日志）", prefix, upstream.Name, len(exclusiveMetricsKeys))
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/handlers"
 	"github.com/BenedictKing/ccx/internal/handlers/common"
 	"github.com/BenedictKing/ccx/internal/logger"
 	"github.com/BenedictKing/ccx/internal/metrics"
@@ -245,6 +246,52 @@ func TestFailedRequestEmptyStream(t *testing.T) {
 				if strings.Contains(text, secret) {
 					t.Fatal("credential leaked")
 				}
+			}
+		})
+	}
+}
+
+func TestRequestChainStreamDeliveryOutcome(t *testing.T) {
+	tests := []struct{ name, terminalEvent, wantEvent, wantOutcome string }{
+		{"missing terminal", "", "response.incomplete", "failed"},
+		{"upstream incomplete", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"upstream_error"}}}`, "response.incomplete", "failed"},
+		{"output limit", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, "response.incomplete", "output_limit"},
+		{"completed", `{"type":"response.completed","response":{"id":"resp_ok","status":"completed","output":[]}}`, "response.completed", "completed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial output\"}\n\n")
+				if tc.terminalEvent != "" {
+					fmt.Fprintf(w, "data: %s\n\n", tc.terminalEvent)
+				}
+			}))
+			defer upstream.Close()
+			_, _, env, cm, sch := newFailedResponsesFixture(t, upstream.URL)
+			router := gin.New()
+			router.POST("/v1/responses", Handler(env, cm, session.NewSessionManager(time.Hour, 100, 100000), sch))
+			router.GET("/attempts/:correlationId", handlers.GetRequestAttempts(sch.GetAllChannelLogStores()))
+			reply := performResponsesHandlerRequest(t, router, `{"model":"gpt-5","stream":true,"input":"hello"}`)
+			if reply.Code != 200 || !strings.Contains(reply.Body.String(), "partial output") || !strings.Contains(reply.Body.String(), tc.wantEvent) {
+				t.Fatalf("unexpected stream: status=%d body=%s", reply.Code, reply.Body.String())
+			}
+			rows := sch.GetChannelLogStore(scheduler.ChannelKindResponses).Get(metrics.GenerateMetricsIdentityKey(upstream.URL, "upstream-fixture-key", "responses"))
+			if len(rows) != 1 || rows[0].RequestCorrelationID == "" {
+				t.Fatalf("missing stream attempt")
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest("GET", "/attempts/"+rows[0].RequestCorrelationID, nil))
+			var payload struct {
+				Terminal, Complete bool
+				FinalStatusCode    int
+				FinalOutcome       string
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !payload.Terminal || !payload.Complete || payload.FinalStatusCode != 200 || payload.FinalOutcome != tc.wantOutcome {
+				t.Fatalf("stream chain: %+v, want complete chain, outcome=%s and HTTP 200", payload, tc.wantOutcome)
 			}
 		})
 	}

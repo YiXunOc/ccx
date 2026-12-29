@@ -193,6 +193,18 @@
                 <code class="text-caption bg-surface pa-1 rounded log-inline-code log-key-mask">{{ row.log.keyMask }}</code>
                 <code v-if="row.log.baseUrl" class="text-caption bg-surface pa-1 rounded log-inline-code log-base-url" :title="row.log.baseUrl">{{ row.log.baseUrl }}</code>
                 <v-chip v-if="row.log.isRetry" size="small" color="warning" variant="tonal">{{ t('channelLogs.retry') }}</v-chip>
+                <v-chip
+                  v-if="row.log.requestCorrelationId"
+                  size="small"
+                  color="secondary"
+                  variant="outlined"
+                  prepend-icon="mdi-source-branch"
+                  tag="button"
+                  type="button"
+                  @click.stop="openRequestAttempts(row.log)"
+                >
+                  {{ t('channelLogs.requestChain') }}
+                </v-chip>
                 <template v-if="calculateDurations(row.log)">
                   <span v-if="calculateDurations(row.log)!.connectMs !== null" class="text-medium-emphasis log-meta">
                     {{ t('channelLogs.duration.connect') }} {{ formatDurationSeconds(calculateDurations(row.log)!.connectMs!) }}
@@ -279,15 +291,24 @@
     :trace-uid="autopilotDetailTraceUid"
     :upstream-request-kind="autopilotDetailUpstreamRequestKind"
   />
+  <RequestAttemptsDialog
+    :model-value="requestAttemptsOpen"
+    :data="requestAttempts"
+    :loading="requestAttemptsLoading"
+    :error="requestAttemptsError"
+    @update:model-value="closeRequestAttempts"
+    @refresh="fetchRequestAttempts"
+  />
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
-import { api, type ChannelBreakerEvidence, type ChannelKind, type ChannelLogEntry, type ChannelProtocolRoute } from '../services/api'
+import { api, type ChannelBreakerEvidence, type ChannelKind, type ChannelLogEntry, type ChannelProtocolRoute, type RequestAttemptsResponse } from '../services/api'
 import { useI18n } from '../i18n'
 import { useGlobalTick } from '../composables/useGlobalTick'
 import { writeClipboardText } from '../utils/clipboard'
 import AutopilotTraceDetailDialog from './AutopilotTraceDetailDialog.vue'
+import RequestAttemptsDialog from './RequestAttemptsDialog.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -310,6 +331,12 @@ const autoRefresh = ref(true)
 const expandedGroupKey = ref<string | null>(null)
 const expandedLogKey = ref<string | null>(null)
 const copiedLogKey = ref<string | null>(null)
+const requestAttemptsOpen = ref(false)
+const requestAttempts = ref<RequestAttemptsResponse | null>(null)
+const requestAttemptsLoading = ref(false)
+const requestAttemptsError = ref(false)
+let requestAttemptsCorrelationId = ''
+let requestAttemptsGeneration = 0
 let copyLogResetTimer: ReturnType<typeof setTimeout> | null = null
 
 // 日志视图过滤：全部（组可展开看尝试明细）/ 仅最终交付（折叠组行，不展开明细）/ 含竞速放大（仅竞速相关组）
@@ -345,6 +372,39 @@ const logsTick = useGlobalTick(3000, 'ChannelLogs')
 let pollingActive = false
 const startPolling = () => { pollingActive = true }
 const stopPolling = () => { pollingActive = false }
+
+function openRequestAttempts(log: ChannelLogEntry) {
+  if (!log.requestCorrelationId) return
+  requestAttemptsCorrelationId = log.requestCorrelationId
+  requestAttemptsOpen.value = true
+  void fetchRequestAttempts()
+}
+
+function closeRequestAttempts(open = false) {
+  if (open) return
+  requestAttemptsOpen.value = false
+  requestAttemptsCorrelationId = ''
+  requestAttemptsGeneration++
+  requestAttempts.value = null
+  requestAttemptsLoading.value = false
+  requestAttemptsError.value = false
+}
+
+async function fetchRequestAttempts() {
+  if (!requestAttemptsCorrelationId) return
+  const generation = ++requestAttemptsGeneration
+  requestAttempts.value = null
+  requestAttemptsError.value = false
+  requestAttemptsLoading.value = true
+  try {
+    const data = await api.getRequestAttempts(props.channelType, requestAttemptsCorrelationId)
+    if (generation === requestAttemptsGeneration) requestAttempts.value = data
+  } catch {
+    if (generation === requestAttemptsGeneration) requestAttemptsError.value = true
+  } finally {
+    if (generation === requestAttemptsGeneration) requestAttemptsLoading.value = false
+  }
+}
 
 const copyLogEntry = async (log: ChannelLogEntry, key: string) => {
   try {
@@ -621,11 +681,13 @@ watch(() => props.modelValue, (open) => {
     if (autoRefresh.value) startPolling()
   } else {
     stopPolling()
+    closeRequestAttempts()
   }
 })
 
 // 对话框打开状态下切换渠道时重新加载
 watch([() => props.channelIndex, () => props.channelType, () => props.protocolRoutes], () => {
+  closeRequestAttempts()
   if (props.modelValue) {
     logs.value = []
     expandedGroupKey.value = null
@@ -655,6 +717,7 @@ watch(() => props.modelValue, (open) => {
 // Esc 关闭由 Vuetify 原生按 overlay 栈处理（仅关最上层，内嵌 Trace 详情对话框同开时不连环关闭）
 
 onUnmounted(() => {
+  closeRequestAttempts()
   stopPolling()
   if (copyLogResetTimer) clearTimeout(copyLogResetTimer)
 })

@@ -210,6 +210,7 @@ func runSoftTrial(c *gin.Context, selection *scheduler.SelectionResult, trial *s
 	expires := time.Now().Add(trial.budget)
 	timer := time.AfterFunc(trial.budget, cancel)
 	defer timer.Stop()
+	ensureAttemptChainState(c)
 	branch := c.Copy()
 	branch.Request = c.Request.Clone(context.WithValue(ctx, softTrialContextKey{}, trial))
 	RestoreRequestBody(branch, GetEffectiveRequestBody(c, nil))

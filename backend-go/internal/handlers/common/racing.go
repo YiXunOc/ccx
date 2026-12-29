@@ -351,6 +351,7 @@ type racingShadowRun struct {
 }
 
 type racingRuns struct {
+	logRound           attemptLogBranch
 	mu                 sync.Mutex
 	gate               *racing.Gate
 	hub                *RacingHub
@@ -411,6 +412,11 @@ func RunRacingAttempt(
 
 	gate := racing.NewGate()
 	setBranchContext(c, gate, racing.RolePrimary, 0)
+	round := newAttemptLogRound(c)
+	primaryLogBranch := round
+	c.Set(attemptBranchKey, &primaryLogBranch)
+	defer c.Set(attemptBranchKey, nil)
+	defer setBranchContext(c, nil, "", 0)
 
 	preference := resolveRequestCostPreference(c, in.CfgManager)
 	if in.Selection.ManualOrderPreference != "" {
@@ -449,6 +455,7 @@ func RunRacingAttempt(
 	origWriter := c.Writer
 	c.Writer = newRacingBranchWriter(origWriter)
 	runs := &racingRuns{
+		logRound:           round,
 		gate:               gate,
 		hub:                hub,
 		in:                 &in,
@@ -474,6 +481,7 @@ func RunRacingAttempt(
 	// 主分支上游请求换绑分支 context（providers 从 c.Request.Context() 取消信号）。
 	origRequest := c.Request
 	c.Request = origRequest.WithContext(primaryBranchCtx)
+	shadowTemplate := c.Copy() // Snapshot branch inputs before primary execution mutates its context.
 	defer func() {
 		c.Request = origRequest
 		c.Writer = origWriter
@@ -481,7 +489,9 @@ func RunRacingAttempt(
 	}()
 
 	// 阈值定时器：到期复核（客户端断开/已结算/主已出首字）后派影子。
+	spawnDone := make(chan struct{})
 	timer := time.AfterFunc(time.Duration(thresholdMs)*time.Millisecond, func() {
+		defer close(spawnDone)
 		select {
 		case <-clientCtx.Done():
 			return
@@ -495,13 +505,15 @@ func RunRacingAttempt(
 				return
 			}
 		}
-		runs.spawnShadows(c, primaryCost)
+		runs.spawnShadows(shadowTemplate, primaryCost)
 	})
 
 	// 主分支执行。
 	primaryStartedAt := time.Now()
 	result := trySelectedChannel(c, in.Selection)
-	timer.Stop()
+	if !timer.Stop() {
+		<-spawnDone
+	}
 	// 止血只针对非赢家分支：影子已 claim 时固定 CancelExcept(0) 会误杀正在
 	// 透传的赢家（客户端流被切断 context canceled）；无 claim（主分支真实失败）
 	// 时保留在飞影子，由下方结算路径兜底接管。
@@ -531,6 +543,7 @@ func RunRacingAttempt(
 			return win.selection, winResult
 		}
 		result.AlsoFailedRoutes = runs.failedRouteList()
+		result.shadowAttempted = runs.shadowDispatched()
 		result = runs.preferRealShadowFailure(result)
 		return in.Selection, result
 	}
@@ -547,6 +560,7 @@ func RunRacingAttempt(
 		}
 		result.AlsoFailedRoutes = runs.failedRouteList()
 		result = runs.preferRealShadowFailure(result)
+		result.shadowAttempted = runs.shadowDispatched()
 		return in.Selection, result
 	}
 	if !in.IsStream {
@@ -615,6 +629,9 @@ func (r *racingRuns) startShadow(c *gin.Context, sel *scheduler.SelectionResult,
 	r.gate.RegisterCancel(branchID, cancel)
 
 	shadowC := c.Copy()
+	shadowLogBranch := r.logRound
+	shadowLogBranch.shadow = true
+	shadowC.Set(attemptBranchKey, &shadowLogBranch)
 	shadowC.Request = c.Request.WithContext(shadowCtx)
 	// gin 的 Copy() 不复制 Writer（副本 Writer 为 nil）。影子挂独立分支 writer：
 	// pre-commit 写私有缓冲，claim 赢家 Commit 时桥接到真实客户端 writer，
@@ -889,6 +906,17 @@ func (r *racingRuns) failedRouteList() []scheduler.ChannelRouteKey {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]scheduler.ChannelRouteKey(nil), r.failedRouteKeys...)
+}
+
+func (r *racingRuns) shadowDispatched() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, result := range r.results {
+		if result.Attempted {
+			return true
+		}
+	}
+	return false
 }
 
 // preferRealShadowFailure preserves a genuine shadow failure when the primary

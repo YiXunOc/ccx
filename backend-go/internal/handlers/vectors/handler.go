@@ -34,6 +34,7 @@ func Handler(
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 		if channelScheduler == nil {
 			vectorsErrorResponse(c, http.StatusServiceUnavailable, "Vectors scheduler unavailable", "service_unavailable", "service_unavailable")
 			return

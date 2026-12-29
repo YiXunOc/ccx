@@ -19,6 +19,9 @@ func EnsureRequestCorrelation(c *gin.Context) string {
 		return ""
 	}
 	id := c.GetString("ccx.request_correlation_id")
+	if id != "" && observability.Correlation(c.Request.Context()) == id {
+		return id
+	}
 	if id == "" {
 		id = observability.Correlation(c.Request.Context())
 	}

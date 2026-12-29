@@ -3,6 +3,7 @@ package common_test
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"sort"
 	"sync"
@@ -323,6 +324,73 @@ func TestRunRacingAttemptBothFailMergesShadowRoutes(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("AlsoFailedRoutes 应包含影子路由: %+v", result.AlsoFailedRoutes)
+	}
+}
+
+func TestMultiChannelFallbackRetryAfterOnlyShadowDispatched(t *testing.T) {
+	env := racingTestEnv(t, nil)
+	installRacingHub(t, racingCandidateList("ch_second"), racing.Behavior{MaxShadows: 1, StreamFloorMs: 20})
+	shadowStarted := make(chan struct{})
+	store := env.scheduler.GetChannelLogStore(scheduler.ChannelKindMessages)
+	ctx := newRacingGinContext()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer server.Close()
+	send := func(c *gin.Context, sel *scheduler.SelectionResult, success bool) {
+		t.Helper()
+		key := sel.Route.ChannelUID
+		upstream := &config.UpstreamConfig{BaseURL: server.URL}
+		trace, complete := common.NewDispatchedChannelLog(c, store, sel.Route, key, key, "test-model", "", key, server.URL, "Messages", "", "Messages")
+		req := httptest.NewRequest(http.MethodPost, server.URL, nil)
+		req.RequestURI = ""
+		resp, err := common.SendRequestWithLifecycleTrace(req.WithContext(c.Request.Context()), upstream, config.NewEnvConfig(), false, "Messages", trace)
+		if err != nil {
+			t.Errorf("test upstream: %v", err)
+			return
+		}
+		_ = resp.Body.Close()
+		complete(http.StatusOK, success, "")
+	}
+	var thirdCalled bool
+	common.HandleMultiChannelFailover(ctx, &config.EnvConfig{}, env.scheduler,
+		scheduler.ChannelKindMessages, "Messages", "", "test-model", true, "",
+		func(c *gin.Context, sel *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+			route := sel.Route
+			switch route.ChannelUID {
+			case "ch_first":
+				if common.IsFallbackRetry(c) {
+					t.Error("first primary is not a retry")
+				}
+				select {
+				case <-shadowStarted:
+				case <-time.After(time.Second):
+					t.Error("shadow branch did not start")
+				}
+				return common.MultiChannelAttemptResult{Route: route, LastError: errors.New("local rejection")}
+			case "ch_second":
+				if common.IsFallbackRetry(c) {
+					t.Error("same-round shadow is not a retry")
+				}
+				send(c, sel, false)
+				close(shadowStarted)
+				return common.MultiChannelAttemptResult{Route: route, Attempted: true, LastError: errors.New("shadow upstream failure")}
+			default:
+				thirdCalled = true
+				if !common.IsFallbackRetry(c) {
+					t.Error("next round is a retry because the prior shadow dispatched")
+				}
+				send(c, sel, true)
+				c.Status(http.StatusOK)
+				return common.MultiChannelAttemptResult{Route: route, Handled: true, Attempted: true}
+			}
+		}, nil, nil)
+	if !thirdCalled {
+		t.Fatal("third channel was not called")
+	}
+	common.FinishChannelLogRequest(ctx)
+	logs := store.GetByCorrelation(common.EnsureRequestCorrelation(ctx))
+	if len(logs) != 2 || logs[0].AttemptSeq != 1 || logs[0].AttemptKind != "racing_shadow" || logs[0].ParallelGroupID == "" || logs[0].IsRetry || logs[0].RetryOfRequestID != "" ||
+		logs[1].AttemptSeq != 2 || logs[1].AttemptKind != "channel_fallback" || logs[1].RetryOfRequestID != logs[0].RequestID || logs[1].RetryCount != 1 || logs[1].ChannelRetryCount != 1 || !logs[1].RequestTerminal {
+		t.Fatalf("unexpected request chain: %+v", logs)
 	}
 }
 

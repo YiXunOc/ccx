@@ -270,6 +270,13 @@ func TestHandlerFailoverAndUsage(t *testing.T) {
 	if got := atomic.LoadInt32(&attempts); got != 2 {
 		t.Fatalf("attempts = %d, want 2", got)
 	}
+	logs := sch.GetChannelLogStore(scheduler.ChannelKindVectors)
+	for key, wantRetry := range map[string]bool{"sk-bad": false, "sk-good": true} {
+		entries := logs.Get(metrics.GenerateMetricsIdentityKey(upstreamServer.URL, key, "openai"))
+		if len(entries) != 1 || entries[0].IsRetry != wantRetry {
+			t.Errorf("channel log for %s: want one entry with isRetry=%t", key, wantRetry)
+		}
+	}
 }
 
 func TestHandlerInvalidSuccessResponseFailsOver(t *testing.T) {
@@ -310,9 +317,16 @@ func TestHandlerInvalidSuccessResponseFailsOver(t *testing.T) {
 			}))
 			defer primaryServer.Close()
 
+			sch := newVectorsTestScheduler(cfgManager, metrics.NewMetricsManager())
+			logs := sch.GetChannelLogStore(scheduler.ChannelKindVectors)
 			var secondaryAttempts int32
 			secondaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				atomic.AddInt32(&secondaryAttempts, 1)
+				key := metrics.GenerateMetricsIdentityKey("http://"+r.Host, "sk-secondary", "openai")
+				entries := logs.Get(key)
+				if len(entries) != 1 || entries[0].CompletedAt != nil || !entries[0].IsRetry {
+					t.Error("fallback log should already be marked as a retry before the upstream responds")
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","embedding":[0.1],"index":0}],"usage":{"prompt_tokens":1,"total_tokens":1}}`))
 			}))
@@ -337,7 +351,6 @@ func TestHandlerInvalidSuccessResponseFailsOver(t *testing.T) {
 				t.Fatalf("AddVectorsUpstream(primary) error = %v", err)
 			}
 
-			sch := newVectorsTestScheduler(cfgManager, metrics.NewMetricsManager())
 			w := serveVectorsEmbeddingRequest(cfgManager, sch, `{"model":"text-embedding-3-small","input":"hello"}`)
 
 			if w.Code != http.StatusOK {
@@ -351,6 +364,27 @@ func TestHandlerInvalidSuccessResponseFailsOver(t *testing.T) {
 			}
 			if got := atomic.LoadInt32(&secondaryAttempts); got != 1 {
 				t.Fatalf("secondary attempts = %d, want 1", got)
+			}
+
+			primary := logs.Get(metrics.GenerateMetricsIdentityKey(primaryServer.URL, "sk-primary", "openai"))
+			if len(primary) != 1 || primary[0].IsRetry || primary[0].Success {
+				t.Fatalf("primary log should be a non-retry failure: %+v", primary)
+			}
+			secondary := logs.Get(metrics.GenerateMetricsIdentityKey(secondaryServer.URL, "sk-secondary", "openai"))
+			if len(secondary) != 1 || !secondary[0].Success {
+				t.Fatalf("secondary log should be a success: %+v", secondary)
+			}
+			if !secondary[0].IsRetry {
+				t.Error("first attempt on the fallback channel should be marked as a retry")
+			}
+			if cid := primary[0].RequestCorrelationID; cid == "" || secondary[0].RequestCorrelationID != cid {
+				t.Error("primary and fallback logs should share the logical request ID")
+			}
+			if a, b := primary[0], secondary[0]; a.AttemptSeq != 1 || a.AttemptKind != "initial" ||
+				b.AttemptSeq != 2 || b.AttemptKind != "channel_fallback" || b.RetryCount != 1 || b.RetryOfRequestID != a.RequestID ||
+				!b.RequestTerminal || b.ExpectedAttemptCount != 2 {
+				t.Fatalf("invalid attempt chain: A=(%d,%s) B=(%d,%s,%d,%q,terminal=%t,expected=%d)",
+					a.AttemptSeq, a.AttemptKind, b.AttemptSeq, b.AttemptKind, b.RetryCount, b.RetryOfRequestID, b.RequestTerminal, b.ExpectedAttemptCount)
 			}
 		})
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/converters"
 	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/metrics"
 	"github.com/BenedictKing/ccx/internal/session"
 	"github.com/BenedictKing/ccx/internal/thinkingcache"
 	"github.com/BenedictKing/ccx/internal/types"
@@ -780,6 +781,13 @@ func handleStreamSuccess(
 					}
 				} else {
 					writeOutcome = "writer_accepted"
+					if !strings.HasPrefix(failureSummary, "terminal=none ") {
+						outcome := metrics.DeliveryFailed
+						if strings.HasPrefix(failureSummary, "terminal=response.incomplete ") && strings.HasSuffix(failureSummary, " incompleteReason=max_output_tokens") {
+							outcome = metrics.DeliveryOutputLimit
+						}
+						common.SetChannelStreamDeliveryOutcome(c, outcome)
+					}
 					eventsSentCount++
 					if flusher != nil {
 						flusher.Flush()

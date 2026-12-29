@@ -805,7 +805,7 @@ func TryUpstreamWithAllKeys(
 			if trial != nil && (trial.sent || c.Request.Context().Err() != nil) {
 				return false, "", 0, lastFailoverError, nil, lastError
 			}
-			isRetryAttempt := attemptOrdinal > 0 || urlIdx > 0
+			isRetryAttempt := false
 			// 每次 attempt 开始时清除上一轮的 effort 可观测性标记，
 			// 防止 failover 到未产生 resolved target 的 endpoint 时残留旧值。
 			c.Set("effortDecisionSource", "passthrough")
@@ -1307,6 +1307,7 @@ func TryUpstreamWithAllKeys(
 			// 提取代理 Key 掩码（ProxyAuthMiddleware 写入 gin context），用于成本报表按用户维度分组
 			proxyKeyMask := middleware.GetProxyKeyMask(c)
 			logOpts := tryOpts.channelLogOptions
+			logOpts = append(logOpts, WithChannelUID(upstream.ChannelUID))
 			if proxyKeyMask != "" {
 				logOpts = append(logOpts, WithProxyKeyMask(proxyKeyMask))
 			}
@@ -1512,6 +1513,13 @@ func TryUpstreamWithAllKeys(
 			attemptStartedAt = time.Now()
 			lifecycleTrace.OnDispatch = func() {
 				MarkRoutingAttemptDispatched(c)
+				if logRequestID != "" {
+					apply := channelLogDispatch(c, channelLogStore, logRequestID, executionRoute, currentBaseURL, apiKey)
+					channelLogStore.Update(metricsKey, logRequestID, func(log *metrics.ChannelLog) {
+						apply(log)
+						isRetryAttempt = log.IsRetry
+					})
+				}
 				recordManualOrderDispatchCost(c, upstream, apiKey)
 			}
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
@@ -2123,6 +2131,16 @@ func TryUpstreamWithAllKeys(
 			}
 			if downstream, ok := c.Writer.(*downstreamWriter); ok {
 				c.Writer = downstream.ResponseWriter
+			}
+			if err != nil && isStream {
+				outcome := metrics.DeliveryFailed
+				switch {
+				case errors.Is(err, ErrStreamOutputLimit):
+					outcome = metrics.DeliveryOutputLimit
+				case isClientSideError(err):
+					outcome = metrics.DeliveryCancelled
+				}
+				SetChannelStreamDeliveryOutcome(c, outcome)
 			}
 			finishPayloadAttempt(c, payloadObserver, err, resp.StatusCode, payloadWriteBefore)
 			channelLogStore.UpdateUsage(metricsKey, logRequestID, usage)

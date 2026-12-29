@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/errutil"
@@ -63,6 +62,7 @@ func CompactHandler(
 		if c.IsAborted() {
 			return
 		}
+		defer common.FinishChannelLogRequest(c)
 		common.EnsureRequestCorrelation(c)
 
 		// 读取请求体
@@ -250,9 +250,9 @@ func tryCompactChannelWithAllKeys(
 	if upstream == nil || len(upstream.APIKeys) == 0 {
 		return false, ""
 	}
+	common.EnsureRequestCorrelation(c)
 	route := newCompactRoute(channelScheduler, physicalRoute, upstream)
 	var nativeErr *compactError
-	outbound := 0
 	for _, local := range []bool{false, true} {
 		if !local && needsLocalCompact(upstream) {
 			continue
@@ -281,19 +281,16 @@ func tryCompactChannelWithAllKeys(
 				continue
 			}
 			target := actual
-			attemptStart := time.Now()
 			metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, route.metricsService)
-			recordLog := func(status int, success bool, errorInfo string) {
-				common.RecordChannelLog(route.logs, metricsKey, route.index, target, requestModel, status, time.Since(attemptStart).Milliseconds(), success, apiKey, baseURL, errorInfo, route.apiType, outbound > 0, upstream.Name)
-				outbound++
-			}
+			trace, recordLog := common.NewDispatchedChannelLog(c, route.logs, physicalRoute, metricsKey, upstream.Name,
+				target, requestModel, apiKey, baseURL, route.apiType, "summarize", "Responses")
 			var success bool
 			var compactErr *compactError
 			if local {
-				success, compactErr = tryLocalCompactWithKey(c, keyUpstream, apiKey, target, bodyBytes, envCfg, sessionManager, route)
+				success, compactErr = tryLocalCompactWithKey(c, keyUpstream, apiKey, target, bodyBytes, envCfg, sessionManager, route, trace)
 			} else {
 				var fallback bool
-				success, compactErr, fallback = tryNativeCompact(c, keyUpstream, apiKey, requestModel, target, bodyBytes, envCfg, route, func(status int, body []byte, retryAfter string) {
+				success, compactErr, fallback = tryNativeCompact(c, keyUpstream, apiKey, requestModel, target, bodyBytes, envCfg, route, trace, func(status int, body []byte, retryAfter string) {
 					route.manager.RecordFailureWithClass(baseURL, apiKey, route.metricsService, target, compactFailureClass(status, retryAfter, body))
 					recordLog(status, false, string(body))
 				})
@@ -311,6 +308,7 @@ func tryCompactChannelWithAllKeys(
 			if compactErr == nil {
 				continue
 			}
+			recordLog(compactErr.status, false, compactErr.errorInfo())
 			if !compactErr.notSent {
 				class := metrics.FailureClassNonRetryable
 				if compactErr.shouldFailover {
@@ -318,7 +316,6 @@ func tryCompactChannelWithAllKeys(
 					class = compactFailureClass(compactErr.status, "", compactErr.body)
 				}
 				route.manager.RecordFailureWithClass(baseURL, apiKey, route.metricsService, target, class)
-				recordLog(compactErr.status, false, compactErr.errorInfo())
 				nativeErr = nil
 			}
 			if !compactErr.shouldFailover {
@@ -342,6 +339,7 @@ func tryNativeCompact(
 	bodyBytes []byte,
 	envCfg *config.EnvConfig,
 	route compactRoute,
+	trace *common.RequestLifecycleTrace,
 	recordNativeFailure func(int, []byte, string),
 ) (bool, *compactError, bool) {
 	if targetModel != requestModel {
@@ -364,7 +362,7 @@ func tryNativeCompact(
 	utils.ApplyCustomHeaders(request.Header, upstream.CustomHeaders)
 	request = common.WithRequestLogContext(request, c)
 
-	resp, err, denied, finish := sendCompactAttempt(request, upstream, apiKey, targetModel, route, envCfg, false)
+	resp, err, denied, finish := sendCompactAttempt(request, upstream, apiKey, targetModel, route, envCfg, false, trace)
 	common.SetCompactAttemptTelemetry(c, targetModel, denied == nil && (resp != nil || err != nil))
 	if finish != nil {
 		defer finish(false)

@@ -26,7 +26,13 @@ type MultiChannelAttemptResult struct {
 	// AlsoFailedRoutes 竞速场景下与主尝试同时失败的真实影子路由：
 	// 外壳需一并写入 failedRoutes，避免后续轮次重选到已失败的影子渠道。
 	AlsoFailedRoutes []scheduler.ChannelRouteKey
+	shadowAttempted  bool // A racing shadow reached transport in an unhandled round.
 }
+
+const channelFallbackRetryKey = "ccx.channel_log.fallback_retry"
+
+// IsFallbackRetry reports whether a previous routing round dispatched upstream.
+func IsFallbackRetry(c *gin.Context) bool { return c.GetBool(channelFallbackRetryKey) }
 
 // TrySelectedChannelFunc 尝试一次选中的渠道，返回该渠道的尝试结果。
 // c 是本次尝试的分支 gin context：主分支为主请求 context，竞速影子分支为其副本。
@@ -128,6 +134,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 
 	// 生成服务端逻辑请求关联 ID（贯穿所有渠道尝试和 trace）
 	correlation := EnsureRequestCorrelation(c)
+	ensureAttemptChainState(c)
 
 	// 该外壳是 route-aware 调用方：失败集合只按物理路由记录，避免不同 kind
 	// 的相同 index 相互污染。旧 SelectChannel/SelectionOptions 调用方仍可显式传 FailedChannels。
@@ -177,6 +184,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		}
 	}
 	var pendingOutcome *pendingRoutingAttempt
+	priorDispatch := false
 
 	for channelAttempt := 0; ; {
 		// A configuration update may add routes after the request began. Expand
@@ -276,6 +284,8 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 		}
 
 		resetAutopilotAttemptTelemetry(c)
+		// Snapshot before launching branches: racing within this round is not a retry.
+		c.Set(channelFallbackRetryKey, priorDispatch)
 		attemptStartedAt := time.Now()
 
 		// 竞速编排：未启用时行为等同直接调用 trySelectedChannel；
@@ -377,6 +387,7 @@ func HandleMultiChannelFailoverWithSelectionFilter(
 			return
 		}
 
+		priorDispatch = priorDispatch || result.Attempted || result.shadowAttempted
 		if selection.Reason == scheduler.LatencyRecheckReason && !result.Attempted {
 			// No transport: keep every route and every ordinary failover slot.
 			continue

@@ -23,6 +23,15 @@ func GenerateRequestID() string {
 // ChannelLogOption 为 pending 渠道日志补充可选观测字段。
 type ChannelLogOption func(*metrics.ChannelLog)
 
+// WithChannelUID records the physical channel identity without credentials.
+func WithChannelUID(uid string) ChannelLogOption {
+	return func(log *metrics.ChannelLog) {
+		if log != nil {
+			log.ChannelUID = uid
+		}
+	}
+}
+
 // WithRequestKind 记录客户端进入 CCX 的请求协议。
 func WithRequestKind(kind string) ChannelLogOption {
 	kind = strings.TrimSpace(kind)
@@ -304,31 +313,17 @@ func CompleteLog(
 	}
 
 	now := time.Now()
-	updateStatus, actualMetricsKey := channelLogStore.Update(metricsKey, requestID, func(log *metrics.ChannelLog) {
+	channelLogStore.Complete(metricsKey, requestID, func(log *metrics.ChannelLog) {
 		log.StatusCode = statusCode
 		log.Success = success
 		log.ErrorInfo = errorInfo
-		log.IsRetry = isRetry
+		if log.AttemptSeq == 0 {
+			log.IsRetry = isRetry
+		}
 		log.CompletedAt = &now
 		log.DurationMs = now.Sub(log.StartTime).Milliseconds()
 		log.Status = status
 	})
-
-	// 仅在确认是环形缓冲淘汰时补写终态日志；若渠道已删除则不补写，避免污染其他渠道。
-	if updateStatus == metrics.UpdateMissingEvicted && actualMetricsKey != "" {
-		channelLogStore.Record(actualMetricsKey, &metrics.ChannelLog{
-			RequestID:   requestID,
-			Timestamp:   now,
-			StatusCode:  statusCode,
-			Success:     success,
-			ErrorInfo:   errorInfo,
-			IsRetry:     isRetry,
-			Status:      status,
-			StartTime:   now,
-			CompletedAt: &now,
-			DurationMs:  0,
-		})
-	}
 }
 
 func getStatusFromResult(success bool, errorInfo string) string {
@@ -358,8 +353,8 @@ func RecordChannelLog(
 	apiKey, baseURL, errorInfo, interfaceType string,
 	isRetry bool,
 	channelName ...string,
-) {
-	RecordChannelLogWithSource(
+) string {
+	return RecordChannelLogWithSource(
 		channelLogStore,
 		metricsKey,
 		channelIndex,
@@ -392,9 +387,9 @@ func RecordChannelLogWithSource(
 	isRetry bool,
 	requestSource string,
 	channelName ...string,
-) {
+) string {
 	if channelLogStore == nil || metricsKey == "" {
-		return
+		return ""
 	}
 	// 先按原始错误分类终态，再做文案归一化：归一会把竞速败出前缀改写为中文，分类必须在前。
 	status := getStatusFromResult(success, errorInfo)
@@ -440,6 +435,7 @@ func RecordChannelLogWithSource(
 		Status:        status,
 		CompletedAt:   &now,
 	})
+	return requestID
 }
 
 func normalizeChannelLogErrorInfo(errorInfo string) string {

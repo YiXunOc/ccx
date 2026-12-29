@@ -867,6 +867,14 @@ export interface ChannelLogEntry {
   errorInfo: string
   isRetry: boolean
   requestKind?: string    // 客户端进入 CCX 的请求协议
+  attemptSeq?: number
+  retryCount?: number
+  channelRetryCount?: number
+  parallelGroupId?: string
+  channelName?: string
+  attemptKind?: string
+  retryOfRequestId?: string
+  channelUid?: string
   interfaceType?: string  // 实际发往上游的目标协议
   requestSource?: string
   selectionReason?: string
@@ -914,6 +922,20 @@ export interface ChannelLogsResponse {
   channelIndex: number
   logs: ChannelLogEntry[]
   breakerEvidence?: ChannelBreakerEvidence
+}
+
+export interface RequestAttemptsResponse {
+  requestCorrelationId: string
+  attemptCount: number
+  retryCount: number
+  channelRetryCount: number
+  complete: boolean
+  terminal: boolean
+  inProgress: boolean
+  expectedAttemptCount: number
+  finalStatusCode: number
+  finalOutcome?: '' | 'completed' | 'failed' | 'cancelled' | 'output_limit' | 'unknown'
+  attempts: ChannelLogEntry[]
 }
 
 // ============== 渠道实时活跃度类型 ==============

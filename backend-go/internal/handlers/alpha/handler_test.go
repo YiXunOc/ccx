@@ -238,7 +238,7 @@ func TestAlphaHandler_HeaderPassthroughAndAuthSwap(t *testing.T) {
 func TestAlphaHandler_404PassthroughOnExhaustion(t *testing.T) {
 	// 单渠道 404：候选耗尽后必须如实回写 404（上游未实现 alpha），而非误导性 503
 	server := newCaptureServer(t, http.StatusNotFound, `{"error":"not found"}`)
-	router, _ := newAlphaTestRouter(t, []config.UpstreamConfig{{
+	router, sch := newAlphaTestRouter(t, []config.UpstreamConfig{{
 		Name:        "no-alpha",
 		BaseURL:     server.URL + "/v1",
 		APIKeys:     []string{"sk-test"},
@@ -253,13 +253,17 @@ func TestAlphaHandler_404PassthroughOnExhaustion(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "not found") {
 		t.Errorf("upstream error body must be forwarded, got %s", w.Body.String())
 	}
+	rows := sch.GetChannelLogStore(scheduler.ChannelKindResponses).Get(metrics.GenerateMetricsIdentityKey(server.URL+"/v1", "sk-test", alphaMetricsServiceType))
+	if len(rows) != 1 || rows[0].AttemptSeq != 1 || rows[0].RequestCorrelationID == "" || rows[0].Status != metrics.StatusFailed || !rows[0].RequestTerminal {
+		t.Fatalf("missing single-channel Alpha attempt: %v", rows)
+	}
 }
 
 func TestAlphaHandler_FailoverAcrossChannels(t *testing.T) {
 	// 双渠道：第一渠道 500（可故障转移），第二渠道成功
 	failing := newCaptureServer(t, http.StatusInternalServerError, `{"error":"boom"}`)
 	healthy := newCaptureServer(t, 200, `{"windows":["w1"]}`)
-	router, _ := newAlphaTestRouter(t, []config.UpstreamConfig{
+	router, sch := newAlphaTestRouter(t, []config.UpstreamConfig{
 		{Name: "first", BaseURL: failing.URL + "/v1", APIKeys: []string{"sk-1"}, ServiceType: "responses", Status: "active"},
 		{Name: "second", BaseURL: healthy.URL + "/v1", APIKeys: []string{"sk-2"}, ServiceType: "responses", Status: "active"},
 	})
@@ -270,6 +274,12 @@ func TestAlphaHandler_FailoverAcrossChannels(t *testing.T) {
 	}
 	if failing.requestCount() != 1 || healthy.requestCount() != 1 {
 		t.Fatalf("failing=%d healthy=%d, want 1/1", failing.requestCount(), healthy.requestCount())
+	}
+	logs := sch.GetChannelLogStore(scheduler.ChannelKindResponses)
+	first := logs.Get(metrics.GenerateMetricsIdentityKey(failing.URL+"/v1", "sk-1", alphaMetricsServiceType))
+	second := logs.Get(metrics.GenerateMetricsIdentityKey(healthy.URL+"/v1", "sk-2", alphaMetricsServiceType))
+	if len(first) != 1 || len(second) != 1 || first[0].IsRetry || !second[0].IsRetry {
+		t.Error("only the second alpha channel log should be a retry")
 	}
 }
 

@@ -116,6 +116,32 @@ func TestHandleMultiChannelFailoverRecordsFailedRouteWithoutLegacyIndexPollution
 	}
 }
 
+func TestMultiChannelFallbackRetryRequiresPreviousDispatch(t *testing.T) {
+	for _, dispatched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous_dispatch_%t", dispatched), func(t *testing.T) {
+			cfg := config.Config{Upstream: []config.UpstreamConfig{
+				{Name: "first", ChannelUID: "ch_first", BaseURL: "https://first.example.com", APIKeys: []string{"sk-first"}, Status: "active"},
+				{Name: "second", ChannelUID: "ch_second", BaseURL: "https://second.example.com", APIKeys: []string{"sk-second"}, Status: "active"},
+			}}
+			env := newAffinityTestEnv(t, cfg)
+			defer env.cleanup()
+			var retries []bool
+			common.HandleMultiChannelFailover(newTestGinContext(httptest.NewRecorder()), &config.EnvConfig{}, env.scheduler,
+				scheduler.ChannelKindMessages, "Messages", "", "model", false, "",
+				func(c *gin.Context, selection *scheduler.SelectionResult) common.MultiChannelAttemptResult {
+					retries = append(retries, common.IsFallbackRetry(c))
+					if len(retries) == 1 {
+						return common.MultiChannelAttemptResult{Route: selection.Route, Attempted: dispatched, LastError: errors.New("first selection failed")}
+					}
+					return common.MultiChannelAttemptResult{Route: selection.Route, Handled: true, Attempted: true}
+				}, nil, nil)
+			if len(retries) != 2 || retries[0] || retries[1] != dispatched {
+				t.Fatalf("retry markers = %v; want [false %t]", retries, dispatched)
+			}
+		})
+	}
+}
+
 func TestOverflowRedirectChatFailoverReachesNonNativeRoute(t *testing.T) {
 	t.Skip("obsolete: capacity overflow redirect removed")
 	cfg := config.Config{
