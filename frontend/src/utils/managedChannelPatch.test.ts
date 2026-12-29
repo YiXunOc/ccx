@@ -204,3 +204,12 @@ describe('buildStagedManagedKeyConfigs', () => {
     ])
   })
 })
+
+it('stages Key model mapping and explicit clearing without unrelated settings', () => {
+  const original = { ...baseChannel, apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid', modelMapping: { A: 'B' }, rateLimitRpm: 10 }] } as Channel
+  for (const mapping of [{ A: 'C' }, {}]) {
+    expect(buildStagedManagedKeyConfigs(original, { apiKeyConfigs: [{ key: 'sk-1', keyUid: 'uid', modelMapping: mapping, rateLimitRpm: 10 }] })).toEqual([
+      { key: 'sk-1', keyUid: 'uid', modelMapping: mapping },
+    ])
+  }
+})

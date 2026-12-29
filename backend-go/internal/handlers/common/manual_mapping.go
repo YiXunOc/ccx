@@ -13,6 +13,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	"github.com/BenedictKing/ccx/internal/config"
+	"github.com/BenedictKing/ccx/internal/keypool"
 )
 
 // manualModelAvailable is nil when discovery has not been initialized (unknown => attempt).
@@ -21,6 +22,25 @@ var manualModelAvailable func(channelUID, baseURL, apiKey, target string) bool
 // SetManualModelAvailabilityProvider checks known per-key inventories; absent inventories permit attempts.
 func SetManualModelAvailabilityProvider(check func(channelUID, baseURL, apiKey, target string) bool) {
 	manualModelAvailable = check
+}
+
+// ManualModelAvailable accepts unknown inventories; a known mismatch applies only to this binding.
+func ManualModelAvailable(channelUID, baseURL, apiKey, target string) bool {
+	return manualModelAvailable == nil || manualModelAvailable(channelUID, baseURL, apiKey, target)
+}
+
+func mappedKeyExclusions(upstream *config.UpstreamConfig, failed map[string]bool, model string, circuit keypool.ModelCircuitChecker, source ...string) map[string]bool {
+	if len(source) == 0 {
+		return failedKeysWithRestrictions(upstream, failed, model, circuit)
+	}
+	excluded := make(map[string]bool, len(upstream.APIKeys))
+	for _, key := range upstream.APIKeys {
+		excluded[key] = true
+	}
+	for _, candidate := range keypool.CandidatesForModelWeighted(upstream, failed, model, circuit, nil, source...) {
+		delete(excluded, candidate.APIKey)
+	}
+	return excluded
 }
 
 // manualTargetRejected identifies a model-specific upstream refusal. Only manual

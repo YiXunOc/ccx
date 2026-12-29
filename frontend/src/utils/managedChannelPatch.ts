@@ -100,6 +100,7 @@ type KeyMultiplierConfigLike = {
 
 type ManagedKeyConfigLike = KeyMultiplierConfigLike & {
   availableModels?: string[]
+  modelMapping?: Record<string, string>
 }
 
 function stringListsEqual(a: string[] | undefined, b: string[] | undefined): boolean {
@@ -137,7 +138,9 @@ export function buildStagedManagedKeyConfigs(
     }) ?? false
     const availableModelsChanged = Array.isArray(nextCfg.availableModels)
       && (!stringListsEqual(before?.availableModels ?? [], nextCfg.availableModels) || siblingAllowlistDiverged)
-    if (!multiplierChanged && !policyChanged && !availableModelsChanged) continue
+    const modelMappingChanged = nextCfg.modelMapping !== undefined
+      && !isStructurallyEqual(before?.modelMapping ?? {}, nextCfg.modelMapping)
+    if (!multiplierChanged && !policyChanged && !availableModelsChanged && !modelMappingChanged) continue
     staged.push({
       key: nextCfg.key,
       keyUid: nextCfg.keyUid,
@@ -145,6 +148,7 @@ export function buildStagedManagedKeyConfigs(
       ...(multiplierChanged ? { groupMultiplier: nextCfg.groupMultiplier ?? null } : {}),
       ...(policyChanged ? { consumptionPolicy: nextCfg.consumptionPolicy ?? null } : {}),
       ...(availableModelsChanged ? { availableModels: [...nextCfg.availableModels!] } : {}),
+      ...(modelMappingChanged ? { modelMapping: { ...nextCfg.modelMapping } } : {}),
     })
   }
   return staged.length > 0 ? staged : null

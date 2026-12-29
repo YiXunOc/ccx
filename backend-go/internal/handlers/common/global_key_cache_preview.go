@@ -23,11 +23,11 @@ func previewGlobalCacheBody(c *gin.Context, body []byte, ingressModel string, cm
 		!strings.HasSuffix(c.Request.URL.Path, "/responses") || len(body) == 0 || len(body) > maxGlobalCacheBody {
 		return digest, false
 	}
-	model := manualAttemptModel(upstream, ingressModel)
+	key := autopilot.ResolvePinnedAPIKey(upstream, candidate.KeyIdentity)
+	model, scope := upstream.ResolveKeyModel(ingressModel, key)
 	if model == "" || model != candidate.Model {
 		return digest, false
 	}
-	key := autopilot.ResolvePinnedAPIKey(upstream, candidate.KeyIdentity)
 	if key == "" || !keypool.IsModelAvailableForKey(upstream, key, model) ||
 		upstream.IsKeyModelDisabledNow(key, model, time.Now()) || upstream.IsAPIKeyGroupModelDisabled(key, model) ||
 		autopilot.KeyHashFromAPIKey(key) != candidate.KeyHash ||
@@ -47,12 +47,16 @@ func previewGlobalCacheBody(c *gin.Context, body []byte, ingressModel string, cm
 		body, _ = StripHistoricalImages(body, limit)
 	}
 	var err error
-	body, err = prepareAttemptModelBody(nil, body, kind, "", upstream, ingressModel, model, cm)
+	manualTarget := ""
+	if scope != "" {
+		manualTarget = model
+	}
+	body, err = prepareAttemptModelBody(nil, body, kind, "", upstream, manualTarget, model, cm)
 	if err != nil {
 		return digest, false
 	}
 	var target *autopilot.ResolvedRouteTarget
-	if upstream.ManualModel(ingressModel) == "" && endpointPolicyProviderHook != nil {
+	if scope == "" && endpointPolicyProviderHook != nil {
 		// Use only the resolver on a fresh policy. Sorting/filtering can record traces.
 		preview := &gin.Context{Request: &http.Request{URL: c.Request.URL}}
 		preview.Request = preview.Request.WithContext(ContextWithRequestModelConstraint(c.Request.Context(), model))
@@ -91,7 +95,7 @@ func previewGlobalCacheBody(c *gin.Context, body []byte, ingressModel string, cm
 	if err != nil {
 		return digest, false
 	}
-	if mapped := upstream.ManualModel(ingressModel); mapped != "" {
+	if mapped := manualTarget; mapped != "" {
 		wire, err = prepareManualAttemptBody(wire, mapped)
 		if err != nil {
 			return digest, false

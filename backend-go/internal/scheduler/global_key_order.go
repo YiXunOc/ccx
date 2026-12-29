@@ -164,7 +164,7 @@ func finishGlobalKey(finish func(*config.UpstreamConfig, int, string, ...Channel
 	return finish(u, ch.Index, reason)
 }
 
-func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *GlobalKeyState, cfg *config.Config, outputFallback map[ChannelRouteKey]bool) []ChannelInfo {
+func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *GlobalKeyState, cfg *config.Config, outputFallback map[ChannelRouteKey]bool, ingressModel string) []ChannelInfo {
 	type row struct {
 		ch      ChannelInfo
 		attempt GlobalKeyCandidate
@@ -194,6 +194,12 @@ func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *Global
 			for _, k := range keys {
 				if metrics.ModelCircuitKeyHash(k.APIKey) != attempt.KeyHash {
 					continue
+				}
+				if source := ch.modelSource(ingressModel); u.HasKeyModelMapping(source) {
+					target, _ := u.ResolveKeyModel(source, k.APIKey)
+					if target != attempt.Model || !protocolPreferenceAllows(cfg, ch.Route, source, target) {
+						continue
+					}
 				}
 				if mm != nil && (mm.GetKeyCircuitState(attempt.URL, k.APIKey, service) == metrics.CircuitStateOpen || mm.ModelCircuit().IsModelCircuitOpen(u.ChannelUID, attempt.KeyHash, attempt.Model)) {
 					continue

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1779,4 +1780,40 @@ func newVectorsTestConfigManagerFromBench(b *testing.B) *config.ConfigManager {
 		b.Fatalf("config manager: %v", err)
 	}
 	return cfgManager
+}
+
+func TestKeyModelMappingDoesNotRetryAcrossEmbeddingSpaces(t *testing.T) {
+	var seen []string
+	var seenMu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		seenMu.Lock()
+		seen = append(seen, body.Model)
+		seenMu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+	gin.SetMode(gin.TestMode)
+	cm := newVectorsTestConfigManager(t)
+	defer errutil.IgnoreDeferred(cm.Close)
+	if err := cm.AddVectorsUpstream(config.UpstreamConfig{Name: "mapped", ServiceType: "openai", Status: "active", BaseURL: upstream.URL, APIKeys: []string{"first", "second"}, APIKeyConfigs: []config.APIKeyConfig{
+		{Key: "first", ModelMapping: map[string]string{"alias": "model-one"}},
+		{Key: "second", ModelMapping: map[string]string{"alias": "model-two"}},
+	}, EmbeddingCapabilities: map[string]config.EmbeddingCapability{"model-one": {EmbeddingSpaceID: "one", Dimensions: 128}, "model-two": {EmbeddingSpaceID: "two", Dimensions: 128}}}); err != nil {
+		t.Fatal(err)
+	}
+	mm := metrics.NewMetricsManager()
+	defer mm.Stop()
+	sch := newVectorsTestScheduler(cm, mm)
+	w := serveVectorsEmbeddingRequest(cm, sch, `{"model":"alias","input":"hello"}`)
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if w.Code == 200 || len(seen) != 1 || seen[0] != "model-one" {
+		t.Fatalf("unexpected status=%d wire=%v", w.Code, seen)
+	}
 }

@@ -109,11 +109,13 @@ func TestResponsesWebSocketHandler_ResponsesUpstreamUsesHTTPBridge(t *testing.T)
 	defer upstream.Close()
 
 	router := newResponsesWebSocketTestRouter(t, config.UpstreamConfig{
-		Name:        "responses-ws-test",
-		BaseURL:     upstream.URL,
-		APIKeys:     []string{"sk-test"},
-		ServiceType: "responses",
-		Status:      "active",
+		Name:          "responses-ws-test",
+		ModelMapping:  map[string]string{"gpt-5": "channel-model", "wire-model": "must-not-chain"},
+		APIKeyConfigs: []config.APIKeyConfig{{Key: "sk-test", ModelMapping: map[string]string{"gpt-5": "wire-model"}}},
+		BaseURL:       upstream.URL,
+		APIKeys:       []string{"sk-test"},
+		ServiceType:   "responses",
+		Status:        "active",
 	})
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -149,6 +151,9 @@ func TestResponsesWebSocketHandler_ResponsesUpstreamUsesHTTPBridge(t *testing.T)
 
 	select {
 	case req := <-upstreamBody:
+		if req["model"] != "wire-model" {
+			t.Fatalf("bridge model = %v", req["model"])
+		}
 		for _, key := range []string{"type", "generate", "client_metadata"} {
 			if _, ok := req[key]; ok {
 				t.Fatalf("bridge upstream request still contains %q: %#v", key, req)

@@ -322,6 +322,8 @@ type APIKeyConfig struct {
 	Models                   []string             `json:"models,omitempty"`
 	// AvailableModels restricts the actual upstream model by exact case-insensitive match; empty is unrestricted.
 	AvailableModels []string `json:"availableModels,omitempty"`
+	// ModelMapping is a single-hop override for this logical channel and Key.
+	ModelMapping map[string]string `json:"modelMapping,omitempty"`
 }
 
 // ManagedAccountConfig 是自动托管 provider 的账号级持久化根。
@@ -807,6 +809,9 @@ func patchAndNormalizeAPIKeyConfigs(apiKeys []string, existing []APIKeyConfig, i
 			continue
 		}
 		merged := cloneAPIKeyConfig(*target)
+		if next.ModelMapping != nil {
+			merged.ModelMapping = cloneStringMap(next.ModelMapping)
+		}
 		if next.AvailableModels != nil {
 			merged.AvailableModels = append([]string{}, next.AvailableModels...)
 		}
@@ -901,6 +906,9 @@ func mergeAPIKeyConfig(existing *APIKeyConfig, incoming APIKeyConfig) APIKeyConf
 	if merged.GroupMultiplier == nil {
 		merged.GroupMultiplier = existing.GroupMultiplier
 	}
+	if merged.ModelMapping == nil {
+		merged.ModelMapping = cloneStringMap(existing.ModelMapping)
+	}
 	if merged.AvailableModels == nil {
 		merged.AvailableModels = existing.AvailableModels
 	}
@@ -920,7 +928,7 @@ func NormalizeAPIKeyConfigsForView(upstream UpstreamConfig) []APIKeyConfig {
 	out := make([]APIKeyConfig, 0, len(full))
 	for _, cfg := range full {
 		cfg.ConsumptionPolicy = NormalizeKeyConsumptionPolicy(cfg.ConsumptionPolicy)
-		if IsAPIKeyConfigEffective(cfg) {
+		if IsAPIKeyConfigEffective(cfg) || len(cfg.ModelMapping) != 0 {
 			out = append(out, cfg)
 		}
 	}
@@ -963,7 +971,7 @@ func IsAPIKeyConfigEffective(cfg APIKeyConfig) bool {
 // CredentialUID/BaseURL 不属于管理视图字段，但不能随暂停状态一起删除。
 func shouldPersistAPIKeyConfig(cfg APIKeyConfig) bool {
 	cfg.ConsumptionPolicy = NormalizeKeyConsumptionPolicy(cfg.ConsumptionPolicy)
-	return cfg.RelativePrice != nil || IsAPIKeyConfigEffective(cfg) ||
+	return cfg.RelativePrice != nil || len(cfg.ModelMapping) != 0 || IsAPIKeyConfigEffective(cfg) ||
 		strings.TrimSpace(cfg.KeyUID) != "" ||
 		strings.TrimSpace(cfg.CredentialUID) != "" ||
 		strings.TrimSpace(cfg.BaseURL) != ""

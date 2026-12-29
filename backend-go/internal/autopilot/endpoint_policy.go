@@ -145,12 +145,13 @@ type EndpointAttemptPolicy struct {
 // EndpointPolicyDeps 封装 EndpointAttemptPolicy 构建所需的依赖。
 // 通过依赖注入避免与 Manager 的循环引用。
 type EndpointPolicyDeps struct {
-	ProfileStore  *ProfileStore                        // endpoint 画像存储
-	FastDecay     *FastDecayScorer                     // 快速衰减评分器
-	TraceStore    *TraceStore                          // 路由决策追踪存储
-	ModelResolver *ModelResolver                       // Phase 3B-2: 自动模型映射器（nil 时不触发自动映射）
-	GetRoutingCfg func() config.AutopilotRoutingConfig // Phase 3B-2: 路由配置读取（用于 AutoResolve 门控）
-	APIKeyConfigs []config.APIKeyConfig                // 当前上游的 key 配置视图（按 Key 精确匹配）
+	ProfileStore   *ProfileStore                        // endpoint 画像存储
+	FastDecay      *FastDecayScorer                     // 快速衰减评分器
+	TraceStore     *TraceStore                          // 路由决策追踪存储
+	ModelResolver  *ModelResolver                       // Phase 3B-2: 自动模型映射器（nil 时不触发自动映射）
+	GetRoutingCfg  func() config.AutopilotRoutingConfig // Phase 3B-2: 路由配置读取（用于 AutoResolve 门控）
+	KeyModelTarget func(key string) (target string, manual bool)
+	APIKeyConfigs  []config.APIKeyConfig // 当前上游的 key 配置视图（按 Key 精确匹配）
 	// ChannelMaxGroupMultiplier 当前上游的渠道级分组倍率上限（nil=未启用闸门）
 	ChannelMaxGroupMultiplier *float64
 }
@@ -178,6 +179,18 @@ func classifyKeyBinding(deps EndpointPolicyDeps, req *RequestProfile, channelUID
 		EffectiveCostUSD:         -1,
 		EffectiveCostReason:      "unconfigured",
 		OriginalIndex:            originalIndex,
+	}
+	manual := false
+	if deps.KeyModelTarget != nil {
+		target, locked := deps.KeyModelTarget(apiKey)
+		onKey := *req
+		onKey.Model = target
+		req = &onKey
+		manual = locked
+		if locked {
+			deps.ModelResolver = nil
+			deps.GetRoutingCfg = nil
+		}
 	}
 	cand := scoreEndpointForBinding(deps.ProfileStore, deps.FastDecay, req.Model, channelUID, baseURL, apiKey, req, &deps)
 	cand.OriginalIndex = originalIndex
@@ -213,7 +226,7 @@ func classifyKeyBinding(deps EndpointPolicyDeps, req *RequestProfile, channelUID
 			return decision
 		}
 	}
-	if !profileSupportsRequestModel(profile, req.Model, req, &deps) {
+	if !manual && !profileSupportsRequestModel(profile, req.Model, req, &deps) || manual && !manualProfileSupportsTarget(profile, req.Model) {
 		decision.HardEligible = false
 		decision.Candidate.HardFiltered = true
 		decision.Candidate.Reason = "model_ineligible"

@@ -8,8 +8,14 @@ import (
 	"github.com/BenedictKing/ccx/internal/keypool"
 )
 
+// AllowsExecutionModel rechecks the requested and actual model against protocol bindings.
+func (s *ChannelScheduler) AllowsExecutionModel(route ChannelRouteRef, source, target string) bool {
+	cfg := s.configManager.GetConfig()
+	return protocolPreferenceAllows(&cfg, route, source, target)
+}
+
 // The binding and route identity always come from the same request snapshot.
-func protocolPreferenceAllows(cfg *config.Config, route ChannelRouteRef, requestModel, actualModel string) bool {
+func upstreamForProtocolPreference(cfg *config.Config, route ChannelRouteRef) *config.UpstreamConfig {
 	var upstreams []config.UpstreamConfig
 	switch ChannelKind(route.Kind) {
 	case ChannelKindMessages:
@@ -29,18 +35,26 @@ func protocolPreferenceAllows(cfg *config.Config, route ChannelRouteRef, request
 		if (route.ChannelUID != "" && route.ChannelUID != u.ChannelUID) || (route.ChannelUID == "" && route.Index != i) {
 			continue
 		}
-		if actualModel == "" {
-			actualModel = requestModel
-		}
-		for _, model := range []string{requestModel, actualModel} {
-			bound := cfg.ProtocolsForLogicalModel(u.LogicalChannelUID, model)
-			if len(bound) > 0 && !stringListContains(bound, route.Kind) {
-				return false
-			}
-		}
-		return true
+		return &upstreams[i]
 	}
-	return false
+	return nil
+}
+
+func protocolPreferenceAllows(cfg *config.Config, route ChannelRouteRef, requestModel, actualModel string) bool {
+	u := upstreamForProtocolPreference(cfg, route)
+	if u == nil {
+		return false
+	}
+	if actualModel == "" {
+		actualModel = requestModel
+	}
+	for _, model := range []string{requestModel, actualModel} {
+		bound := cfg.ProtocolsForLogicalModel(u.LogicalChannelUID, model)
+		if len(bound) > 0 && !stringListContains(bound, route.Kind) {
+			return false
+		}
+	}
+	return true
 }
 
 // derivedCandidateModel uses the same checks at candidate construction and
@@ -62,7 +76,28 @@ func (s *ChannelScheduler) AdmitsDerivedModel(ctx context.Context, route Channel
 	return ok
 }
 
+// KeyModelProtocolAllowed checks a concrete source/target pair without imposing a new route.
+func KeyModelProtocolAllowed(cfg *config.Config, route ChannelRouteRef, source, target string) bool {
+	return protocolPreferenceAllows(cfg, route, source, target)
+}
+
+func keyModelProtocolTarget(cfg *config.Config, route ChannelRouteRef, upstream *config.UpstreamConfig, source string) (string, bool) {
+	for _, key := range keypool.CandidatesForModelWeighted(upstream, nil, source, nil, nil, source) {
+		target, _ := upstream.ResolveKeyModel(source, key.APIKey)
+		if protocolPreferenceAllows(cfg, route, source, target) {
+			return target, true
+		}
+	}
+	return "", false
+}
+
 func (s *ChannelScheduler) derivedModelTarget(ctx context.Context, cfg *config.Config, route ChannelRouteRef, upstream *config.UpstreamConfig, source string) (string, bool) {
+	if upstream.HasKeyModelMapping(source) {
+		if supported, _ := upstream.ExplainModelSupport(source); !supported {
+			return "", false
+		}
+		return keyModelProtocolTarget(cfg, route, upstream, source)
+	}
 	supported, actual, _ := s.resolveModelSupportWithActual(ctx, ChannelKind(route.Kind), upstream, source)
 	if actual == "" {
 		actual = source
@@ -80,7 +115,14 @@ func (ch ChannelInfo) modelSource(ingress string) string {
 func filterProtocolPreferences(cfg *config.Config, channels []ChannelInfo, kind ChannelKind, model string) []ChannelInfo {
 	out := make([]ChannelInfo, 0, len(channels))
 	for _, ch := range channels {
-		if protocolPreferenceAllows(cfg, normalizedChannelRoute(ch, kind), ch.modelSource(model), ch.ActualModel) {
+		route := normalizedChannelRoute(ch, kind)
+		if upstream := upstreamForProtocolPreference(cfg, route); upstream.HasKeyModelMapping(ch.modelSource(model)) {
+			if _, ok := keyModelProtocolTarget(cfg, route, upstream, ch.modelSource(model)); ok {
+				out = append(out, ch)
+			}
+			continue
+		}
+		if protocolPreferenceAllows(cfg, route, ch.modelSource(model), ch.ActualModel) {
 			out = append(out, ch)
 		}
 	}

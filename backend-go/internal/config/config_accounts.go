@@ -1015,6 +1015,7 @@ func applyAccountChannelChanges(cfg *Config, accountUID string, updates []Accoun
 			channel.APIKeys = deduplicateStrings(update.APIKeys)
 			channel.APIKeyConfigs = normalizeAPIKeyConfigs(channel.APIKeys, update.APIKeyConfig)
 			preserveChannelKeyPrices(channel, previousKeyConfigs)
+			preserveKeyModelMappings(channel, previousKeyConfigs)
 			for j := range channel.APIKeyConfigs {
 				if channel.APIKeyConfigs[j].CredentialUID == "" {
 					channel.APIKeyConfigs[j].CredentialUID = GenerateCredentialUID(accountUID, channel.APIKeyConfigs[j].Key)
@@ -1052,7 +1053,8 @@ func applyAccountChannelChanges(cfg *Config, accountUID string, updates []Accoun
 			return err
 		}
 	}
-	return nil
+	convergeKeyModelMappings(cfg)
+	return validateConfigKeyModelMappings(cfg)
 }
 
 func appendAccountChannelAddition(cfg *Config, accountUID string, addition AccountChannelAddition) error {

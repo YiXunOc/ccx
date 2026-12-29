@@ -530,6 +530,7 @@ export function useEditChannelModal(props: ResolvedEditChannelModalProps, emit: 
           ...cfg,
           models: cfg.models ? [...cfg.models] : undefined,
           availableModels: cfg.availableModels ? [...cfg.availableModels] : undefined,
+          modelMapping: cfg.modelMapping ? { ...cfg.modelMapping } : undefined,
         }))
       : undefined
 

@@ -593,3 +593,25 @@ func TestBuildChannelEntryForKeyProfileMatch(t *testing.T) {
 		t.Errorf("无画像 key 行 KeyMetricsKey 应为空（无 key 级画像身份）, got %q", healthyEntry.KeyMetricsKey)
 	}
 }
+
+func TestKeyModelMappingExpandsOnlyAdmittedTargets(t *testing.T) {
+	_, cm, cleanup := explicitMultiKeyConfig(t, []config.APIKeyConfig{
+		{Key: "sk-a", KeyUID: "key-a", ModelMapping: map[string]string{"Alias": "A"}, AvailableModels: []string{"A"}},
+		{Key: "sk-b", KeyUID: "key-b", ModelMapping: map[string]string{"Alias": "B"}, AvailableModels: []string{"B"}},
+	}, []string{"Alias"})
+	defer cleanup()
+	r := NewSmartRouter(nil, nil, nil, cm)
+	cfg := cm.GetConfig()
+	up := cfg.Upstream[0]
+	up.ModelMapping = map[string]string{"Alias": "Wrong", "A": "Chained"}
+	profile := BuildRequestProfile(RequestProfileFeatures{Model: "Alias", ChannelKind: "messages", Operation: "completion"})
+	route := scheduler.ChannelRouteRef{Kind: "messages", Index: 0, ChannelUID: up.ChannelUID}
+	rows := r.expandChannelCandidates(scheduler.ChannelInfo{Route: route}, &up, "messages", route, r.resolveChannelModels(&profile, &up, nil), nil, nil, nil, "")
+	got := map[string]string{}
+	for _, row := range rows {
+		got[row.KeyIdentity] = row.ModelID
+	}
+	if len(rows) != 2 || got["key-a"] != "A" || got["key-b"] != "B" {
+		t.Fatalf("unexpected candidates: %+v", got)
+	}
+}

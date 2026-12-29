@@ -71,7 +71,7 @@ func CandidatesForModelFiltered(upstream *config.UpstreamConfig, failedKeys map[
 // CandidatesForModelWeighted 在 CandidatesForModelFiltered 的基础上叠加 per-key
 // 自动权重：排序键从手控 weight 变为 手控weight × autoWeight系数。样本不足的 Key
 // 系数为 1，语义与旧排序完全一致；系数由 metrics 的 5 分钟滑窗成功率计算。
-func CandidatesForModelWeighted(upstream *config.UpstreamConfig, failedKeys map[string]bool, model string, circuitOpen ModelCircuitChecker, autoWeight AutoWeightFactor) []Candidate {
+func CandidatesForModelWeighted(upstream *config.UpstreamConfig, failedKeys map[string]bool, model string, circuitOpen ModelCircuitChecker, autoWeight AutoWeightFactor, source ...string) []Candidate {
 	if upstream == nil || len(upstream.APIKeys) == 0 {
 		return nil
 	}
@@ -83,7 +83,7 @@ func CandidatesForModelWeighted(upstream *config.UpstreamConfig, failedKeys map[
 		byKey[cfg.Key] = cfg
 	}
 
-	model = strings.TrimSpace(model)
+	baseModel := strings.TrimSpace(model)
 	now := time.Now()
 	out := make([]Candidate, 0, len(upstream.APIKeys))
 	for i, key := range upstream.APIKeys {
@@ -105,6 +105,10 @@ func CandidatesForModelWeighted(upstream *config.UpstreamConfig, failedKeys map[
 		// fail-closed，避免高倍率分组因手工/热重载配置变化进入调用候选。
 		if !config.EvaluateAPIKeyMultiplierEligibility(cfg, upstream.MaxGroupMultiplier, now).Eligible {
 			continue
+		}
+		model := baseModel
+		if len(source) != 0 {
+			model, _ = upstream.ResolveKeyModel(source[0], key)
 		}
 		if model != "" && len(cfg.Models) > 0 && !matchesModel(model, cfg.Models) {
 			continue

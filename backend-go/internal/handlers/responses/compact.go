@@ -209,12 +209,12 @@ func compactUpstreamForKey(upstream *config.UpstreamConfig, key string) *config.
 	return upstream
 }
 
-func compactKeyExclusions(upstream *config.UpstreamConfig, model string) map[string]bool {
+func compactKeyExclusions(upstream *config.UpstreamConfig, model string, source ...string) map[string]bool {
 	excluded := make(map[string]bool, len(upstream.APIKeys))
 	for _, key := range upstream.APIKeys {
 		excluded[key] = true
 	}
-	for _, candidate := range keypool.CandidatesForModel(upstream, nil, model) {
+	for _, candidate := range keypool.CandidatesForModelWeighted(upstream, nil, model, nil, nil, source...) {
 		delete(excluded, candidate.APIKey)
 	}
 	return excluded
@@ -262,15 +262,25 @@ func tryCompactChannelWithAllKeys(
 			continue
 		}
 		target := compactModelTarget(upstream, requestModel, local)
-		excluded := compactKeyExclusions(upstream, target)
+		var keySource []string
+		if upstream.HasKeyModelMapping(source) {
+			keySource = []string{source}
+		}
+		excluded := compactKeyExclusions(upstream, target, keySource...)
 		for {
-			apiKey, err := common.NextCompactKey(c, cfgManager, physicalRoute, upstream, excluded, target)
+			apiKey, err := common.NextCompactKey(c, cfgManager, physicalRoute, upstream, excluded, target, keySource...)
 			if err != nil {
 				break
 			}
 			excluded[apiKey] = true
 			keyUpstream := compactUpstreamForKey(upstream, apiKey)
 			baseURL := keyUpstream.BaseURL
+			actual, scope := upstream.ResolveKeyModel(source, apiKey)
+			if len(keySource) != 0 && (!channelScheduler.AllowsExecutionModel(physicalRoute, source, actual) ||
+				scope != "" && !common.ManualModelAvailable(upstream.ChannelUID, baseURL, apiKey, actual)) {
+				continue
+			}
+			target := actual
 			attemptStart := time.Now()
 			metricsKey := metrics.GenerateMetricsIdentityKey(baseURL, apiKey, route.metricsService)
 			recordLog := func(status int, success bool, errorInfo string) {

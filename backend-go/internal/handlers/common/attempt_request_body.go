@@ -12,7 +12,7 @@ import (
 
 // A nil observation context applies the same transforms without logging,
 // mutating the live Gin request, or updating compatibility counters/TTLs.
-func prepareAttemptModelBody(c *gin.Context, body []byte, kind scheduler.ChannelKind, apiType string, upstream *config.UpstreamConfig, ingressModel, model string, cm *config.ConfigManager) ([]byte, error) {
+func prepareAttemptModelBody(c *gin.Context, body []byte, kind scheduler.ChannelKind, apiType string, upstream *config.UpstreamConfig, manualTarget, model string, cm *config.ConfigManager) ([]byte, error) {
 	if cap := config.ResolveUpstreamCapability(model, upstream, cm.UpstreamModelCapabilitiesSnapshot()); cap.Capability.MaxOutputTokens > 0 {
 		if clamped, changed := clampMaxTokensInBody(body, kind, cap.Capability.MaxOutputTokens); changed {
 			body = clamped
@@ -21,8 +21,8 @@ func prepareAttemptModelBody(c *gin.Context, body []byte, kind scheduler.Channel
 			}
 		}
 	}
-	if target := upstream.ManualModel(ingressModel); target != "" {
-		rewritten, err := prepareManualAttemptBody(body, target)
+	if manualTarget != "" {
+		rewritten, err := prepareManualAttemptBody(body, manualTarget)
 		if err != nil {
 			return nil, fmt.Errorf("manual mapping request body rewrite failed: %w", err)
 		}

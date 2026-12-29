@@ -6,6 +6,7 @@ import (
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/handlers/common"
+	"github.com/BenedictKing/ccx/internal/keypool"
 	"github.com/BenedictKing/ccx/internal/scheduler"
 	"github.com/gin-gonic/gin"
 )
@@ -28,6 +29,8 @@ type embeddingCompatibilityCandidate struct {
 }
 
 func newEmbeddingCompatibilityFilter(c *gin.Context, requestModel string, requestDimensions int) scheduler.CandidateFilterFunc {
+	var anchorKey *embeddingCompatibilityKey
+	mappedRequest := false
 	return func(
 		channels []scheduler.ChannelInfo,
 		upstreamFor func(scheduler.ChannelInfo) *config.UpstreamConfig,
@@ -57,31 +60,35 @@ func newEmbeddingCompatibilityFilter(c *gin.Context, requestModel string, reques
 				continue
 			}
 
-			resolved := config.ResolveEmbeddingCapability(requestModel, upstream)
-			candidate.actualModel = strings.TrimSpace(resolved.ActualModel)
-			if !resolved.Known {
+			add := func(candidate embeddingCompatibilityCandidate, target string) {
+				resolved := config.ResolveEmbeddingCapability(target, upstream)
+				candidate.actualModel = strings.TrimSpace(resolved.ActualModel)
+				candidate.known = resolved.Known
+				if candidate.known {
+					candidate.key, candidate.valid, candidate.reason = embeddingCompatibilityKeyFor(resolved, requestDimensions)
+					anyKnown = anyKnown || candidate.available
+				}
 				candidates = append(candidates, candidate)
-				continue
 			}
-
-			candidate.known = true
-			key, ok, reason := embeddingCompatibilityKeyFor(resolved, requestDimensions)
-			candidate.key = key
-			candidate.valid = ok
-			candidate.reason = reason
-			if candidate.available {
-				anyKnown = true
+			if upstream.HasKeyModelMapping(requestModel) {
+				mappedRequest = true
+				for _, key := range keypool.CandidatesForModelWeighted(upstream, nil, requestModel, nil, nil, requestModel) {
+					target, _ := upstream.ResolveKeyModel(requestModel, key.APIKey)
+					add(candidate, target)
+				}
+			} else {
+				target, _ := upstream.ResolveKeyModel(requestModel, "")
+				add(candidate, target)
 			}
-			candidates = append(candidates, candidate)
 		}
 
-		if !anyKnown {
+		if !anyKnown && anchorKey == nil {
 			return channels, nil
 		}
 
 		var anchor *embeddingCompatibilityCandidate
 		for i := range candidates {
-			if candidates[i].available && candidates[i].known && candidates[i].valid {
+			if candidates[i].available && candidates[i].known && candidates[i].valid && (anchorKey == nil || candidates[i].key == *anchorKey) {
 				anchor = &candidates[i]
 				break
 			}
@@ -90,7 +97,12 @@ func newEmbeddingCompatibilityFilter(c *gin.Context, requestModel string, reques
 			return nil, fmt.Errorf("no Vectors channel has embedding compatibility metadata compatible with model %q", requestModel)
 		}
 
+		if mappedRequest {
+			anchorKey = &anchor.key
+			c.Set(embeddingAnchorContext, *anchorKey)
+		}
 		filtered := make([]scheduler.ChannelInfo, 0, len(channels))
+		seen := make(map[int]bool)
 		for _, candidate := range candidates {
 			if !candidate.available {
 				common.RequestLogf(c, "[Vectors-EmbeddingCompat] skip channel [%d] %s: channel is not currently selectable for embedding compatibility",
@@ -122,7 +134,10 @@ func newEmbeddingCompatibilityFilter(c *gin.Context, requestModel string, reques
 				)
 				continue
 			}
-			filtered = append(filtered, candidate.channel)
+			if idx := candidate.channel.Index; !seen[idx] {
+				filtered = append(filtered, candidate.channel)
+				seen[idx] = true
+			}
 		}
 
 		common.RequestLogf(c, "[Vectors-EmbeddingCompat] anchor channel [%d] %s: space=%q dimensions=%d normalized=%d kept=%d/%d",
@@ -189,4 +204,20 @@ func embeddingNormalizedState(normalized *bool) int {
 		return 1
 	}
 	return 0
+}
+
+const embeddingAnchorContext = "ccx.embedding_compatibility_anchor"
+
+func admitsEmbeddingAttempt(c *gin.Context, upstream *config.UpstreamConfig, model string, dimensions int) bool {
+	value, _ := c.Get(embeddingAnchorContext)
+	anchor, ok := value.(embeddingCompatibilityKey)
+	if !ok {
+		return true
+	}
+	resolved := config.ResolveEmbeddingCapability(model, upstream)
+	if !resolved.Known {
+		return false
+	}
+	key, valid, _ := embeddingCompatibilityKeyFor(resolved, dimensions)
+	return valid && key == anchor
 }

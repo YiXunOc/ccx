@@ -161,6 +161,7 @@ func (cm *ConfigManager) RemoveResponsesAPIKey(index int, apiKey string) error {
 		return fmt.Errorf("API密钥不存在")
 	}
 	clearRelativePriceForKey(&cm.config.ResponsesUpstream[index], apiKey)
+	clearKeyModelMapping(&cm.config.ResponsesUpstream[index], apiKey)
 
 	// 将被移除的 Key 添加到历史列表（用于统计聚合）
 	alreadyInHistory := false

@@ -511,6 +511,8 @@
   "channelCard.keyModelPolicy": "Kecualikan model untuk key ini",
   "channelCard.availableModels": "Model yang tersedia untuk key ini",
   "channelCard.availableModelsHint": "Kosongkan untuk mengizinkan semua model",
+  "channelCard.keyModelMapping": "Pemetaan model key",
+  "channelCard.keyModelMappingHint": "Satu aturan per baris: sumber => target. Aturan yang cocok menggantikan aturan channel; kosongkan untuk mewarisi. Disimpan bersama channel.",
   "channelCard.disabledGroupModels": "Model grup dinonaktifkan manual",
   "channelCard.disableGroupModel": "Nonaktifkan model",
   "channelCard.restoreGroupModel": "Pulihkan model",

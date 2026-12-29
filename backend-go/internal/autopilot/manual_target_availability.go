@@ -8,6 +8,10 @@ func ManualTargetAvailable(store *ProfileStore, channelUID, baseURL, apiKey, tar
 		return true
 	}
 	profile := store.Get(GenerateEndpointUID(channelUID, baseURL, KeyHashFromAPIKey(apiKey)))
+	return manualProfileSupportsTarget(profile, target)
+}
+
+func manualProfileSupportsTarget(profile *KeyEndpointProfile, target string) bool {
 	if profile == nil || len(profile.AvailableModels) == 0 {
 		return true
 	}

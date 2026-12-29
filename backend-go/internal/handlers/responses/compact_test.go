@@ -92,6 +92,7 @@ func TestCompactHandler_ManualModelUsesWireTargetForKeyAndAccounting(t *testing.
 	for _, tc := range []struct {
 		name, service, input, override, target, path string
 		v2                                           bool
+		keyTargetSource                              string
 	}{
 		{name: "native", service: "responses", input: "A", override: "D", target: "B", path: "/v1/responses/compact"},
 		{name: "case-sensitive", service: "responses", input: "a", target: "a", path: "/v1/responses/compact"},
@@ -101,6 +102,8 @@ func TestCompactHandler_ManualModelUsesWireTargetForKeyAndAccounting(t *testing.
 		{name: "local v2", service: "openai", input: "A", target: "B", path: "/v1/chat/completions", v2: true},
 		{name: "local v2 override", service: "openai", input: "A", override: "D", target: "E", path: "/v1/chat/completions", v2: true},
 		{name: "gemini URL", service: "gemini", input: "A", target: "B", path: "/v1beta/models/B:generateContent"},
+		{name: "native key mapping", service: "responses", input: "A", target: "K", path: "/v1/responses/compact", keyTargetSource: "A"},
+		{name: "local derived key mapping", service: "openai", input: "A", override: "D", target: "K", path: "/v1/chat/completions", keyTargetSource: "D"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type wireRequest struct{ path, key, model string }
@@ -127,11 +130,15 @@ func TestCompactHandler_ManualModelUsesWireTargetForKeyAndAccounting(t *testing.
 				}
 			}))
 			defer server.Close()
+			var keyMapping map[string]string
+			if tc.keyTargetSource != "" {
+				keyMapping = map[string]string{tc.keyTargetSource: tc.target, tc.target: "wrong"}
+			}
 			router, sch := newCompactTestRouter(t, []config.UpstreamConfig{{
 				Name: "mapping", BaseURL: server.URL, ServiceType: tc.service, Status: "active",
 				CompactModel: tc.override, ModelMapping: map[string]string{"A": "B", "B": "C", "D": "E", "E": "F"},
 				APIKeys: []string{"sk-wrong", "sk-target"}, APIKeyConfigs: []config.APIKeyConfig{
-					{Key: "sk-wrong", AvailableModels: []string{"wrong"}}, {Key: "sk-target", AvailableModels: []string{tc.target}},
+					{Key: "sk-wrong", AvailableModels: []string{"wrong"}}, {Key: "sk-target", AvailableModels: []string{tc.target}, ModelMapping: keyMapping},
 				},
 			}})
 			var w *httptest.ResponseRecorder

@@ -161,6 +161,7 @@ func (cm *ConfigManager) RemoveGeminiAPIKey(index int, apiKey string) error {
 		return fmt.Errorf("API密钥不存在")
 	}
 	clearRelativePriceForKey(&cm.config.GeminiUpstream[index], apiKey)
+	clearKeyModelMapping(&cm.config.GeminiUpstream[index], apiKey)
 
 	// 将被移除的 Key 添加到历史列表（用于统计聚合）
 	alreadyInHistory := false

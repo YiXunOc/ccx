@@ -964,8 +964,9 @@ func writeEchoMappingHeaders(c *gin.Context, cfgManager *config.ConfigManager, a
 		c.Header("X-CCX-Mapped-Model", actualAttemptModel)
 		c.Header("X-CCX-Original-Model", model)
 		source := "auto_resolve"
-		if c.GetString("mappingSource") == "manual_mapping" {
-			source = "manual_mapping"
+		switch configured := c.GetString("mappingSource"); configured {
+		case "manual_mapping", "key_model_mapping":
+			source = configured
 		}
 		c.Header("X-CCX-Mapping-Source", source)
 	} else {

@@ -1021,6 +1021,12 @@ func main() {
 				GetRoutingCfg: func() config.AutopilotRoutingConfig { return cfgManager.GetAutopilotRouting() },
 				APIKeyConfigs: config.NormalizeAPIKeyConfigsForView(*upstream),
 			}
+			if upstream.HasKeyModelMapping(model) {
+				deps.KeyModelTarget = func(key string) (string, bool) {
+					target, scope := upstream.ResolveKeyModel(model, key)
+					return target, scope != ""
+				}
+			}
 			return autopilot.BuildEndpointPolicy(deps, &req, mode)
 		})
 

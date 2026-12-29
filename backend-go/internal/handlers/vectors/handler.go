@@ -201,6 +201,9 @@ func handleVectorsFailover(
 				selection.ChannelIndex,
 				channelScheduler.GetChannelLogStore(scheduler.ChannelKindVectors),
 				common.WithSelectionTrace(selection),
+				common.WithAttemptModelAdmission(func(upstream *config.UpstreamConfig, actual string) bool {
+					return admitsEmbeddingAttempt(c, upstream, actual, dimensions)
+				}),
 			)
 
 			return common.MultiChannelAttemptResult{

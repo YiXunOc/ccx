@@ -924,6 +924,7 @@ func applyAPIKeyConfigUpdate(upstream *UpstreamConfig, updates UpstreamUpdate) {
 	}
 	if updates.APIKeyConfigs != nil || updates.APIKeys != nil {
 		preserveChannelKeyPrices(upstream, previous)
+		preserveKeyModelMappings(upstream, previous)
 	}
 }
 
@@ -940,6 +941,7 @@ func cloneEmbeddingCapability(capability EmbeddingCapability) EmbeddingCapabilit
 
 func cloneAPIKeyConfig(cfg APIKeyConfig) APIKeyConfig {
 	cfg.RelativePrice = cloneFloat64Value(cfg.RelativePrice)
+	cfg.ModelMapping = cloneStringMap(cfg.ModelMapping)
 	if cfg.Enabled != nil {
 		v := *cfg.Enabled
 		cfg.Enabled = &v

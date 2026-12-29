@@ -130,6 +130,7 @@ const mountSection = (props: Record<string, unknown> = {}, realChips = false) =>
       }),
       VSelect: selectStub,
       VTextField: inputStub,
+      VTextarea: inputStub,
       VBtn: buttonStub,
       VExpandTransition: passthroughStub,
       VDivider: passthroughStub,
@@ -140,6 +141,26 @@ const mountSection = (props: Record<string, unknown> = {}, realChips = false) =>
 })
 
 describe('ApiKeyManagementSection', () => {
+  it('reopens the Key mapping, rejects invalid edits and stages an explicit clear', async () => {
+    const original = { key: 'sk-1', modelMapping: { Alias: 'Target' }, availableModels: ['Target'] }
+    const wrapper = mountSection({ apiKeyConfigs: [original] })
+    const open = () => wrapper.get('[aria-label="channelCard.keyModelMapping"]').trigger('click')
+    const confirm = () => wrapper.findAll('button').find(button => button.text() === 'app.actions.confirm')!.trigger('click')
+    const input = () => wrapper.get<HTMLInputElement>('input[placeholder="channelEditor.modelMapping.placeholder"]')
+    await open()
+    expect(input().element.value).toBe('Alias => Target')
+    await input().setValue('invalid')
+    await confirm()
+    expect(wrapper.emitted('update:apiKeyConfigs')).toBeUndefined()
+    await input().setValue('')
+    await confirm()
+    const configs = wrapper.emitted('update:apiKeyConfigs')![0][0] as Array<import('../../services/api-types').APIKeyConfig>
+    expect(configs).toEqual([{ ...original, modelMapping: {} }])
+    await wrapper.setProps({ apiKeyConfigs: configs })
+    await open()
+    expect(input().element.value).toBe('')
+  })
+
   it('Dashboard物理规则经实际合并进入编辑Key标签，跨协议去重、Key隔离并重开', async () => {
     const rule = (key: string, model: string, quotaGroup = '') => ({ key, model, quotaGroup, disabledAt: '2026-09-18T00:00:00Z' })
     const physical = (index: number, rules: ReturnType<typeof rule>[]): Channel => ({

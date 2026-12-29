@@ -845,7 +845,7 @@ func (r *SmartRouter) executeFilter(
 		executionProfile.ChannelKind = executionKind
 		// 调度器的模型提示不是授权；重新从原模型和当前物理配置核对。
 		permitted, _ := routingModelTarget(profile.Model, upstream)
-		if ch.ActualModel != "" && ch.ActualModel != profile.Model && ch.ActualModel != permitted {
+		if ch.ActualModel != "" && ch.ActualModel != profile.Model && ch.ActualModel != permitted && !(upstream.HasKeyModelMapping(profile.Model) && keyPinnedModelMatches(upstream, ch, profile.Model)) {
 			trace.GlobalFilterReasons["candidate_pre_filter"] = append(
 				trace.GlobalFilterReasons["candidate_pre_filter"], ch.Name+": unauthorized_model")
 			continue
@@ -1706,12 +1706,13 @@ func resolvedCandidateModel(requestModel, mappedModel string) string {
 }
 
 type channelModelResolution struct {
-	ActualModel   string
-	MappedModel   string
-	MappingSource string
-	MappingReason string
-	CandidateKey  string // (渠道, 模型) 粒度标识：channelUID|model（展开前的模型行身份）
-	Supported     bool
+	KeyMappingSource string
+	ActualModel      string
+	MappedModel      string
+	MappingSource    string
+	MappingReason    string
+	CandidateKey     string // (渠道, 模型) 粒度标识：channelUID|model（展开前的模型行身份）
+	Supported        bool
 	// EffortChain 是该模型行的 effort 档链（已决档 + 相邻降档）；nil = passthrough 单档。
 	EffortChain []EffortLevel
 	// Effort / EffortDecided 是链首档及其决定状态（执行 pin 与展示用）。
@@ -1809,6 +1810,10 @@ func (r *SmartRouter) resolveChannelModels(
 		return nil
 	}
 	resolution.CandidateKey = routingCandidateKey(upstream.ChannelUID, resolution.ActualModel)
+	if upstream.HasKeyModelMapping(profile.Model) {
+		resolution.KeyMappingSource = profile.Model
+		return []channelModelResolution{resolution}
+	}
 	if upstream.AutoManaged && r.modelResolver != nil && resolution.MappingSource == "" && resolution.ActualModel != "" {
 		ranked := r.modelResolver.rankRequestModelAnyEndpoint(resolution.ActualModel, upstream.ChannelUID,
 			profile.ChannelKind, BuildCapabilityFloorFromRequestProfile(profile), 1)

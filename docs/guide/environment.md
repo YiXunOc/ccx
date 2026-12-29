@@ -221,6 +221,16 @@ mkcert \
 
 Vectors 渠道不内置默认模型候选。模型名以你的上游 Embeddings 服务为准：可以在配置界面填写 Base URL 和 API Key 后从 `/models` 拉取，也可以手动输入，并可通过 Vectors 渠道的模型映射把客户端请求中的 `model` 改写到实际上游模型。
 
+### 渠道 Key 级模型映射
+
+在「编辑渠道 → API Key 管理」中点击 Key 行的模型映射按钮，按每行 `源模型 => 目标模型` 输入，确认后保存渠道。也可通过管理 API 的 `apiKeyConfigs[].modelMapping` 配置。
+
+- 对原始请求模型做区分大小写的精确单跳匹配：Key 规则优先，其次是渠道 `modelMapping`，最后原样发送。换 Key 时从原始模型重算，不串联映射。
+- 同一逻辑渠道、同一 Key 的规则跨协议共享；不同 Key 或不同逻辑渠道互不影响。省略字段保留旧值，`{}` 清空覆盖并恢复继承渠道规则。
+- `supportedModels` 仍判断请求模型，`availableModels` 和端点能力判断实际发送的模型。智能路由关闭时映射仍生效。
+
+### Embedding 兼容性
+
 Embedding 向量空间需要额外谨慎：不同模型、不同输出维度或不同归一化语义的向量默认不应混用，向量库 collection / index 也建议按模型、维度和空间隔离。旧配置没有 `embeddingCapabilities` 时，Vectors 会保持原有 fallback 行为；只要当前候选中存在 Embedding 兼容元数据，就会启用严格过滤。此时 `supportedModels` 仍匹配客户端请求的原始模型名，`embeddingCapabilities` 的 key 则匹配 `modelMapping` 后的实际上游模型名，并支持与 `modelCapabilities` 类似的精确和通配符匹配。只有 `embeddingSpaceId`（未配置时使用实际模型名）、有效维度和 `normalized` 语义一致的候选才会参与 fallback。
 
 示例：

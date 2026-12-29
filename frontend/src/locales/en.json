@@ -511,6 +511,8 @@
   "channelCard.keyModelPolicy": "Exclude models for this key",
   "channelCard.availableModels": "Available models for this key",
   "channelCard.availableModelsHint": "Leave empty to allow all models",
+  "channelCard.keyModelMapping": "Key model mapping",
+  "channelCard.keyModelMappingHint": "One rule per line: source => target. Matching rules override the channel; leave empty to inherit. Saved with the channel.",
   "channelCard.disabledGroupModels": "Manually disabled group models",
   "channelCard.disableGroupModel": "Disable model",
   "channelCard.restoreGroupModel": "Restore model",

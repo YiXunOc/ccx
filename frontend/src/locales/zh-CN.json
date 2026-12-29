@@ -511,6 +511,8 @@
   "channelCard.keyModelPolicy": "排除当前 Key 的模型",
   "channelCard.availableModels": "此 Key 可用模型",
   "channelCard.availableModelsHint": "留空表示允许所有模型",
+  "channelCard.keyModelMapping": "Key 级模型映射",
+  "channelCard.keyModelMappingHint": "每行一条：源模型 => 目标模型。仅覆盖匹配项，留空继承渠道规则；随渠道保存。",
   "channelCard.disabledGroupModels": "人工禁用的分组模型",
   "channelCard.disableGroupModel": "禁用模型",
   "channelCard.restoreGroupModel": "恢复模型",

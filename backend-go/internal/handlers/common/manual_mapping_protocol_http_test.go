@@ -22,11 +22,11 @@ import (
 
 func TestManualMappingWireContractAcrossProtocols(t *testing.T) {
 	for _, protocol := range []string{"messages", "chat", "gemini", "images_json", "images_multipart", "vectors"} {
-		for _, mapped := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/mapped=%t", protocol, mapped), func(t *testing.T) {
+		for _, mapping := range []string{"none", "channel", "key"} {
+			t.Run(fmt.Sprintf("%s/mapping=%s", protocol, mapping), func(t *testing.T) {
 				const original, target = "fixture-original", "fixture-target"
 				want := original
-				if mapped {
+				if mapping != "none" {
 					want = target
 				}
 				type outbound struct {
@@ -75,8 +75,12 @@ func TestManualMappingWireContractAcrossProtocols(t *testing.T) {
 				}))
 				defer up.Close()
 				u := config.UpstreamConfig{Name: "contract", ChannelUID: "ch_contract", BaseURL: up.URL, APIKeys: []string{"fixture-key"}, Status: "active", SupportedModels: []string{original}}
-				if mapped {
+				switch mapping {
+				case "channel":
 					u.ModelMapping = map[string]string{original: target, target: "must-not-chain"}
+				case "key":
+					u.ModelMapping = map[string]string{original: "channel-default", target: "must-not-chain"}
+					u.APIKeyConfigs = []config.APIKeyConfig{{Key: "fixture-key", ModelMapping: map[string]string{original: target}, AvailableModels: []string{target}}}
 				}
 				cfg := config.Config{}
 				switch protocol {
@@ -164,7 +168,11 @@ func TestManualMappingWireContractAcrossProtocols(t *testing.T) {
 				default:
 					t.Fatal("no actual upstream request")
 				}
-				if mapped && (w.Header().Get("X-CCX-Mapping-Source") != "manual_mapping" || w.Header().Get("X-CCX-Original-Model") != original || w.Header().Get("X-CCX-Mapped-Model") != target) {
+				mappingHeader := "manual_mapping"
+				if mapping == "key" {
+					mappingHeader = "key_model_mapping"
+				}
+				if mapping != "none" && (w.Header().Get("X-CCX-Mapping-Source") != mappingHeader || w.Header().Get("X-CCX-Original-Model") != original || w.Header().Get("X-CCX-Mapped-Model") != target) {
 					t.Fatalf("mapping audit headers=%v", w.Header())
 				}
 			})

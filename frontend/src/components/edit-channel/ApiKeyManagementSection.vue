@@ -554,6 +554,9 @@
                       </v-btn>
                     </template>
                   </v-tooltip>
+                    <v-btn v-if="!row.disabled" size="small" icon="mdi-swap-horizontal" variant="text"
+                      :aria-label="t('channelCard.keyModelMapping')" :title="t('channelCard.keyModelMapping')"
+                      @click="openKeyMapping(row)" />
                   </div>
                 </template>
               </v-list-item>
@@ -1504,6 +1507,21 @@
       </v-card-text>
     </v-card>
 
+    <v-dialog v-model="keyMappingOpen" max-width="540">
+      <v-card :title="t('channelCard.keyModelMapping')">
+        <v-card-text>
+          <v-textarea v-model="keyMappingText" :label="t('channelCard.keyModelMapping')"
+            :placeholder="t('channelEditor.modelMapping.placeholder')"
+            :hint="t('channelCard.keyModelMappingHint')" persistent-hint
+            :error-messages="keyMappingError ? [t('channelEditor.modelMapping.invalid')] : []" />
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn @click="keyMappingOpen = false">{{ t('app.actions.cancel') }}</v-btn>
+          <v-btn color="primary" @click="stageKeyMapping">{{ t('app.actions.confirm') }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 
@@ -1530,6 +1548,7 @@ import type {
 } from '../../services/api-types'
 import draggable from 'vuedraggable'
 import { maskApiKey } from '../../utils/apiKeyMask'
+import { formatModelMapping, parseModelMapping } from '../../utils/modelMapping'
 import { buildChannelApiKeyRows, groupModelPolicyKey, type ChannelApiKeyRow } from '../../utils/channelApiKeys'
 import { getVolcenginePlanConsoleURL } from '../../utils/channelWebsite'
 import { quotaRemainingColorClass } from '../../utils/quotaColor'
@@ -1821,6 +1840,32 @@ const planRowTitle = (): string => {
 }
 
 const hasConfigurableKeys = computed(() => props.serviceType === 'copilot' || keyRows.value.length > 0)
+
+const keyMappingOpen = ref(false)
+const keyMappingText = ref('')
+const keyMappingError = ref(false)
+const keyMappingRow = ref<ChannelApiKeyRow>()
+function openKeyMapping(row: ChannelApiKeyRow) {
+  keyMappingRow.value = row
+  keyMappingText.value = formatModelMapping(props.apiKeyConfigs?.find(cfg => cfg.key === row.key)?.modelMapping)
+  keyMappingError.value = false
+  keyMappingOpen.value = true
+}
+function stageKeyMapping() {
+  const row = keyMappingRow.value
+  if (!row || !props.apiKeys.includes(row.key)) return
+  try {
+    const modelMapping = parseModelMapping(keyMappingText.value)
+    const configs = [...(props.apiKeyConfigs ?? [])]
+    const index = configs.findIndex(cfg => cfg.key === row.key)
+    if (index < 0) configs.push({ key: row.key, keyUid: row.keyUid, credentialUid: row.credentialUid, modelMapping })
+    else configs[index] = { ...configs[index], modelMapping }
+    emit('update:apiKeyConfigs', configs)
+    keyMappingOpen.value = false
+  } catch {
+    keyMappingError.value = true
+  }
+}
 
 function availableModelsForKey(key: string): string[] {
   return [...(props.apiKeyConfigs?.find(config => config.key === key)?.availableModels ?? [])]

@@ -66,6 +66,7 @@ type HandleSuccessFunc func(c *gin.Context, resp *http.Response, upstreamCopy *c
 type TryUpstreamOption func(*tryUpstreamOptions)
 
 type tryUpstreamOptions struct {
+	admitTarget          func(*config.UpstreamConfig, string) bool
 	globalKeyAttempt     *scheduler.GlobalKeyCandidate
 	globalKeyFallback    bool
 	manualOrder          autopilot.CostPreferenceMode
@@ -82,6 +83,11 @@ type tryUpstreamOptions struct {
 	executionKeyIdentity string
 	executionEndpointUID string
 	executionEffort      string
+}
+
+// WithAttemptModelAdmission rechecks operation-specific model constraints after binding a Key.
+func WithAttemptModelAdmission(admit func(*config.UpstreamConfig, string) bool) TryUpstreamOption {
+	return func(opts *tryUpstreamOptions) { opts.admitTarget = admit }
 }
 
 // WithSelectionTrace 将调度器的选择摘要写入后续渠道请求日志。
@@ -601,7 +607,11 @@ func TryUpstreamWithAllKeys(
 	originalModel := model
 	manualTarget := upstream.ManualModel(originalModel)
 	redirectedModel := manualAttemptModel(upstream, originalModel)
-	if manualTarget == "" && tryOpts.executionModel != "" && tryOpts.executionModel != redirectedModel {
+	var mappingSource []string
+	if upstream.HasKeyModelMapping(originalModel) {
+		mappingSource = []string{originalModel}
+	}
+	if len(mappingSource) == 0 && manualTarget == "" && tryOpts.executionModel != "" && tryOpts.executionModel != redirectedModel {
 		return false, "", 0, nil, nil, fmt.Errorf("%w: selection model %q differs from requested model %q", ErrRequestModelMismatch, tryOpts.executionModel, originalModel)
 	}
 	if manualTarget != "" {
@@ -610,7 +620,7 @@ func TryUpstreamWithAllKeys(
 	parentRequest := c.Request
 	c.Request = c.Request.WithContext(ContextWithRequestModelConstraint(c.Request.Context(), redirectedModel))
 	defer func() { c.Request = parentRequest }()
-	if redirectedModel != originalModel {
+	if len(mappingSource) == 0 && redirectedModel != originalModel {
 		switch kind {
 		case scheduler.ChannelKindMessages:
 			requestBody = providers.StripCCBudgetRemindersFromBody(requestBody)
@@ -618,7 +628,7 @@ func TryUpstreamWithAllKeys(
 			requestBody = providers.StripCodexBudgetRemindersFromResponsesBody(requestBody)
 		}
 	}
-	if tryOpts.overflowRedirect && redirectedModel != originalModel {
+	if len(mappingSource) == 0 && tryOpts.overflowRedirect && redirectedModel != originalModel {
 		if executionKind == scheduler.ChannelKindResponses {
 			requestBody = stripResponsesEncryptedContent(requestBody)
 		}
@@ -626,8 +636,12 @@ func TryUpstreamWithAllKeys(
 	}
 	circuitModel := redirectedModel
 	modelCircuit := modelCircuitChecker(metricsManager, circuitModel)
+	if len(mappingSource) != 0 {
+		modelCircuit = func(uid, key, target string) bool {
+			return !modelAttemptTracker.IsAvailable(uid, metrics.ModelCircuitKeyHash(key), target)
+		}
+	}
 	pinnedAPIKey := autopilot.ResolvePinnedAPIKey(upstream, tryOpts.executionKeyIdentity)
-	capabilityRequestModel := redirectedModel
 
 	// 历史图片轮次限制：替换历史图片为占位符，避免不必要的 vision 回退
 	if kind != scheduler.ChannelKindImages {
@@ -652,7 +666,11 @@ func TryUpstreamWithAllKeys(
 	// nil policy / hook 未设置 / panic 时均 fail-open，不影响现有逻辑。
 	endpointPolicy := tryOpts.endpointPolicy
 	if endpointPolicy == nil {
-		endpointPolicy = newAttemptEndpointPolicy(c, redirectedModel, upstream)
+		policyModel := redirectedModel
+		if len(mappingSource) != 0 {
+			policyModel = originalModel
+		}
+		endpointPolicy = newAttemptEndpointPolicy(c, policyModel, upstream)
 	}
 	if manualTarget != "" && endpointPolicy != nil {
 		// Lock the model while retaining endpoint admission and ordering.
@@ -681,7 +699,7 @@ func TryUpstreamWithAllKeys(
 		urlPolicy = &view
 	}
 	urlResults = applyPolicyToURLs(urlPolicy, urlResults, apiType, c)
-	if order == "" && tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && tryOpts.executionEndpointUID != "" {
+	if order == "" && (tryOpts.measuredPin || len(mappingSource) != 0) && trial == nil && pinnedAPIKey != "" && tryOpts.executionEndpointUID != "" {
 		for i, candidate := range urlResults {
 			if autopilot.GenerateEndpointUID(upstream.ChannelUID, candidate.URL, autopilot.KeyHashFromAPIKey(pinnedAPIKey)) == tryOpts.executionEndpointUID {
 				urlResults[0], urlResults[i] = urlResults[i], urlResults[0]
@@ -692,14 +710,14 @@ func TryUpstreamWithAllKeys(
 
 	slots := make([]orderedUpstreamAttempt, 0, len(urlResults))
 	if order != "" || tryOpts.globalKeyAttempt != nil || tryOpts.globalKeyFallback {
-		slots = planManualOrderAttempts(c, urlResults, upstream, redirectedModel, executionAPIType, executionKind, executionIndex, order, endpointPolicy, cfgManager, channelScheduler, metricsManager, metricsServiceType, modelCircuit)
+		slots = planManualOrderAttempts(c, urlResults, upstream, redirectedModel, executionAPIType, executionKind, executionIndex, order, endpointPolicy, cfgManager, channelScheduler, metricsManager, metricsServiceType, modelCircuit, mappingSource...)
 	} else {
 		for _, u := range urlResults {
 			slots = append(slots, orderedUpstreamAttempt{url: u})
 		}
 	}
 	if a := tryOpts.globalKeyAttempt; a != nil {
-		if routingCfg.KillSwitch || !preserveOrder || redirectedModel != a.Model {
+		if target, _ := upstream.ResolveKeyModel(originalModel, pinnedAPIKey); routingCfg.KillSwitch || !preserveOrder || target != a.Model {
 			return false, "", 0, nil, nil, fmt.Errorf("global Key attempt is no longer admitted")
 		}
 		filtered := slots[:0]
@@ -813,13 +831,6 @@ func TryUpstreamWithAllKeys(
 			if shouldNormalizeMetadataUserID(kind, upstream) {
 				attemptBody = NormalizeMetadataUserID(attemptBody)
 			}
-			var preprocessErr error
-			attemptBody, preprocessErr = prepareAttemptModelBody(c, attemptBody, kind, apiType, upstream, originalModel, capabilityRequestModel, cfgManager)
-			if preprocessErr != nil {
-				return false, "", 0, nil, nil, preprocessErr
-			}
-			RestoreRequestBody(c, attemptBody)
-			c.Set("requestBodyBytes", attemptBody)
 
 			var selection keypool.Selection
 			var apiKey string
@@ -839,23 +850,23 @@ func TryUpstreamWithAllKeys(
 				// normal Key eligibility and retry order if it is no longer usable.
 				if slot.key != "" {
 					var ok bool
-					selection, ok = orderedKeySelection(upstream, failedKeys, failedQuotaGroups, redirectedModel, slot.key, modelCircuit)
+					selection, ok = orderedKeySelection(upstream, failedKeys, failedQuotaGroups, redirectedModel, slot.key, modelCircuit, mappingSource...)
 					if !ok {
 						continue
 					}
 					apiKey = slot.key
 				}
-				if slot.key == "" && tryOpts.measuredPin && trial == nil && pinnedAPIKey != "" && !failedKeys[pinnedAPIKey] && attemptOrdinal == 0 {
+				if slot.key == "" && (tryOpts.measuredPin || len(mappingSource) != 0) && trial == nil && pinnedAPIKey != "" && !failedKeys[pinnedAPIKey] && attemptOrdinal == 0 {
 					restricted := make(map[string]bool, len(upstream.APIKeys))
 					for _, key := range upstream.APIKeys {
 						if key != pinnedAPIKey {
 							restricted[key] = true
 						}
 					}
-					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, restricted, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
+					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, restricted, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey, mappingSource...)
 				}
 				if slot.key == "" && (apiKey == "" || err != nil) {
-					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, failedKeys, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey)
+					selection, apiKey, err = selectAttemptAPIKeyFiltered(channelScheduler, executionKind, executionIndex, upstream, currentBaseURL, failedKeys, failedQuotaGroups, redirectedModel, nextAPIKey, endpointPolicy, apiType, c, modelCircuit, keyAutoWeight, pinnedAPIKey, mappingSource...)
 				}
 				if err != nil {
 					if envCfg.ShouldLog("debug") {
@@ -880,12 +891,56 @@ func TryUpstreamWithAllKeys(
 				logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "endpoint_binding", "bound_endpoint_mismatch")
 				continue
 			}
-			if target := upstream.ManualModel(originalModel); target != "" && manualModelAvailable != nil && !manualModelAvailable(upstream.ChannelUID, currentBaseURL, apiKey, target) {
+			allowedModel, mappingScope := upstream.ResolveKeyModel(originalModel, apiKey)
+			if tryOpts.admitTarget != nil && !tryOpts.admitTarget(upstream, allowedModel) {
+				failedKeys[apiKey] = true
+				continue
+			}
+			redirectedModel := allowedModel
+			circuitModel := allowedModel
+			executionEffort := tryOpts.executionEffort
+			if len(mappingSource) != 0 && (apiKey != pinnedAPIKey || tryOpts.executionModel != "" && tryOpts.executionModel != allowedModel) {
+				executionEffort = ""
+			}
+			manualTarget := ""
+			if mappingScope != "" {
+				manualTarget = allowedModel
+			}
+			if len(mappingSource) != 0 {
+				if channelScheduler != nil && !channelScheduler.AllowsExecutionModel(executionRoute, originalModel, allowedModel) {
+					failedKeys[apiKey] = true
+					continue
+				}
+				c.Request = c.Request.WithContext(ContextWithRequestModelConstraint(c.Request.Context(), allowedModel))
+				if allowedModel != originalModel {
+					switch kind {
+					case scheduler.ChannelKindMessages:
+						attemptBody = providers.StripCCBudgetRemindersFromBody(attemptBody)
+					case scheduler.ChannelKindResponses:
+						attemptBody = providers.StripCodexBudgetRemindersFromResponsesBody(attemptBody)
+					}
+					if tryOpts.overflowRedirect {
+						if executionKind == scheduler.ChannelKindResponses {
+							attemptBody = stripResponsesEncryptedContent(attemptBody)
+						}
+						c.Header("X-CCX-Model-Redirect", originalModel+" -> "+allowedModel)
+					}
+				}
+			}
+			if target := manualTarget; target != "" && !ManualModelAvailable(upstream.ChannelUID, currentBaseURL, apiKey, target) {
 				failedKeys[apiKey] = true
 				RequestLogf(c, "[%s-ManualModel] channel=%s target=%q known unavailable for selected key; skipping", apiType, upstream.ChannelUID, target)
 				logSkippedKeyDecision(c, envCfg, executionKind, executionIndex, upstream, selection, apiKey, "manual_mapping", "target_unavailable")
 				continue
 			}
+
+			var preprocessErr error
+			attemptBody, preprocessErr = prepareAttemptModelBody(c, attemptBody, kind, apiType, upstream, manualTarget, redirectedModel, cfgManager)
+			if preprocessErr != nil {
+				return false, "", 0, nil, nil, preprocessErr
+			}
+			RestoreRequestBody(c, attemptBody)
+			c.Set("requestBodyBytes", attemptBody)
 
 			// Phase 2: 分层 system header 过滤。
 			// 仅对 Claude Messages 入口生效；缓存 key 为 channelUID:keyHash:model。
@@ -929,7 +984,7 @@ func TryUpstreamWithAllKeys(
 			attemptModel := redirectedModel
 			var appliedMappedModel string
 			var resolvedAttemptTarget *autopilot.ResolvedRouteTarget
-			if endpointPolicy != nil && upstream.ManualModel(originalModel) == "" {
+			if endpointPolicy != nil && manualTarget == "" {
 				keyHash := autopilot.KeyHashFromAPIKey(apiKey)
 				euid := autopilot.GenerateEndpointUID(upstream.ChannelUID, currentBaseURL, keyHash)
 
@@ -953,7 +1008,7 @@ func TryUpstreamWithAllKeys(
 					// 拷贝填充，勿改 policy 缓存中的共享 target；模型以 per-key 解析为准
 					//（与调度同源 resolver，冲突时信任执行近实时结论）。
 					if target != nil {
-						target = resolveAttemptEffort(target, redirectedModel, tryOpts.executionEffort)
+						target = resolveAttemptEffort(target, redirectedModel, executionEffort)
 					}
 					// 此处请求体仍是入口协议形态，只改写 model。effort 必须等 buildRequest
 					// 完成协议转换后再按物理上游协议写入，否则 Responses→Chat/Gemini
@@ -994,7 +1049,7 @@ func TryUpstreamWithAllKeys(
 				}
 			}
 
-			resolvedAttemptTarget = resolveAttemptEffort(resolvedAttemptTarget, redirectedModel, tryOpts.executionEffort)
+			resolvedAttemptTarget = resolveAttemptEffort(resolvedAttemptTarget, redirectedModel, executionEffort)
 			// 工具能力负面实测必须与本次真正发送的 key、协议、模型完全匹配。
 			// 已配置目标不可用时跳过当前 Key，保持本次模型约束。
 			if BodyHasTools(attemptBody) {
@@ -1123,13 +1178,16 @@ func TryUpstreamWithAllKeys(
 				RequestLogf(c, "[%s-BuildRequest] 请求构建失败: %v", apiType, err)
 				return false, "", 0, nil, nil, fmt.Errorf("request build failed: %w", err)
 			}
-			if target := upstream.ManualModel(originalModel); target != "" {
+			if target := manualTarget; target != "" {
 				if err := rewriteManualProviderRequest(req, target); err != nil {
 					return false, "", 0, nil, nil, fmt.Errorf("manual mapping request rewrite failed: %w", err)
 				}
 				attemptModel = target
 				appliedMappedModel = target
 				c.Set("mappingSource", "manual_mapping")
+				if mappingScope == "key" {
+					c.Set("mappingSource", "key_model_mapping")
+				}
 			}
 			req = WithRequestLogContext(req, c)
 			// 在最终物理协议请求上落 effort，保证实际发送内容与调度决策、日志一致。
@@ -1411,8 +1469,8 @@ func TryUpstreamWithAllKeys(
 				switch {
 				case appliedMappedModel != "":
 					mappingNote = "auto_resolve"
-					if upstream.ManualModel(originalModel) != "" {
-						mappingNote = "manual_mapping"
+					if manualTarget != "" {
+						mappingNote = c.GetString("mappingSource")
 					}
 				case c.GetString("mappingFailReason") != "":
 					mappingNote = "fail_open:" + c.GetString("mappingFailReason")
@@ -1628,7 +1686,7 @@ func TryUpstreamWithAllKeys(
 				LogUpstreamResponseHeaders(c, resp, envCfg, apiType)
 
 				shouldFailover, isQuotaRelated := ShouldRetryWithNextKeyWithLogTag(resp.StatusCode, respBodyBytes, apiType, RequestLogTag(c))
-				if !shouldFailover && upstream.ManualModel(originalModel) != "" && manualTargetRejected(resp.StatusCode, respBodyBytes) {
+				if !shouldFailover && manualTarget != "" && manualTargetRejected(resp.StatusCode, respBodyBytes) {
 					shouldFailover = true
 					RequestLogf(c, "[%s-ManualModel] target=%q rejected by upstream; fail over without falling back to %q", apiType, attemptModel, originalModel)
 				}
@@ -2532,9 +2590,10 @@ func selectAttemptAPIKeyFiltered(
 	circuitOpen keypool.ModelCircuitChecker,
 	autoWeight keypool.AutoWeightFactor,
 	pinAPIKey string,
+	source ...string,
 ) (keypool.Selection, string, error) {
 	if policy == nil {
-		return selectAttemptAPIKey(channelScheduler, kind, channelIndex, upstream, failedKeys, failedQuotaGroups, model, fallback, circuitOpen, autoWeight)
+		return selectAttemptAPIKey(channelScheduler, kind, channelIndex, upstream, failedKeys, failedQuotaGroups, model, fallback, circuitOpen, autoWeight, source...)
 	}
 	if baseURL == "" {
 		baseURL = upstream.BaseURL
@@ -2542,7 +2601,7 @@ func selectAttemptAPIKeyFiltered(
 
 	if !keypool.HasEffectiveConfig(upstream) {
 		// 无 keypool 配置时：对 raw APIKeys 应用 policy filter/sort
-		effectiveFailedKeys := failedKeysWithRestrictions(upstream, failedKeys, model, circuitOpen)
+		effectiveFailedKeys := mappedKeyExclusions(upstream, failedKeys, model, circuitOpen, source...)
 		apiKeys := make([]string, 0, len(upstream.APIKeys))
 		for _, key := range upstream.APIKeys {
 			if key != "" && !effectiveFailedKeys[key] {
@@ -2568,21 +2627,21 @@ func selectAttemptAPIKeyFiltered(
 			for _, k := range sorted {
 				filteredSet[k] = true
 			}
-			if key != "" && filteredSet[key] && !effectiveFailedKeys[key] && keypool.IsModelAvailableForKey(upstream, key, model) {
+			if key != "" && filteredSet[key] && !effectiveFailedKeys[key] && (len(source) != 0 || keypool.IsModelAvailableForKey(upstream, key, model)) {
 				return keypool.Selection{APIKey: key}, key, nil
 			}
 		}
 		// 五元组调度 pin：选中 key 在 policy 过滤集内时优先返回；
 		// pin key 失败进入 failedKeys 后自然落到下方循环（兜底轮转）。
-		if pinAPIKey != "" && !effectiveFailedKeys[pinAPIKey] && keypool.IsModelAvailableForKey(upstream, pinAPIKey, model) {
+		if pinAPIKey != "" && !effectiveFailedKeys[pinAPIKey] && (len(source) != 0 || keypool.IsModelAvailableForKey(upstream, pinAPIKey, model)) {
 			for _, key := range sorted {
 				if key == pinAPIKey {
-					return keypool.Selection{APIKey: key}, key, nil
+					return keypool.Selection{APIKey: pinAPIKey}, pinAPIKey, nil
 				}
 			}
 		}
 		for _, key := range sorted {
-			if key != "" && !effectiveFailedKeys[key] && keypool.IsModelAvailableForKey(upstream, key, model) {
+			if key != "" && !effectiveFailedKeys[key] && (len(source) != 0 || keypool.IsModelAvailableForKey(upstream, key, model)) {
 				return keypool.Selection{APIKey: key}, key, nil
 			}
 		}
@@ -2590,7 +2649,7 @@ func selectAttemptAPIKeyFiltered(
 	}
 
 	// keypool 路径：获取候选 → FilterKeys → SortKeys → 选择
-	candidates := keypool.CandidatesForModelWeighted(upstream, failedKeys, model, circuitOpen, autoWeight)
+	candidates := keypool.CandidatesForModelWeighted(upstream, failedKeys, model, circuitOpen, autoWeight, source...)
 	if len(candidates) == 0 {
 		// 候选为空必须能区分"没配 Key"与"Key 全被运行时限制（禁用/持久限制/熔断）"，
 		// 否则排障时只能看到笼统的"没有可用的API密钥"。
@@ -2793,12 +2852,12 @@ func callPolicySortKeys(policy *autopilot.EndpointAttemptPolicy, baseURL string,
 	return result, candidates
 }
 
-func selectAttemptAPIKey(channelScheduler *scheduler.ChannelScheduler, kind scheduler.ChannelKind, channelIndex int, upstream *config.UpstreamConfig, failedKeys map[string]bool, failedQuotaGroups map[string]bool, model string, fallback NextAPIKeyFunc, circuitOpen keypool.ModelCircuitChecker, autoWeight keypool.AutoWeightFactor) (keypool.Selection, string, error) {
+func selectAttemptAPIKey(channelScheduler *scheduler.ChannelScheduler, kind scheduler.ChannelKind, channelIndex int, upstream *config.UpstreamConfig, failedKeys map[string]bool, failedQuotaGroups map[string]bool, model string, fallback NextAPIKeyFunc, circuitOpen keypool.ModelCircuitChecker, autoWeight keypool.AutoWeightFactor, source ...string) (keypool.Selection, string, error) {
 	if !keypool.HasEffectiveConfig(upstream) {
 		if fallback == nil {
 			return keypool.Selection{}, "", fmt.Errorf("上游 %s 没有可用的API密钥", upstream.Name)
 		}
-		apiKey, err := fallback(upstream, failedKeysWithRestrictions(upstream, failedKeys, model, circuitOpen))
+		apiKey, err := fallback(upstream, mappedKeyExclusions(upstream, failedKeys, model, circuitOpen, source...))
 		if err != nil {
 			return keypool.Selection{}, "", err
 		}
@@ -2806,7 +2865,7 @@ func selectAttemptAPIKey(channelScheduler *scheduler.ChannelScheduler, kind sche
 	}
 
 	var deferred []keypool.Selection
-	for _, candidate := range keypool.CandidatesForModelWeighted(upstream, failedKeys, model, circuitOpen, autoWeight) {
+	for _, candidate := range keypool.CandidatesForModelWeighted(upstream, failedKeys, model, circuitOpen, autoWeight, source...) {
 		if candidate.QuotaGroup != "" && failedQuotaGroups[candidate.QuotaGroup] {
 			continue
 		}

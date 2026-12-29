@@ -140,6 +140,7 @@ func (cm *ConfigManager) CreateLogicalChannel(in CreateLogicalChannelInput) (*Lo
 	}
 	// 写回 logical.Protocols
 	logical.Protocols = collectProtocolsFromEntries(created)
+	convergeKeyModelMappings(&cm.config)
 
 	// 更新内存 + 落盘
 	cm.config.LogicalChannels = append(cm.config.LogicalChannels, *logical)
@@ -157,6 +158,9 @@ func (cm *ConfigManager) CreateLogicalChannel(in CreateLogicalChannelInput) (*Lo
 // createPhysicalChannelForLogicalLocked 在锁内创建一条物理渠道并写入对应数组。
 // 成功返回插入后的 UpstreamConfig（已分配 ChannelUID 等）。
 func (cm *ConfigManager) createPhysicalChannelForLogicalLocked(in CreateLogicalChannelInput, p CreateLogicalChannelProtocol, logicalUID string) (UpstreamConfig, error) {
+	if err := validateKeyModelMappings(p.APIKeyConfigs); err != nil {
+		return UpstreamConfig{}, err
+	}
 	baseURLs := append([]string(nil), in.BaseURLs...)
 	if len(p.BaseURLs) > 0 {
 		baseURLs = append(baseURLs, p.BaseURLs...)
@@ -534,6 +538,16 @@ func (cm *ConfigManager) UpdateLogicalChannel(in UpdateLogicalChannelInput) (*Lo
 		}
 		logical.Settings.ModelMapping = cloneStringMap(mapping)
 	}
+	for _, p := range in.Protocols {
+		for _, route := range logical.Protocols {
+			if route.Kind == p.Kind {
+				if up := getChannelByUID(&cm.config, route.Kind, route.ChannelUID); up != nil {
+					cm.syncKeyModelMappingsAcrossLogicalGroupLocked(up, p.APIKeyConfigs)
+				}
+			}
+		}
+	}
+	convergeKeyModelMappings(&cm.config)
 	logical.UpdatedAt = time.Now().UTC()
 	if err := cm.saveConfigLocked(cm.config); err != nil {
 		cm.restoreAllUpstreamSlicesLocked(backupSlices)
@@ -708,6 +722,9 @@ func (cm *ConfigManager) updatePhysicalChannelForLogicalLocked(kind, channelUID 
 		up.BaseURL = logical.BaseURLs[0]
 	}
 
+	if err := validateKeyModelMappings(p.APIKeyConfigs); err != nil {
+		return err
+	}
 	previousKeyConfigs := up.APIKeyConfigs
 	if len(p.APIKeys) > 0 {
 		up.APIKeys = append([]string(nil), p.APIKeys...)
@@ -717,6 +734,7 @@ func (cm *ConfigManager) updatePhysicalChannelForLogicalLocked(kind, channelUID 
 	}
 	if len(p.APIKeys) > 0 || len(p.APIKeyConfigs) > 0 {
 		preserveChannelKeyPrices(up, previousKeyConfigs)
+		preserveKeyModelMappings(up, previousKeyConfigs)
 	}
 	if len(p.BaseURLs) > 0 {
 		up.BaseURLs = append([]string(nil), p.BaseURLs...)

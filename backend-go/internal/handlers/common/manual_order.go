@@ -14,7 +14,7 @@ import (
 
 // NextCompactKey preserves compact's existing transport and recovery gates.
 // Sort a request-local view; never mutate the configured order.
-func NextCompactKey(c *gin.Context, cm *config.ConfigManager, route scheduler.ChannelRouteRef, upstream *config.UpstreamConfig, failed map[string]bool, target string) (string, error) {
+func NextCompactKey(c *gin.Context, cm *config.ConfigManager, route scheduler.ChannelRouteRef, upstream *config.UpstreamConfig, failed map[string]bool, target string, source ...string) (string, error) {
 	cfg := cm.GetAutopilotRouting()
 	profile, _ := autopilot.RequestProfileFromContext(c.Request.Context())
 	mode := autopilot.ManualOrderPreference(cfg, &profile)
@@ -32,13 +32,17 @@ func NextCompactKey(c *gin.Context, cm *config.ConfigManager, route scheduler.Ch
 		if failed[key] {
 			continue
 		}
-		item := autopilot.ManualOrderItem{Cost: i, Model: target}
+		model := target
+		if len(source) != 0 {
+			model, _ = upstream.ResolveKeyModel(source[0], key)
+		}
+		item := autopilot.ManualOrderItem{Cost: i, Model: model}
 		if policy != nil && policy.ManualOrderQuality != nil {
 			url := upstream.BoundBaseURLForKey(key)
 			if url == "" {
 				url = upstream.BaseURL
 			}
-			item.Quality, item.QualityKnown = policy.ManualOrderQuality(upstream.ChannelUID, route.Kind, url, key, scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType), target)
+			item.Quality, item.QualityKnown = policy.ManualOrderQuality(upstream.ChannelUID, route.Kind, url, key, scheduler.NormalizedMetricsServiceType(kind, upstream.ServiceType), model)
 		}
 		keys = append(keys, key)
 		items = append(items, item)
@@ -57,13 +61,17 @@ type orderedUpstreamAttempt struct {
 	index int
 }
 
-func planManualOrderAttempts(c *gin.Context, urls []warmup.URLLatencyResult, upstream *config.UpstreamConfig, model, apiType string, kind scheduler.ChannelKind, index int, mode autopilot.CostPreferenceMode, policy *autopilot.EndpointAttemptPolicy, cm *config.ConfigManager, sched *scheduler.ChannelScheduler, mm *metrics.MetricsManager, service string, circuit keypool.ModelCircuitChecker) []orderedUpstreamAttempt {
-	candidates := keypool.CandidatesForModelFiltered(upstream, nil, model, circuit)
+func planManualOrderAttempts(c *gin.Context, urls []warmup.URLLatencyResult, upstream *config.UpstreamConfig, model, apiType string, kind scheduler.ChannelKind, index int, mode autopilot.CostPreferenceMode, policy *autopilot.EndpointAttemptPolicy, cm *config.ConfigManager, sched *scheduler.ChannelScheduler, mm *metrics.MetricsManager, service string, circuit keypool.ModelCircuitChecker, source ...string) []orderedUpstreamAttempt {
+	candidates := keypool.CandidatesForModelWeighted(upstream, nil, model, circuit, nil, source...)
 	normal := make([][]orderedUpstreamAttempt, len(candidates))
 	deferred := make([][]orderedUpstreamAttempt, len(candidates))
 	items := make([]autopilot.ManualOrderItem, len(candidates))
 	for i, k := range candidates {
-		items[i] = autopilot.ManualOrderItem{Cost: k.Index, Model: model}
+		target := model
+		if len(source) != 0 {
+			target, _ = upstream.ResolveKeyModel(source[0], k.APIKey)
+		}
+		items[i] = autopilot.ManualOrderItem{Cost: k.Index, Model: target}
 	}
 	now := time.Now()
 	for _, u := range urls {
@@ -105,7 +113,7 @@ func planManualOrderAttempts(c *gin.Context, urls []warmup.URLLatencyResult, ups
 			item := items[i]
 			if mode == autopilot.CostPrefBalanced && policy != nil && policy.ManualOrderQuality != nil {
 				a := attempts[0]
-				item.Quality, item.QualityKnown = policy.ManualOrderQuality(upstream.ChannelUID, string(kind), a.url.URL, a.key, service, model)
+				item.Quality, item.QualityKnown = policy.ManualOrderQuality(upstream.ChannelUID, string(kind), a.url.URL, a.key, service, item.Model)
 			}
 			eligible = append(eligible, item)
 			groups = append(groups, attempts)
@@ -118,8 +126,8 @@ func planManualOrderAttempts(c *gin.Context, urls []warmup.URLLatencyResult, ups
 	return appendTier(appendTier(nil, normal), deferred)
 }
 
-func orderedKeySelection(upstream *config.UpstreamConfig, failed map[string]bool, failedGroups map[string]bool, model, key string, circuit keypool.ModelCircuitChecker) (keypool.Selection, bool) {
-	for _, cand := range keypool.CandidatesForModelFiltered(upstream, failed, model, circuit) {
+func orderedKeySelection(upstream *config.UpstreamConfig, failed map[string]bool, failedGroups map[string]bool, model, key string, circuit keypool.ModelCircuitChecker, source ...string) (keypool.Selection, bool) {
+	for _, cand := range keypool.CandidatesForModelWeighted(upstream, failed, model, circuit, nil, source...) {
 		if cand.APIKey != key || (cand.QuotaGroup != "" && failedGroups[cand.QuotaGroup]) {
 			continue
 		}

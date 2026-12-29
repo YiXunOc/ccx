@@ -137,6 +137,9 @@ func (cm *ConfigManager) addUpstreamCommonLocked(k ChannelKindConfig, upstream U
 	if err := validateChannelModelMapping(upstream.ModelMapping); err != nil {
 		return err
 	}
+	if err := validateKeyModelMappings(upstream.APIKeyConfigs); err != nil {
+		return err
+	}
 	if upstream.Status == "" {
 		upstream.Status = "active"
 	}
@@ -213,6 +216,9 @@ func (cm *ConfigManager) updateUpstreamCommonLocked(k ChannelKindConfig, index i
 		return false, fmt.Errorf("无效的 %s 上游索引: %d", k.Kind.Label(), index)
 	}
 
+	if err := validateKeyModelMappings(updates.APIKeyConfigs); err != nil {
+		return false, err
+	}
 	originalConfig := cm.config.deepCopy()
 	upstream := &(*slice)[index]
 
@@ -269,7 +275,17 @@ func (cm *ConfigManager) updateUpstreamCommonLocked(k ChannelKindConfig, index i
 		// Key 级倍率/消耗策略在统一列表里按逻辑渠道展示（前端合并各协议路由的
 		// apiKeyConfigs），但存储是每张物理卡一份：只写当前卡时，用户在其他协议
 		// 路由上看到的仍是旧值（“设置后保存再打开还是没有”根因）。
-		cm.syncKeyMultiplierAcrossLogicalGroupLocked(upstream, updates.APIKeyConfigs)
+		keyMetadata := updates.APIKeyConfigs
+		if updates.APIKeyConfigsPatch {
+			keyMetadata = nil
+			for _, change := range updates.APIKeyConfigs {
+				if change.ModelMapping == nil || change.AvailableModels != nil || change.GroupMultiplier != nil || change.ConsumptionPolicy != "" {
+					keyMetadata = append(keyMetadata, change)
+				}
+			}
+		}
+		cm.syncKeyMultiplierAcrossLogicalGroupLocked(upstream, keyMetadata)
+		cm.syncKeyModelMappingsAcrossLogicalGroupLocked(upstream, updates.APIKeyConfigs)
 	}
 
 	stripAutoManagedExplicitOverrides(upstream)
@@ -281,6 +297,7 @@ func (cm *ConfigManager) updateUpstreamCommonLocked(k ChannelKindConfig, index i
 	}
 
 	if err := cm.saveConfigLocked(cm.config); err != nil {
+		cm.config = originalConfig
 		return false, err
 	}
 
@@ -334,6 +351,9 @@ func (cm *ConfigManager) updateUpstreamCommon(k ChannelKindConfig, index int, up
 // applyUpstreamUpdateFields 把 UpstreamUpdate 的各字段应用到 upstream，返回 (shouldResetMetrics, error)。
 // 本函数不处理 baseURL/serviceType 相关逻辑，由调用方提前处理。
 func applyUpstreamUpdateFields(upstream *UpstreamConfig, updates UpstreamUpdate) (bool, error) {
+	if err := validateKeyModelMappings(updates.APIKeyConfigs); err != nil {
+		return false, err
+	}
 	var shouldResetMetrics bool
 
 	if updates.AuthHeader != nil {
@@ -748,6 +768,7 @@ func (cm *ConfigManager) removeChannelKeyCommonLocked(k ChannelKindConfig, index
 		return fmt.Errorf("API密钥不存在")
 	}
 	clearRelativePriceForKey(upstream, apiKey)
+	clearKeyModelMapping(upstream, apiKey)
 
 	alreadyInHistory := false
 	for _, hk := range upstream.HistoricalAPIKeys {

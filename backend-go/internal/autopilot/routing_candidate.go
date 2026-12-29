@@ -71,32 +71,13 @@ func keyIdentityFor(cfg config.APIKeyConfig, apiKey string) string {
 // 手工 key 条目，导致 kh_ 身份反查静默失效）；KeyUID 优先匹配，哈希兜底。
 // 未匹配（key 已被移除/轮换）返回空，调用方按无 pin 处理（fail-open）。
 func ResolvePinnedAPIKey(upstream *config.UpstreamConfig, keyIdentity string) string {
-	if upstream == nil || keyIdentity == "" {
-		return ""
-	}
-	uid := strings.TrimSpace(keyIdentity)
-	configs := config.NormalizeAPIKeyConfigsForView(*upstream)
-	byKey := make(map[string]config.APIKeyConfig, len(configs))
-	for _, cfg := range configs {
-		byKey[cfg.Key] = cfg
-	}
-	for _, key := range upstream.APIKeys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		cfg := byKey[key]
-		if strings.TrimSpace(cfg.KeyUID) == uid || "kh_"+KeyHashFromAPIKey(key) == uid {
-			return key
-		}
-	}
-	return ""
+	return keypool.ResolveKeyIdentity(upstream, keyIdentity)
 }
 
 // channelKeyCandidates 全量枚举渠道在该模型上的可用 key。
 // 复用 keypool 的运行期负信号过滤（key 禁用 / (key,模型) 限制 / 分组禁用 /
 // 渠道-Key-模型熔断 / 倍率闸门），顺序为权重降序。
-func (r *SmartRouter) channelKeyCandidates(upstream *config.UpstreamConfig, executionKind, model string) []routingKeyCandidate {
+func (r *SmartRouter) channelKeyCandidates(upstream *config.UpstreamConfig, executionKind, model string, source ...string) []routingKeyCandidate {
 	if r == nil || upstream == nil || len(upstream.APIKeys) == 0 {
 		return nil
 	}
@@ -106,7 +87,7 @@ func (r *SmartRouter) channelKeyCandidates(upstream *config.UpstreamConfig, exec
 			return r.modelCircuitProbe(executionKind, channelUID, apiKey, model)
 		}
 	}
-	cands := keypool.CandidatesForModelWeighted(upstream, nil, model, circuitProbe, nil)
+	cands := keypool.CandidatesForModelWeighted(upstream, nil, model, circuitProbe, nil, source...)
 	out := make([]routingKeyCandidate, 0, len(cands))
 	for _, c := range cands {
 		out = append(out, routingKeyCandidate{
@@ -263,7 +244,33 @@ func (r *SmartRouter) expandChannelCandidates(
 		if !res.Supported {
 			continue
 		}
-		keys := r.channelKeyCandidates(upstream, executionKind, res.ActualModel)
+		var source []string
+		if res.KeyMappingSource != "" {
+			source = []string{res.KeyMappingSource}
+		}
+		keys := r.channelKeyCandidates(upstream, executionKind, res.ActualModel, source...)
+		if len(source) != 0 {
+			var cfg *config.Config
+			if r.configManager != nil {
+				snapshot := r.configManager.GetConfig()
+				cfg = &snapshot
+			}
+			eligible := keys[:0]
+			for _, key := range keys {
+				actual, scope := upstream.ResolveKeyModel(source[0], key.APIKey)
+				if cfg != nil && !scheduler.KeyModelProtocolAllowed(cfg, route, source[0], actual) {
+					continue
+				}
+				if scope != "" && !r.keyMappingEndpointAvailable(upstream, key.APIKey, actual) {
+					continue
+				}
+				eligible = append(eligible, key)
+			}
+			keys = eligible
+			if len(keys) == 0 {
+				continue
+			}
+		}
 		var orderEvidence map[int]ManualOrderItem
 		if len(order) > 0 && order[0] != "" {
 			orderEvidence = make(map[int]ManualOrderItem, len(keys))
@@ -275,8 +282,12 @@ func (r *SmartRouter) expandChannelCandidates(
 			}
 			for i, k := range keys {
 				url := latencyBaseURL(upstream, k.APIKey)
-				q, ok := ManualOrderQuality(profiles, res.ActualModel, computeMetricsIdentityKey(url, k.APIKey, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(executionKind), upstream.ServiceType)))
-				items[i] = ManualOrderItem{Cost: k.Index, Quality: q, QualityKnown: ok, Model: res.ActualModel}
+				actual := res.ActualModel
+				if len(source) != 0 {
+					actual, _ = upstream.ResolveKeyModel(source[0], k.APIKey)
+				}
+				q, ok := ManualOrderQuality(profiles, actual, computeMetricsIdentityKey(url, k.APIKey, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(executionKind), upstream.ServiceType)))
+				items[i] = ManualOrderItem{Cost: k.Index, Quality: q, QualityKnown: ok, Model: actual}
 				orderEvidence[k.Index] = items[i]
 			}
 			ranked := make([]routingKeyCandidate, len(keys))
@@ -313,14 +324,27 @@ func (r *SmartRouter) expandChannelCandidates(
 		stop := false
 		for i := range keys {
 			key := keys[i]
+			keyRes := res
+			if len(source) != 0 {
+				actual, scope := upstream.ResolveKeyModel(source[0], key.APIKey)
+				keyRes.ActualModel, keyRes.MappedModel = actual, ""
+				keyRes.MappingSource, keyRes.MappingReason = "", ""
+				if scope != "" {
+					keyRes.MappedModel = actual
+					keyRes.MappingSource, keyRes.MappingReason = "manual_mapping", "matched channel model mapping"
+					if scope == "key" {
+						keyRes.MappingSource, keyRes.MappingReason = "key_model_mapping", "matched Key model mapping"
+					}
+				}
+			}
 			for _, effort := range efforts {
 				if channelRows >= routingCandidateRowsPerChannelLimit {
 					stop = true
 					break
 				}
-				entry := r.buildChannelEntryForKey(ch, upstream, executionKind, res.ActualModel,
+				entry := r.buildChannelEntryForKey(ch, upstream, executionKind, keyRes.ActualModel,
 					upstreamModelCapabilities, &key, keyProfiles, effort, taskClass)
-				applyResolutionIdentity(&entry, channelUID, executionKind, res, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
+				applyResolutionIdentity(&entry, channelUID, executionKind, keyRes, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
 				entry.Route = route
 				entry.KeyOrder = key.Index
 				if ch.CollectGlobalKeys && len(order) > 0 && order[0] != "" {

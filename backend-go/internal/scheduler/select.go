@@ -175,7 +175,7 @@ func (s *ChannelScheduler) federateDefaultCandidates(ctx context.Context, reques
 					continue
 				}
 				sibling.requestModel, actualModel = source, target
-			} else if upstream.ManualModel(model) != "" {
+			} else if upstream.ManualModel(model) != "" || upstream.HasKeyModelMapping(model) {
 				supported, resolvedModel, reason := s.resolveModelSupportWithActual(ctx, kind, upstream, model)
 				if !supported {
 					trace.skipChannel(sibling, "protocol_federation", "unsupported_model", reason)
@@ -205,12 +205,12 @@ func (s *ChannelScheduler) federateDefaultCandidates(ctx context.Context, reques
 			if target := upstream.ManualModel(sourceModel); target != "" {
 				expectedModel = target
 			}
-			if actualModel != expectedModel {
+			if actualModel != expectedModel && !upstream.HasKeyModelMapping(sourceModel) {
 				trace.skipChannel(sibling, "protocol_federation", "model_change_not_allowed", "")
 				continue
 			}
 			sibling.ActualModel = actualModel
-			if s.channelModelCircuitOpenByRoute(upstream, sibling.Route, actualModel) {
+			if !upstream.HasKeyModelMapping(sourceModel) && s.channelModelCircuitOpenByRoute(upstream, sibling.Route, actualModel) {
 				trace.skipChannel(sibling, "protocol_federation", "model_circuit_open", actualModel)
 				continue
 			}
@@ -260,7 +260,11 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 				}
 				requestModel = source
 			}
-			if !protocolPreferenceAllows(&bindingSnapshot, result.Route, requestModel, result.ExecutionModel) {
+			allowed := protocolPreferenceAllows(&bindingSnapshot, result.Route, requestModel, result.ExecutionModel)
+			if result.Upstream.HasKeyModelMapping(requestModel) && result.ExecutionKeyIdentity == "" {
+				_, allowed = keyModelProtocolTarget(&bindingSnapshot, result.Route, result.Upstream, requestModel)
+			}
+			if !allowed {
 				trace := result.Trace
 				if trace != nil {
 					trace.skipChannel(ChannelInfo{Route: result.Route, Index: result.ChannelIndex}, "protocol_binding_guard", "binding_conflict", "")
@@ -712,6 +716,11 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 		} else if target := upstream.ManualModel(model); target != "" {
 			expectedModel = target
 		}
+		if upstream.HasKeyModelMapping(ch.modelSource(model)) && ch.PinnedKeyIdentity != "" {
+			if key := keypool.ResolveKeyIdentity(upstream, ch.PinnedKeyIdentity); key != "" {
+				expectedModel, _ = upstream.ResolveKeyModel(ch.modelSource(model), key)
+			}
+		}
 		if ch.ActualModel != "" && ch.ActualModel != expectedModel {
 			trace.skipChannel(ch, "model_contract", "model_change_not_allowed", "")
 			continue
@@ -790,7 +799,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	}
 
 	if opts.GlobalKeys != nil && !bindingSnapshot.AutopilotRouting.KillSwitch && !overflowRedirected && candidateModels == nil && routePrefix == "" && channelName == "" {
-		activeChannels = s.orderGlobalKeys(activeChannels, opts.GlobalKeys, &bindingSnapshot, outputFallback)
+		activeChannels = s.orderGlobalKeys(activeChannels, opts.GlobalKeys, &bindingSnapshot, outputFallback, model)
 		if opts.GlobalKeys.Active {
 			trace.setOrder("manual_order_global_key", activeChannels)
 			order := &trace.Orders[len(trace.Orders)-1]
@@ -1187,6 +1196,21 @@ func (s *ChannelScheduler) candidateCircuitModel(upstream *config.UpstreamConfig
 //
 // fail-open：过滤后为空时返回原列表。全渠道同时熔断多半意味着上游或网络整体异常，
 // 此时应让请求带着真实的上游错误返回，而不是退化成"没有可用渠道"掩盖真正的故障原因。
+func (s *ChannelScheduler) allKeyTargetsIsolated(upstream *config.UpstreamConfig, kind ChannelKind, source string) bool {
+	mm := s.getMetricsManager(kind)
+	if mm == nil || mm.ModelCircuit() == nil {
+		return false
+	}
+	candidates := keypool.CandidatesForModelWeighted(upstream, nil, source, nil, nil, source)
+	for _, key := range candidates {
+		target, _ := upstream.ResolveKeyModel(source, key.APIKey)
+		if mm.ModelCircuit().IsAvailable(upstream.ChannelUID, metrics.ModelCircuitKeyHash(key.APIKey), target) {
+			return false
+		}
+	}
+	return len(candidates) > 0
+}
+
 func (s *ChannelScheduler) filterChannelsByModelCircuit(channels []ChannelInfo, kind ChannelKind, model string, trace *SelectionTrace) []ChannelInfo {
 	if model == "" || len(channels) == 0 {
 		return channels
@@ -1199,7 +1223,11 @@ func (s *ChannelScheduler) filterChannelsByModelCircuit(channels []ChannelInfo, 
 		upstream := s.getUpstreamByRoute(route)
 		executionKind := ChannelKind(route.Kind)
 		actualModel := s.candidateCircuitModel(upstream, ch, model)
-		if s.channelModelCircuitOpen(upstream, executionKind, actualModel) {
+		open := s.channelModelCircuitOpen(upstream, executionKind, actualModel)
+		if upstream.HasKeyModelMapping(ch.modelSource(model)) {
+			open = s.allKeyTargetsIsolated(upstream, executionKind, ch.modelSource(model))
+		}
+		if open {
 			skipped = append(skipped, ch)
 			continue
 		}
@@ -1920,7 +1948,7 @@ func (s *ChannelScheduler) resolveModelSupportWithActual(ctx context.Context, ki
 	resolver := s.modelSupportResolverFunc
 	s.mu.RUnlock()
 
-	if target := upstream.ManualModel(model); target != "" {
+	if target := upstream.ManualModel(model); target != "" || upstream.HasKeyModelMapping(model) {
 		supported, reason := upstream.ExplainModelSupport(model)
 		return supported, target, reason
 	}
