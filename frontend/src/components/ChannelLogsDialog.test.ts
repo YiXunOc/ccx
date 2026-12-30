@@ -97,6 +97,7 @@ describe('ChannelLogsDialog request chain', () => {
     ])
     const links = wrapper.findAll('.log-item button').filter(node => node.text() === 'channelLogs.requestChain')
     expect(links).toHaveLength(2)
+    expect(getComputedStyle(links[0].element).fontSize).toBe('12px')
     await links[0].trigger('click')
     await links[1].trigger('click')
     const dialog = wrapper.findComponent({ name: 'RequestAttemptsDialog' })

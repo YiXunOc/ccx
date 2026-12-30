@@ -1458,6 +1458,7 @@
   "autopilot.modePanel.affinityPriority": "Aktifkan prioritas afinitas",
   "autopilot.modePanel.affinityPriorityHint": "Mati secara default agar urutan routing cerdas atau utama/cadangan tetap diprioritaskan. Saat aktif, kanal afinitas yang dapat dicoba hanya diprioritaskan jika masih berada dalam kandidat mode saat ini; aturan model, protokol, key, circuit, cooldown, dan rate limit tetap berlaku. Berlaku untuk permintaan baru setelah disimpan.",
   "autopilot.modePanel.requestLogsEnable": "Aktifkan pencatatan permintaan",
+  "autopilot.modePanel.requestLogsHint": "Pengaktifan memerlukan konfirmasi. Perubahan langsung berlaku tanpa menekan Simpan. Saat aktif, isi permintaan dan respons baru diarsipkan tanpa penyamaran. Penonaktifan tidak menghapus catatan lama.",
   "autopilot.modePanel.requestLogsDisable": "Nonaktifkan pencatatan permintaan",
   "autopilot.modePanel.requestLogsActive": "Pencatatan permintaan aktif",
   "autopilot.modePanel.requestLogsUnavailable": "Perekaman data asli tidak aktif. Konfirmasi ulang; jika masih gagal, periksa direktori log dan arsip.",

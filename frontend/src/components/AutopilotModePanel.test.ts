@@ -8,6 +8,11 @@ import type { SmartRoutingConfig } from '@/services/api-types'
 import zhCN from '@/locales/zh-CN.json'
 import en from '@/locales/en.json'
 import id from '@/locales/id.json'
+import vuetify from '@/plugins/vuetify'
+
+vi.hoisted(() => {
+  vi.stubGlobal('CSS', { supports: () => false })
+})
 
 vi.mock('@/i18n', () => ({
   useI18n: () => ({ t: (key: string) => key }),
@@ -280,9 +285,10 @@ describe('AutopilotModePanel KillSwitch', () => {
     expect(toggle.attributes('data-model')).toBe('true')
     expect(toggle.attributes('disabled')).toBeUndefined()
     const switches = wrapper.findAllComponents(VSwitchStub)
-    expect(switches.map(control => control.props('label')).slice(-2)).toEqual([
+    expect(switches.map(control => control.props('label')).slice(-3)).toEqual([
       'autopilot.modePanel.keyAutoWeight',
       'autopilot.modePanel.affinityPriority',
+      'autopilot.modePanel.requestLogsEnable',
     ])
     await toggle.trigger('click')
     expect(wrapper.emitted('update:config')).toBeUndefined()
@@ -335,21 +341,60 @@ describe('AutopilotModePanel KillSwitch', () => {
   })
 })
 
-it('confirms enable and disables independently', async () => {
-  const value = config()
-  const wrapper = mountPanel(value)
-  await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
-  expect(wrapper.emitted('set-request-logs')).toBeUndefined()
-  await wrapper.get('[data-testid="request-log-cancel"]').trigger('click')
-  expect(wrapper.find('[data-testid="request-log-confirm"]').exists()).toBe(false)
-  await wrapper.get('[data-testid="request-log-enable"]').trigger('click')
+it('uses the real logging switch without changing state before confirmation or backend success', async () => {
+  const wrapper = mount(AutopilotModePanel, {
+    attachTo: document.body,
+    props: { config: config(), saving: false },
+    global: { plugins: [vuetify], stubs: { VDialog: passthroughStub, VProgressCircular: true } },
+  })
+  try {
+    const toggle = wrapper.get<HTMLInputElement>('input[aria-label="autopilot.modePanel.requestLogsEnable"]')
+    expect(wrapper.get(`[id="${toggle.attributes('aria-describedby')}"]`).text()).toBe('autopilot.modePanel.requestLogsHint')
+    expect(toggle.element.checked).toBe(false)
+    toggle.element.click()
+    await nextTick()
+    expect(wrapper.emitted('set-request-logs')).toBeUndefined()
+    await wrapper.get('[data-testid="request-log-cancel"]').trigger('click')
+    expect(toggle.element.checked).toBe(false)
+    toggle.element.click()
+    await nextTick()
+    await wrapper.get('[data-testid="request-log-confirm"]').trigger('click')
+    expect(wrapper.emitted('set-request-logs')).toEqual([[true]])
+    expect(toggle.element.checked).toBe(false)
+
+    await wrapper.setProps({ config: config({ requestLogCollectionEnabled: true, requestLogCollectionActive: true }) })
+    expect(toggle.element.checked).toBe(true)
+    expect(wrapper.find('[data-testid="request-log-status"]').exists()).toBe(true)
+    toggle.element.click()
+    await nextTick()
+    expect(wrapper.emitted('set-request-logs')).toEqual([[true], [false]])
+    await wrapper.setProps({ saving: true })
+    expect(toggle.element.disabled).toBe(true)
+    await wrapper.setProps({ saving: false })
+    expect(toggle.element.checked).toBe(true)
+    expect(wrapper.emitted('update:config')).toBeUndefined()
+    await wrapper.setProps({ config: config() })
+    expect(toggle.element.checked).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('shows an inactive configured collector as off and still allows retry or disable', async () => {
+  const wrapper = mountPanel(config({ requestLogCollectionEnabled: true, requestLogCollectionActive: false }))
+  const toggle = wrapper.get('[data-testid="request-log-switch"]')
+  expect(toggle.attributes('data-model')).toBe('false')
+  expect(wrapper.text()).toContain('autopilot.modePanel.requestLogsUnavailable')
+  await toggle.trigger('click')
   await wrapper.get('[data-testid="request-log-confirm"]').trigger('click')
   expect(wrapper.emitted('set-request-logs')).toEqual([[true]])
-  await wrapper.setProps({ config: config({ requestLogCollectionEnabled: true, requestLogCollectionActive: true }) })
-  expect(wrapper.find('[data-testid="request-log-status"]').exists()).toBe(true)
   await wrapper.get('[data-testid="request-log-disable"]').trigger('click')
   expect(wrapper.emitted('set-request-logs')).toEqual([[true], [false]])
-  expect(wrapper.emitted('update:config')).toBeUndefined()
-  await wrapper.setProps({ config: config({ requestLogCollectionEnabled: false, requestLogCollectionActive: false }) })
-  expect(wrapper.find('[data-testid="request-log-disable"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('provides logging switch guidance in every locale', () => {
+  for (const messages of [zhCN, en, id]) {
+    expect(messages).toHaveProperty(['autopilot.modePanel.requestLogsHint'], expect.any(String))
+  }
 })

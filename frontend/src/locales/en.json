@@ -1458,6 +1458,7 @@
   "autopilot.modePanel.affinityPriority": "Enable affinity priority",
   "autopilot.modePanel.affinityPriorityHint": "Off by default so the current smart or primary/backup routing order wins. When enabled, a usable affinity channel is preferred only if it remains in the current mode's candidate set; model, protocol, key, circuit, cooldown, and rate-limit rules still apply. Takes effect for new requests after saving.",
   "autopilot.modePanel.requestLogsEnable": "Enable request logging",
+  "autopilot.modePanel.requestLogsHint": "Turning on requires confirmation. Changes take effect immediately without clicking Save. While on, new request and response bodies are archived without redaction. Turning off keeps existing logs.",
   "autopilot.modePanel.requestLogsDisable": "Disable request logging",
   "autopilot.modePanel.requestLogsActive": "Request logging enabled",
   "autopilot.modePanel.requestLogsUnavailable": "Raw capture is inactive. Confirm enablement again; if it still fails, check the log and archive directories.",

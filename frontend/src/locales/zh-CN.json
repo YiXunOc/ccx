@@ -1458,6 +1458,7 @@
   "autopilot.modePanel.affinityPriority": "启用亲和优先",
   "autopilot.modePanel.affinityPriorityHint": "默认关闭以优先采用当前智能或主备选路结果。开启后，仅当当前模式候选中包含可尝试的亲和渠道时，才优先复用该渠道；模型、协议、Key、熔断、冷却及限流等规则仍生效。保存后对新请求实时生效。",
   "autopilot.modePanel.requestLogsEnable": "启用日志收集",
+  "autopilot.modePanel.requestLogsHint": "开启需确认。启停成功后立即生效，无需点击「保存」。开启后原样归档新请求及响应正文（不脱敏）；关闭只停止新采集，不删除已有日志。",
   "autopilot.modePanel.requestLogsDisable": "关闭日志收集",
   "autopilot.modePanel.requestLogsActive": "日志收集已启用",
   "autopilot.modePanel.requestLogsUnavailable": "原文采集未启动。请重新确认启用；若仍失败，检查日志和归档目录。",

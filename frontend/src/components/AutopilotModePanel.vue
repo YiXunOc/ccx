@@ -159,22 +159,33 @@
           <div class="text-caption text-medium-emphasis mt-1">
             {{ t('autopilot.modePanel.affinityPriorityHint') }}
           </div>
-          <div class="mt-4">
-            <div v-if="config.requestLogCollectionActive" data-testid="request-log-status" role="status">
-              {{ t('autopilot.modePanel.requestLogsActive') }}
+          <v-switch
+            data-testid="request-log-switch"
+            :model-value="requestLogsActive"
+            :label="t('autopilot.modePanel.requestLogsEnable')"
+            :aria-describedby="requestLogsHintId"
+            :disabled="saving"
+            color="primary"
+            density="compact"
+            hide-details
+            class="mt-3"
+            @update:model-value="updateRequestLogs"
+            @input="restoreRequestLogsChecked"
+          />
+          <div :id="requestLogsHintId" class="text-caption text-medium-emphasis mt-1">
+            {{ t('autopilot.modePanel.requestLogsHint') }}
+          </div>
+          <div v-if="requestLogsActive" data-testid="request-log-status" role="status" class="text-caption mt-1">
+            {{ t('autopilot.modePanel.requestLogsActive') }}
+          </div>
+          <div v-else-if="config.requestLogCollectionEnabled" class="d-flex align-center flex-wrap ga-2 mt-1">
+            <div role="status" class="text-caption text-warning">
+              {{ t('autopilot.modePanel.requestLogsUnavailable') }}
             </div>
-            <template v-else>
-              <div v-if="config.requestLogCollectionEnabled" role="status" class="text-warning">
-                {{ t('autopilot.modePanel.requestLogsUnavailable') }}
-              </div>
-              <v-btn data-testid="request-log-enable" variant="tonal" :disabled="saving" @click="confirmRequestLogs = true">
-                {{ t('autopilot.modePanel.requestLogsEnable') }}
-              </v-btn>
-            </template>
             <v-btn
-              v-if="config.requestLogCollectionEnabled || config.requestLogCollectionActive"
               data-testid="request-log-disable"
-              variant="tonal"
+              size="small"
+              variant="text"
               :disabled="saving"
               @click="emit('set-request-logs', false)"
             >
@@ -224,7 +235,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, useId, watch } from 'vue'
 import { useI18n } from '@/i18n'
 import type { RoutingScenario, ScenarioPresetView, SmartRoutingConfig } from '@/services/api-types'
 
@@ -240,6 +251,19 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const confirmRequestLogs = ref(false)
+const requestLogsActive = computed(() => props.config.requestLogCollectionActive === true)
+const requestLogsHintId = useId()
+
+function updateRequestLogs(enabled: boolean | null) {
+  if (props.saving || typeof enabled !== 'boolean' || enabled === requestLogsActive.value) return
+  if (enabled) confirmRequestLogs.value = true
+  else emit('set-request-logs', false)
+}
+
+function restoreRequestLogsChecked(event: Event) {
+  // The native checkbox changes before Vuetify emits; keep it aligned until the backend responds.
+  if (event.target instanceof HTMLInputElement) event.target.checked = requestLogsActive.value
+}
 
 function enableRequestLogs() {
   if (props.saving || props.config.requestLogCollectionActive) return

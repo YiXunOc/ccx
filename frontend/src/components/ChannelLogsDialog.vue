@@ -201,6 +201,7 @@
                   prepend-icon="mdi-source-branch"
                   tag="button"
                   type="button"
+                  style="font-size: 12px;"
                   @click.stop="openRequestAttempts(row.log)"
                 >
                   {{ t('channelLogs.requestChain') }}
