@@ -512,7 +512,7 @@
   "channelCard.availableModels": "Available models for this key",
   "channelCard.availableModelsHint": "Leave empty to allow all models",
   "channelCard.keyModelMapping": "Key model mapping",
-  "channelCard.keyModelMappingHint": "One rule per line: source => target. Matching rules override the channel; leave empty to inherit. Saved with the channel.",
+  "channelCard.keyModelMappingHint": "One rule per line: source => target. Matching rules override the channel; leave empty to inherit. Changes are applied when you save the channel.",
   "channelCard.disabledGroupModels": "Manually disabled group models",
   "channelCard.disableGroupModel": "Disable model",
   "channelCard.restoreGroupModel": "Restore model",
@@ -1738,6 +1738,6 @@
   "channelCard.groupModelInlineHint": "New exclusions pending channel save",
   "channelCard.groupModelInvalidPattern": "Only exact names, prefix*, *suffix, *contains*, or * are supported",
   "channelCard.groupModelConfirmAll": "Exclude all models for this key or quota group?",
-  "channelCard.keyDetail": "Key details (multiplier / model exclusion)",
+  "channelCard.keyDetail": "Key details",
   "subscription.keyMultiplier.stagedHint": "Changes take effect when the channel is saved"
 }

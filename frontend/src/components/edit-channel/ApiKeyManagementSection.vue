@@ -376,9 +376,9 @@
 
                 <template #append>
                   <div class="d-flex align-center ga-1" @click.stop>
-                    <!-- 统一详情入口（渠道列表同款下箭头）：展开后同块承载 Key 倍率与分组模型排除 -->
+                    <!-- 统一详情入口：展开后可编辑 Key 级模型映射及其他可用设置 -->
                     <v-tooltip
-                      v-if="!row.disabled && row.keyUid && channelUid && channelKind"
+                      v-if="!row.disabled"
                       :text="t('channelCard.keyDetail')"
                       location="top"
                       :open-delay="150"
@@ -392,6 +392,7 @@
                           :color="expandedDetailKey === row.key ? 'primary' : 'default'"
                           icon
                           variant="text"
+                          @keydown.enter.stop
                           @click="toggleKeyDetail(row)"
                         >
                           <v-icon size="small">{{ expandedDetailKey === row.key ? 'mdi-chevron-up' : 'mdi-chevron-down' }}</v-icon>
@@ -554,16 +555,13 @@
                       </v-btn>
                     </template>
                   </v-tooltip>
-                    <v-btn v-if="!row.disabled" size="small" icon="mdi-swap-horizontal" variant="text"
-                      :aria-label="t('channelCard.keyModelMapping')" :title="t('channelCard.keyModelMapping')"
-                      @click="openKeyMapping(row)" />
                   </div>
                 </template>
               </v-list-item>
 
               <v-expand-transition>
-                <!-- Key 行统一详情面板：倍率（变更即保存）与分组模型排除（模型定稿即提交）同块展示 -->
-                <div v-if="row.keyUid && channelUid && channelKind && expandedDetailKey === row.key" class="volcengine-key-detail px-4 pt-3 pb-4">
+                <div v-if="!row.disabled && expandedDetailKey === row.key" class="volcengine-key-detail px-4 pt-3 pb-4">
+                  <template v-if="row.keyUid && channelUid && channelKind">
                   <div class="text-caption text-medium-emphasis mb-2">
                     <code>{{ maskApiKey(row.key) }}</code>
                     <v-chip size="x-small" color="secondary" variant="tonal" class="ml-2">
@@ -700,6 +698,21 @@
                   </div>
                   <div v-if="groupModelError" id="model-exclusion-error" class="text-error text-caption mt-1" role="alert">{{ groupModelError }}</div>
                   <div class="text-caption text-medium-emphasis mt-2">{{ t('channelCard.groupModelInlineHint') }}</div>
+                  <v-divider class="my-3" />
+                  </template>
+
+                  <v-textarea
+                    :model-value="keyMappingDrafts.get(row.key) ?? savedKeyMappingText(row.key)"
+                    :label="t('channelCard.keyModelMapping')"
+                    :placeholder="t('channelEditor.modelMapping.placeholder')"
+                    :hint="t('channelCard.keyModelMappingHint')"
+                    :error-messages="keyMappingErrorKey === row.key ? [t('channelEditor.modelMapping.invalid')] : []"
+                    persistent-hint
+                    rows="3"
+                    variant="outlined"
+                    density="compact"
+                    @update:model-value="updateKeyMappingDraft(row.key, $event)"
+                  />
                 </div>
               </v-expand-transition>
 
@@ -1506,27 +1519,11 @@
         </div>
       </v-card-text>
     </v-card>
-
-    <v-dialog v-model="keyMappingOpen" max-width="540">
-      <v-card :title="t('channelCard.keyModelMapping')">
-        <v-card-text>
-          <v-textarea v-model="keyMappingText" :label="t('channelCard.keyModelMapping')"
-            :placeholder="t('channelEditor.modelMapping.placeholder')"
-            :hint="t('channelCard.keyModelMappingHint')" persistent-hint
-            :error-messages="keyMappingError ? [t('channelEditor.modelMapping.invalid')] : []" />
-        </v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn @click="keyMappingOpen = false">{{ t('app.actions.cancel') }}</v-btn>
-          <v-btn color="primary" @click="stageKeyMapping">{{ t('app.actions.confirm') }}</v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from '../../i18n'
 import { ApiError, ApiService } from '../../services/api'
 import type {
@@ -1635,10 +1632,12 @@ watch(() => props.dialogOpen, open => {
     groupModelForm.value.model = ''
     groupModelError.value = ''
     groupModelComposing.value = false
+    keyMappingDrafts.clear()
+    keyMappingErrorKey.value = null
     closeKeyDetail()
   }
 })
-// Key 行统一详情展开（倍率 + 分组模型排除同一块）：一次只展开一行，切换即重置编辑态。
+// Key 行统一详情：一次只展开一行。
 const expandedDetailKey = ref<string | null>(null)
 const multiplierEditing = ref<ChannelApiKeyRow | null>(null)
 const multiplierForm = ref<{ groupMultiplier: number | string | null; consumptionPolicy: 'normal' | 'opportunistic' | null }>({ groupMultiplier: null, consumptionPolicy: null })
@@ -1841,30 +1840,39 @@ const planRowTitle = (): string => {
 
 const hasConfigurableKeys = computed(() => props.serviceType === 'copilot' || keyRows.value.length > 0)
 
-const keyMappingOpen = ref(false)
-const keyMappingText = ref('')
-const keyMappingError = ref(false)
-const keyMappingRow = ref<ChannelApiKeyRow>()
-function openKeyMapping(row: ChannelApiKeyRow) {
-  keyMappingRow.value = row
-  keyMappingText.value = formatModelMapping(props.apiKeyConfigs?.find(cfg => cfg.key === row.key)?.modelMapping)
-  keyMappingError.value = false
-  keyMappingOpen.value = true
+const keyMappingDrafts = reactive(new Map<string, string>())
+const keyMappingErrorKey = ref<string | null>(null)
+const savedKeyMappingText = (key: string) => formatModelMapping(props.apiKeyConfigs?.find(cfg => cfg.key === key)?.modelMapping)
+
+function updateKeyMappingDraft(key: string, text: string) {
+  if (text === savedKeyMappingText(key)) keyMappingDrafts.delete(key)
+  else keyMappingDrafts.set(key, text)
+  if (keyMappingErrorKey.value === key) keyMappingErrorKey.value = null
 }
-function stageKeyMapping() {
-  const row = keyMappingRow.value
-  if (!row || !props.apiKeys.includes(row.key)) return
-  try {
-    const modelMapping = parseModelMapping(keyMappingText.value)
-    const configs = [...(props.apiKeyConfigs ?? [])]
+
+function finalizeKeyMappings() {
+  if (!keyMappingDrafts.size) return true
+  const configs = [...(props.apiKeyConfigs ?? [])]
+  let changed = false
+  for (const row of keyRows.value) {
+    const draft = keyMappingDrafts.get(row.key)
+    if (row.disabled || draft === undefined) continue
+    let modelMapping: Record<string, string>
+    try {
+      modelMapping = parseModelMapping(draft)
+    } catch {
+      if (expandedDetailKey.value !== row.key) openKeyDetail(row)
+      keyMappingErrorKey.value = row.key
+      return false
+    }
     const index = configs.findIndex(cfg => cfg.key === row.key)
     if (index < 0) configs.push({ key: row.key, keyUid: row.keyUid, credentialUid: row.credentialUid, modelMapping })
     else configs[index] = { ...configs[index], modelMapping }
-    emit('update:apiKeyConfigs', configs)
-    keyMappingOpen.value = false
-  } catch {
-    keyMappingError.value = true
+    changed = true
   }
+  keyMappingErrorKey.value = null
+  if (changed) emit('update:apiKeyConfigs', configs)
+  return true
 }
 
 function availableModelsForKey(key: string): string[] {
@@ -1921,18 +1929,26 @@ const openMultiplierEditor = (row: ChannelApiKeyRow) => {
   }
 }
 
-// Key 行统一详情展开（替代旧弹窗与两个独立入口）：一次只展开一行，切换即重置编辑态。
-// 面板同时承载 Key 倍率（暂存表单，随渠道主保存落盘）与分组模型排除（暂存，主保存后提交）。
+// Key 行一次只展开一行，模型映射草稿按 Key 保留。
+// Key 倍率和模型映射随渠道主保存落盘；分组模型排除暂存后在主保存后提交。
 const toggleKeyDetail = (row: ChannelApiKeyRow) => {
   if (!submitGroupModelDisable()) return
   if (expandedDetailKey.value === row.key) {
     closeKeyDetail()
     return
   }
-  openMultiplierEditor(row)
-  groupModelEditing.value = row
-  groupModelForm.value = { model: '' }
-  emit('ensure-models-loaded')
+  openKeyDetail(row)
+}
+
+const openKeyDetail = (row: ChannelApiKeyRow) => {
+  if (row.keyUid && props.channelUid && props.channelKind) {
+    openMultiplierEditor(row)
+    groupModelEditing.value = row
+    groupModelForm.value = { model: '' }
+    emit('ensure-models-loaded')
+  } else {
+    closeKeyDetail()
+  }
   expandedDetailKey.value = row.key
 }
 
@@ -2078,7 +2094,7 @@ const onGroupModelEnter = (event: KeyboardEvent) => {
   event.preventDefault()
   submitGroupModelDisable()
 }
-defineExpose({ finalizeModelExclusions: submitGroupModelDisable })
+defineExpose({ finalizeModelExclusions: submitGroupModelDisable, finalizeKeyMappings })
 
 const unstageGroupModelDisable = (key: string, model: string) => {
   emit('unstage-group-model-disable', key, model)
@@ -2106,8 +2122,7 @@ const toggleCredentialKey = (key: string) => {
   expandedCredentialKey.value = expandedCredentialKey.value === key ? null : key
 }
 
-// Key 行点击：整条可点按「展开/收起」优先级分发——可编辑渠道优先开倍率详情，
-// 否则回退到套餐用量详情；无详情可开则忽略。其他列表（newapi 账号）同款「点击行即展开」心智。
+// Key 行点击：套餐凭证优先展开用量，其他 Key 展开配置详情。
 const onKeyRowClick = (row: ChannelApiKeyRow) => {
   if (row.disabled) return
   // provider 有套餐/用量凭证且非禁用：展开用量详情（保持原「点击行切凭证详情」）
@@ -2115,10 +2130,7 @@ const onKeyRowClick = (row: ChannelApiKeyRow) => {
     toggleCredentialKey(row.key)
     return
   }
-  // 可编辑渠道普通 Key：展开倍率/分组模型详情
-  if (!row.disabled && row.keyUid && props.channelUid && props.channelKind) {
-    toggleKeyDetail(row)
-  }
+  toggleKeyDetail(row)
 }
 
 const disabledKeyColor = (reason: string) => (
@@ -3028,6 +3040,11 @@ const handleAddKey = () => {
 }
 
 const removeKey = (index: number) => {
+  const key = props.apiKeys[index]
+  if (key !== undefined) {
+    keyMappingDrafts.delete(key)
+    if (keyMappingErrorKey.value === key) keyMappingErrorKey.value = null
+  }
   const updated = props.apiKeys.filter((_, i) => i !== index)
   emit('update:apiKeys', updated)
 }

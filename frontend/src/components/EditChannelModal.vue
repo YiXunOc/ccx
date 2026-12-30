@@ -649,7 +649,7 @@ const newApiPanelRef = ref<InstanceType<typeof NewApiAccountPanel> | null>(null)
 const apiKeySectionRef = ref<InstanceType<typeof ApiKeyManagementSection> | null>(null)
 const handleSubmitWithBind = async () => {
   if (submitting.value) return
-  if (apiKeySectionRef.value?.finalizeModelExclusions() === false) {
+  if (apiKeySectionRef.value?.finalizeModelExclusions() === false || apiKeySectionRef.value?.finalizeKeyMappings() === false) {
     scrollToSection('auth')
     return
   }

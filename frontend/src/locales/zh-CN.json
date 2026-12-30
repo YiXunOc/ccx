@@ -512,7 +512,7 @@
   "channelCard.availableModels": "此 Key 可用模型",
   "channelCard.availableModelsHint": "留空表示允许所有模型",
   "channelCard.keyModelMapping": "Key 级模型映射",
-  "channelCard.keyModelMappingHint": "每行一条：源模型 => 目标模型。仅覆盖匹配项，留空继承渠道规则；随渠道保存。",
+  "channelCard.keyModelMappingHint": "每行一条：源模型 => 目标模型。仅覆盖匹配项，留空继承渠道规则。点击底部「保存」统一提交。",
   "channelCard.disabledGroupModels": "人工禁用的分组模型",
   "channelCard.disableGroupModel": "禁用模型",
   "channelCard.restoreGroupModel": "恢复模型",
@@ -1738,6 +1738,6 @@
   "channelCard.groupModelInlineHint": "新增排除规则待渠道保存",
   "channelCard.groupModelInvalidPattern": "模型规则仅支持精确名称、prefix*、*suffix、*contains* 或 *",
   "channelCard.groupModelConfirmAll": "排除 * 将禁用此 Key 或配额组的全部模型。确认继续？",
-  "channelCard.keyDetail": "Key 详情（倍率 / 模型排除）",
+  "channelCard.keyDetail": "Key 详情",
   "subscription.keyMultiplier.stagedHint": "改动随渠道保存一并生效"
 }

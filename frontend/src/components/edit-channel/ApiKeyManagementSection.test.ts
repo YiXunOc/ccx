@@ -60,6 +60,11 @@ const inputStub = defineComponent({
   emits: ['update:modelValue'],
   template: '<input :type="type" :placeholder="placeholder" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
 })
+const textareaStub = defineComponent({
+  props: ['modelValue', 'placeholder'],
+  emits: ['update:modelValue'],
+  template: '<textarea :placeholder="placeholder" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+})
 const selectStub = defineComponent({
   props: ['modelValue', 'items', 'itemTitle', 'itemValue', 'label'],
   emits: ['update:modelValue'],
@@ -130,7 +135,7 @@ const mountSection = (props: Record<string, unknown> = {}, realChips = false) =>
       }),
       VSelect: selectStub,
       VTextField: inputStub,
-      VTextarea: inputStub,
+      VTextarea: textareaStub,
       VBtn: buttonStub,
       VExpandTransition: passthroughStub,
       VDivider: passthroughStub,
@@ -141,24 +146,71 @@ const mountSection = (props: Record<string, unknown> = {}, realChips = false) =>
 })
 
 describe('ApiKeyManagementSection', () => {
-  it('reopens the Key mapping, rejects invalid edits and stages an explicit clear', async () => {
-    const original = { key: 'sk-1', modelMapping: { Alias: 'Target' }, availableModels: ['Target'] }
-    const wrapper = mountSection({ apiKeyConfigs: [original] })
-    const open = () => wrapper.get('[aria-label="channelCard.keyModelMapping"]').trigger('click')
-    const confirm = () => wrapper.findAll('button').find(button => button.text() === 'app.actions.confirm')!.trigger('click')
-    const input = () => wrapper.get<HTMLInputElement>('input[placeholder="channelEditor.modelMapping.placeholder"]')
-    await open()
-    expect(input().element.value).toBe('Alias => Target')
-    await input().setValue('invalid')
-    await confirm()
+  it('finalizes drafts from multiple Key rows together below model exclusions', async () => {
+    const original = { key: 'sk-1', keyUid: 'uid-1', modelMapping: { Alias: 'Target' }, availableModels: ['Target'] }
+    const sibling = { key: 'sk-2', keyUid: 'uid-2', modelMapping: { Other: 'OtherTarget' } }
+    const wrapper = mountSection({
+      apiKeys: ['sk-1', 'sk-2'], apiKeyConfigs: [original, sibling], channelUid: 'ch-1', channelKind: 'messages',
+    })
+    const keyRow = (key: string) => wrapper.get(`[data-key-row="${key}"]`)
+    const toggle = (key: string) => keyRow(key).get('[aria-label="channelCard.keyDetail"]').trigger('click')
+    const inputSelector = 'textarea[placeholder="channelEditor.modelMapping.placeholder"]'
+    const input = (key: string) => keyRow(key).get<HTMLTextAreaElement>(inputSelector)
+
+    expect(wrapper.find(inputSelector).exists()).toBe(false)
+    await toggle('sk-1')
+    const exclusion = keyRow('sk-1').get('[data-model-exclusion]').element
+    expect(exclusion.compareDocumentPosition(input('sk-1').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(input('sk-1').element.value).toBe('Alias => Target')
+    expect(wrapper.findAll('button').map(button => button.text())).not.toContain('channelCard.saveKeyModelMapping')
+    await input('sk-1').setValue('')
+    await toggle('sk-2')
+    expect(input('sk-2').element.value).toBe('Other => OtherTarget')
+    await input('sk-2').setValue('invalid')
+    await toggle('sk-2')
+    expect(wrapper.find(inputSelector).exists()).toBe(false)
     expect(wrapper.emitted('update:apiKeyConfigs')).toBeUndefined()
-    await input().setValue('')
-    await confirm()
-    const configs = wrapper.emitted('update:apiKeyConfigs')![0][0] as Array<import('../../services/api-types').APIKeyConfig>
-    expect(configs).toEqual([{ ...original, modelMapping: {} }])
-    await wrapper.setProps({ apiKeyConfigs: configs })
-    await open()
+
+    expect(wrapper.vm.finalizeKeyMappings()).toBe(false)
+    await nextTick()
+    expect(input('sk-2').element.value).toBe('invalid')
+    expect(input('sk-2').attributes('error-messages')).toBe('channelEditor.modelMapping.invalid')
+    expect(wrapper.emitted('update:apiKeyConfigs')).toBeUndefined()
+    await input('sk-2').setValue('Other => Updated')
+    await toggle('sk-1')
+    expect(input('sk-1').element.value).toBe('')
+    expect(wrapper.vm.finalizeKeyMappings()).toBe(true)
+    expect(wrapper.emitted('update:apiKeyConfigs')).toEqual([[[
+      { ...original, modelMapping: {} }, { ...sibling, modelMapping: { Other: 'Updated' } },
+    ]]])
+    wrapper.unmount()
+  })
+
+  it('can stage a first mapping for a Key without saved config or channel identity', async () => {
+    const wrapper = mountSection()
+    await wrapper.get('[aria-label="channelCard.keyDetail"]').trigger('click')
+    expect(wrapper.find('[data-model-exclusion]').exists()).toBe(false)
+    await wrapper.get('textarea[placeholder="channelEditor.modelMapping.placeholder"]').setValue('Alias => Target')
+    expect(wrapper.vm.finalizeKeyMappings()).toBe(true)
+    expect(wrapper.emitted('update:apiKeyConfigs')?.[0]?.[0]).toEqual([
+      { key: 'sk-1', keyUid: undefined, credentialUid: undefined, modelMapping: { Alias: 'Target' } },
+    ])
+    wrapper.unmount()
+  })
+
+  it('discards unsaved mapping drafts when the channel editor closes', async () => {
+    const wrapper = mountSection()
+    const detail = () => wrapper.get('[aria-label="channelCard.keyDetail"]').trigger('click')
+    const input = () => wrapper.get<HTMLTextAreaElement>('textarea[placeholder="channelEditor.modelMapping.placeholder"]')
+    await detail()
+    await input().setValue('Alias => Target')
+    await wrapper.setProps({ dialogOpen: false })
+    await wrapper.setProps({ dialogOpen: true })
+    await detail()
     expect(input().element.value).toBe('')
+    expect(wrapper.vm.finalizeKeyMappings()).toBe(true)
+    expect(wrapper.emitted('update:apiKeyConfigs')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('Dashboard物理规则经实际合并进入编辑Key标签，跨协议去重、Key隔离并重开', async () => {

@@ -512,7 +512,7 @@
   "channelCard.availableModels": "Model yang tersedia untuk key ini",
   "channelCard.availableModelsHint": "Kosongkan untuk mengizinkan semua model",
   "channelCard.keyModelMapping": "Pemetaan model key",
-  "channelCard.keyModelMappingHint": "Satu aturan per baris: sumber => target. Aturan yang cocok menggantikan aturan channel; kosongkan untuk mewarisi. Disimpan bersama channel.",
+  "channelCard.keyModelMappingHint": "Satu aturan per baris: sumber => target. Aturan yang cocok menggantikan aturan channel; kosongkan untuk mewarisi. Perubahan diterapkan saat channel disimpan.",
   "channelCard.disabledGroupModels": "Model grup dinonaktifkan manual",
   "channelCard.disableGroupModel": "Nonaktifkan model",
   "channelCard.restoreGroupModel": "Pulihkan model",
@@ -1738,6 +1738,6 @@
   "channelCard.groupModelInlineHint": "Eksklusi baru menunggu penyimpanan kanal",
   "channelCard.groupModelInvalidPattern": "Hanya nama persis, prefix*, *suffix, *contains*, atau * didukung",
   "channelCard.groupModelConfirmAll": "Kecualikan semua model untuk key atau grup kuota ini?",
-  "channelCard.keyDetail": "Detail key (pengali / eksklusi model)",
+  "channelCard.keyDetail": "Detail key",
   "subscription.keyMultiplier.stagedHint": "Perubahan berlaku saat kanal disimpan"
 }
