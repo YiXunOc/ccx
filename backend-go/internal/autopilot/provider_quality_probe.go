@@ -19,7 +19,7 @@ const (
 	defaultProviderQualityMaxBody     = int64(64 * 1024)
 	providerQualityMaxOutputTokens    = 2048
 	providerQualitySourceProbe        = "probe"
-	providerQualityCanaryVersion      = "pq-v1-20260715"
+	providerQualityCanaryVersion      = "pq-v2-first-content"
 )
 
 const providerQualityCanaryPrompt = `Return exactly one JSON object and no markdown or explanation. Solve all fields independently. Required keys and types: answer (integer), sequence (integer), checksum (string). Tasks: answer=17*19; sequence=the next Fibonacci number after [2,3,5,8]; checksum=concatenate the first letters of Alpha, Bravo, Charlie.`
@@ -79,13 +79,14 @@ type ProviderQualityEvidence struct {
 
 // ProviderQualitySampleResult 描述一次真实上游调用的脱敏结果。
 type ProviderQualitySampleResult struct {
-	Index      int                       `json:"index"`
-	StatusCode int                       `json:"statusCode,omitempty"`
-	LatencyMs  int64                     `json:"latencyMs"`
-	Score      float64                   `json:"score"`
-	Dimensions ProviderQualityDimensions `json:"dimensions"`
-	Evidence   ProviderQualityEvidence   `json:"evidence"`
-	ErrorCode  string                    `json:"errorCode,omitempty"`
+	Index          int                       `json:"index"`
+	StatusCode     int                       `json:"statusCode,omitempty"`
+	LatencyMs      int64                     `json:"latencyMs"`      // 响应头耗时，仅诊断
+	FirstContentMs *int64                    `json:"firstContentMs"` // nil 表示未观测到有效正文
+	Score          float64                   `json:"score"`
+	Dimensions     ProviderQualityDimensions `json:"dimensions"`
+	Evidence       ProviderQualityEvidence   `json:"evidence"`
+	ErrorCode      string                    `json:"errorCode,omitempty"`
 }
 
 // ProviderQualityBudgetState 返回当前进程内的 L3 每日预算状态。
@@ -238,7 +239,7 @@ func (p *ProviderQualityProbe) Probe(ctx context.Context, input ProviderQualityP
 	for i := 1; i <= input.Repetitions; i++ {
 		sample := p.runSample(ctx, profile, upstream, apiKey, input.ModelID, i)
 		result.Samples = append(result.Samples, sample)
-		if sample.ErrorCode == "" && sample.Evidence.ContentPresent {
+		if sample.ErrorCode == "" && sample.FirstContentMs != nil && sample.Evidence.ContentPresent {
 			result.SuccessCount++
 		}
 	}
@@ -336,7 +337,7 @@ func (p *ProviderQualityProbe) persistResult(
 	modelProfile.ProviderQualityProbeVersion = providerQualityCanaryVersion
 	modelProfile.LastProbeAt = now
 	modelProfile.ProbeSuccess = true
-	modelProfile.ProbeLatencyMs = averageSuccessfulProviderQualityLatency(result.Samples)
+	modelProfile.ProviderQualityFirstContentMs = averageProviderQualityFirstContent(result.Samples)
 	modelProfile.ProbeConfidence = result.Confidence
 	modelProfile.UpdatedAt = now
 
@@ -385,18 +386,18 @@ func (p *ProviderQualityProbe) newProviderQualityModelProfile(
 	return modelProfile
 }
 
-func averageSuccessfulProviderQualityLatency(samples []ProviderQualitySampleResult) int64 {
-	var total int64
-	var count int64
+func averageProviderQualityFirstContent(samples []ProviderQualitySampleResult) *int64 {
+	var total, count int64
 	for _, sample := range samples {
-		if sample.ErrorCode != "" || !sample.Evidence.ContentPresent {
+		if sample.ErrorCode != "" || sample.FirstContentMs == nil || !sample.Evidence.ContentPresent {
 			continue
 		}
-		total += sample.LatencyMs
+		total += *sample.FirstContentMs
 		count++
 	}
 	if count == 0 {
-		return 0
+		return nil
 	}
-	return total / count
+	avg := total / count
+	return &avg
 }

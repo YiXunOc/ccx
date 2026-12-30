@@ -103,7 +103,7 @@ func ManualOrderIndices(mode CostPreferenceMode, items []ManualOrderItem) []int 
 // or an inferred quality number copied across Keys.
 func ManualOrderQuality(profiles []ModelProfile, model, metricsKey string) (float64, bool) {
 	for _, p := range profiles {
-		if p.MetricsKey == metricsKey && metricsKey != "" && strings.EqualFold(p.ModelID, model) && p.ProviderQualityConfidence >= 0.5 && !math.IsNaN(p.ProviderQualityScore) && p.ProviderQualityScore >= 0 && p.ProviderQualityScore <= 1 && (p.ProviderQualitySource == "probe" || p.ProviderQualitySource == "user_feedback") {
+		if p.MetricsKey == metricsKey && metricsKey != "" && strings.EqualFold(p.ModelID, model) && effectiveProviderQualityConfidence(p) >= 0.5 && !math.IsNaN(p.ProviderQualityScore) && p.ProviderQualityScore >= 0 && p.ProviderQualityScore <= 1 && (p.ProviderQualitySource == "probe" || p.ProviderQualitySource == "user_feedback") {
 			return p.ProviderQualityScore, true
 		}
 	}

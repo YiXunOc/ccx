@@ -83,7 +83,7 @@ func TestBuildProviderQualityRequestProtocols(t *testing.T) {
 		{"claude", "claude", "https://example.com", "sk-ant-test", "/v1/messages", "x-api-key", "sk-ant-test"},
 		{"chat versioned", "openai", "https://example.com/v1", "sk-chat", "/v1/chat/completions", "Authorization", "Bearer sk-chat"},
 		{"responses hash suffix", "responses", "https://example.com#", "sk-responses", "/responses", "Authorization", "Bearer sk-responses"},
-		{"gemini", "gemini", "https://example.com", "gemini-key", "/v1beta/models/gemini-2.5-pro:generateContent", "x-goog-api-key", "gemini-key"},
+		{"gemini", "gemini", "https://example.com", "gemini-key", "/v1beta/models/gemini-2.5-pro:streamGenerateContent", "x-goog-api-key", "gemini-key"},
 	}
 
 	for _, tt := range tests {
@@ -201,6 +201,8 @@ func TestBuildProviderQualityRequestReasoningControl(t *testing.T) {
 	}
 }
 
+const qualityChatSuccess = `data: {"choices":[{"delta":{"content":"{\"answer\":323,\"sequence\":13,\"checksum\":\"ABC\"}"},"finish_reason":"stop"}]}` + "\n\n"
+
 func TestProviderQualityProbePersistsSanitizedEvidence(t *testing.T) {
 	const apiKey = "sk-provider-quality-secret"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -219,11 +221,15 @@ func TestProviderQualityProbePersistsSanitizedEvidence(t *testing.T) {
 			t.Errorf("未使用固定 canary: %#v", body)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"answer\":323,\"sequence\":13,\"checksum\":\"ABC\"}"}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, qualityChatSuccess)
 	}))
 	defer server.Close()
 
 	probe, modelStore, endpoint := newProviderQualityProbeFixture(t, server.URL, apiKey, 3)
+	if err := modelStore.Upsert(&ModelProfile{ChannelUID: endpoint.ChannelUID, ChannelKind: endpoint.ChannelKind, MetricsKey: computeMetricsIdentityKey(server.URL, apiKey, "openai"), ModelID: "test-quality-model", ProbeLatencyMs: 77}); err != nil {
+		t.Fatal(err)
+	}
 	result, err := probe.Probe(context.Background(), ProviderQualityProbeRequest{
 		EndpointUID: endpoint.EndpointUID,
 		ModelID:     "test-quality-model",
@@ -239,11 +245,16 @@ func TestProviderQualityProbePersistsSanitizedEvidence(t *testing.T) {
 	}
 
 	metricsKey := computeMetricsIdentityKey(server.URL, apiKey, "openai")
-	stored := modelStore.Get(endpoint.ChannelUID, endpoint.ChannelKind, metricsKey, "test-quality-model")
+	// Load a new store to verify the observation is durable, including 0ms.
+	reloaded, err := NewModelProfileStoreWithDB(modelStore.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := reloaded.Get(endpoint.ChannelUID, endpoint.ChannelKind, metricsKey, "test-quality-model")
 	if stored == nil {
 		t.Fatal("ProviderQuality 画像未写入")
 	}
-	if stored.ProviderQualitySource != "probe" || stored.ProviderQualityScore != 1 || stored.ProviderQualityConfidence != 0.6 || stored.ProviderQualityProbeVersion != providerQualityCanaryVersion {
+	if stored.ProviderQualitySource != "probe" || stored.ProviderQualityScore != 1 || stored.ProviderQualityConfidence != 0.6 || stored.ProviderQualityProbeVersion != providerQualityCanaryVersion || stored.ProviderQualityFirstContentMs == nil || result.Samples[0].FirstContentMs == nil || *stored.ProviderQualityFirstContentMs != *result.Samples[0].FirstContentMs || stored.ProbeLatencyMs != 77 {
 		t.Fatalf("stored=%+v", stored)
 	}
 
@@ -276,7 +287,8 @@ func TestProviderQualityProbeBudgetReservationIsAtomic(t *testing.T) {
 func TestProviderQualityProbeDoesNotOverrideUserFeedback(t *testing.T) {
 	const apiKey = "sk-user-feedback-test"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"answer\":323,\"sequence\":13,\"checksum\":\"ABC\"}"}}]}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, qualityChatSuccess)
 	}))
 	defer server.Close()
 

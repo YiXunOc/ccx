@@ -296,10 +296,14 @@ Autopilot 是 CCX 的智能路由与渠道托管子系统，由 Manager + SmartR
 - `ModelFamily/QualityTier/SpeedTier/ContextTokens`
 - `QualityTier` 不再单纯按模型族推导：`ModelProfileQualityTier`（`model_profile.go:562`）优先按 benchmark 归一化能力分评定，无 benchmark 证据才回退 `ModelProfileQualityTierFromFamily`（模型族推导，见 §5.6 的动态边界算法）
 - 能力：`SupportsVision/Document/ToolCalls/Reasoning`
-- `ProviderQualityScore/Confidence/Source/ProbeVersion`
+- `ProviderQualityScore/Confidence/Source/ProbeVersion` 与 `ProviderQualityFirstContentMs`（手动 L3 成功样本平均首字，独立于 `ProbeLatencyMs`）
 - `TaskDomainStrengths`
 - `SupportsEffortControl/SupportedEffortLevels`
 - `ProbeSuccess/LastProbeAt/ProbeLatencyMs`
+
+**手动 L3 固定题探测**（`POST /api/health-center/provider-quality/probe`）：每样本发起一次流式调用，支持 Chat、Responses、Messages、Gemini。`samples[].latencyMs` 仍为响应头阶段耗时，仅诊断；`samples[].firstContentMs` 从上游 `client.Do()` 前计至首段可展示的非空白正文，未观测时为 `null`。它不是浏览器渲染时间。推理、工具事件和心跳不算正文。流正常完成后，用拼接的完整回答计算完整性 40%、正确性 30%、JSON 格式 15%；首字计算速度 15%（2/10/30/60 秒对应 1/0.6/0.2/0）。
+
+只收到响应头、仅终态快照或返回非 SSE 不生成有效首字样本；已经出字但随后断流、截断或报错，首字仅诊断，样本计 0。部分失败仍纳入均分；全部失败不覆盖画像。L3 不重放 POST，也不跟随重定向；显式代理仍可作为首次出站路径。沿用手动触发、每日 12 样本、单批最多 3 样本、单样本默认 90 秒和 64 KiB 上限。新版 `pq-v2-first-content` 与旧响应头口径不同，旧 `probe` 证据保留但不供当前质量评分使用，需重新探测；人工反馈不受影响。模型选优不再用 L3 留在 `ProbeLatencyMs` 的旧响应头耗时打破平局。Responses 按 `output_index` / `content_index` 合并增量、`output_text.done` 和终态快照；快照只补全一致的正文，不产生首字记录。终态缺省 `output` 时沿用已收集正文；显式空快照与正文冲突时样本失败。L3 SSE 支持 LF、CRLF、CR，只忽略流开头的 UTF-8 BOM。新字段随 `profile_json` 保存，无需改表。发布前保留旧 L3 字段快照，回滚旧二进制时同步恢复，避免旧读取逻辑把新版分当成旧口径。
 
 ### 3.6 路由决策结果 `ResolvedRouteTarget`
 

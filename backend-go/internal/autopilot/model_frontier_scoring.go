@@ -133,7 +133,7 @@ func frontierQualityHalfWidth(candidate rankedModelCandidate, mode CostPreferenc
 	// 把半宽推到 0.15，让真实质量差距（如 coding 43.7 vs 67.6）全部落回
 	// "噪声并列"——支配判定失效，前沿混入被支配点，簇结构锯齿化。
 	if !candidate.benchmarkKnown {
-		if clampUnit(candidate.profile.ProviderQualityConfidence) < 0.5 {
+		if clampUnit(effectiveProviderQualityConfidence(candidate.profile)) < 0.5 {
 			half *= frontierLowConfidenceFactor
 		}
 		if candidate.benchmarkLane == "provisional" {

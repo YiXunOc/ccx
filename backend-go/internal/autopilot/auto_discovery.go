@@ -1612,6 +1612,7 @@ func (r *AutoDiscoveryRunner) writeProfileForEndpoint(channelUID string, channel
 				modelProfile.ProviderQualitySource = existing.ProviderQualitySource
 				modelProfile.ProviderQualityConfidence = existing.ProviderQualityConfidence
 				modelProfile.ProviderQualityProbeVersion = existing.ProviderQualityProbeVersion
+				modelProfile.ProviderQualityFirstContentMs = existing.ProviderQualityFirstContentMs
 				modelProfile.LastProbeAt = existing.LastProbeAt
 				modelProfile.ProbeLatencyMs = existing.ProbeLatencyMs
 				modelProfile.ProbeConfidence = existing.ProbeConfidence

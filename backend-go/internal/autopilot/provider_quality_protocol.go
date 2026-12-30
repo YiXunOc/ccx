@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -35,19 +35,26 @@ func (p *ProviderQualityProbe) runSample(
 	reqCtx, cancel := context.WithTimeout(req.Context(), p.config.RequestTimeout)
 	defer cancel()
 	req = req.WithContext(reqCtx)
-	client := httpclient.GetManager().GetClient(httpclient.ClientOptions{
-		Timeout:           p.config.RequestTimeout,
+	// One budget unit permits one POST. The direct-first transport only
+	// falls back when it can obtain another body via GetBody.
+	req.GetBody = nil
+	client := *httpclient.GetManager().GetClient(httpclient.ClientOptions{
+		Stream:            true,
 		Insecure:          upstream.InsecureSkipVerify,
 		ProxyURL:          upstream.ProxyURL,
 		ProxyPreferDirect: upstream.ProxyPreferDirect,
 	})
+	// Change only the local client copy, not the cached business client.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	start := time.Now()
 	resp, err := client.Do(req)
 	sample.LatencyMs = time.Since(start).Milliseconds()
 	if err != nil {
-		if reqCtx.Err() != nil {
+		if reqCtx.Err() == context.DeadlineExceeded {
 			sample.ErrorCode = "request_timeout"
+		} else if reqCtx.Err() == context.Canceled {
+			sample.ErrorCode = "request_cancelled"
 		} else {
 			sample.ErrorCode = "request_failed"
 		}
@@ -56,27 +63,30 @@ func (p *ProviderQualityProbe) runSample(
 	defer errutil.IgnoreDeferred(resp.Body.Close)
 	sample.StatusCode = resp.StatusCode
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, p.config.MaxResponseBody+1))
-	if err != nil {
-		sample.ErrorCode = "response_read_failed"
-		return sample
-	}
-	if int64(len(body)) > p.config.MaxResponseBody {
-		sample.ErrorCode = "response_too_large"
-		return sample
-	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		sample.ErrorCode = fmt.Sprintf("upstream_http_%d", resp.StatusCode)
 		return sample
 	}
 
-	text, ok := extractProviderQualityText(profile.ServiceType, body)
-	if !ok || strings.TrimSpace(text) == "" {
-		sample.ErrorCode = "invalid_response"
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType != "text/event-stream" {
+		sample.ErrorCode = "stream_unsupported"
 		return sample
 	}
-
-	sample.Dimensions, sample.Evidence, sample.Score = scoreProviderQualityOutput(text, sample.LatencyMs)
+	text, first, code := readProviderQualityStream(resp.Body, p.config.MaxResponseBody, strings.ToLower(strings.TrimSpace(profile.ServiceType)), start)
+	sample.FirstContentMs = first
+	if code != "" {
+		sample.ErrorCode = code
+		if code == "response_read_failed" {
+			if reqCtx.Err() == context.DeadlineExceeded {
+				sample.ErrorCode = "request_timeout"
+			} else if reqCtx.Err() == context.Canceled {
+				sample.ErrorCode = "request_cancelled"
+			}
+		}
+		return sample
+	}
+	sample.Dimensions, sample.Evidence, sample.Score = scoreProviderQualityOutput(text, *first)
 	return sample
 }
 
@@ -101,6 +111,7 @@ func buildProviderQualityRequest(
 	case "claude", "messages":
 		targetURL = buildVersionedProbeURL(baseURL, "/messages")
 		body := map[string]any{
+			"stream":     true,
 			"model":      modelID,
 			"max_tokens": providerQualityMaxOutputTokens,
 			"messages": []map[string]string{
@@ -112,7 +123,8 @@ func buildProviderQualityRequest(
 	case "openai", "openai-chat", "chat":
 		targetURL = buildVersionedProbeURL(baseURL, "/chat/completions")
 		body := map[string]any{
-			"model": modelID,
+			"stream": true,
+			"model":  modelID,
 			"messages": []map[string]string{
 				{"role": "user", "content": providerQualityCanaryPrompt},
 			},
@@ -123,6 +135,7 @@ func buildProviderQualityRequest(
 	case "responses", "codex":
 		targetURL = buildVersionedProbeURL(baseURL, "/responses")
 		body := map[string]any{
+			"stream":            true,
 			"model":             modelID,
 			"input":             providerQualityCanaryPrompt,
 			"max_output_tokens": providerQualityMaxOutputTokens,
@@ -155,8 +168,7 @@ func buildProviderQualityRequest(
 		return nil, fmt.Errorf("构建探测请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "CCX-Autopilot-ProviderQuality-Probe/1")
+	req.Header.Set("User-Agent", "CCX-Autopilot-ProviderQuality-Probe/2")
 
 	switch serviceType {
 	case "claude", "messages":
@@ -174,6 +186,7 @@ func buildProviderQualityRequest(
 		utils.SetAuthenticationHeaderWithOverride(req.Header, apiKey, upstream.AuthHeader)
 		utils.ApplyCustomHeaders(req.Header, upstream.CustomHeaders)
 	}
+	req.Header.Set("Accept", "text/event-stream")
 	return req, nil
 }
 
@@ -227,116 +240,5 @@ func buildGeminiProviderQualityURL(baseURL, modelID string) string {
 	if !verifyVersionPattern.MatchString(baseURL) && !skipVersionPrefix {
 		baseURL += "/v1beta"
 	}
-	return fmt.Sprintf("%s/models/%s:generateContent", baseURL, url.PathEscape(modelID))
-}
-
-func extractProviderQualityText(serviceType string, body []byte) (string, bool) {
-	var payload map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&payload); err != nil {
-		return "", false
-	}
-
-	var parts []string
-	switch strings.ToLower(strings.TrimSpace(serviceType)) {
-	case "claude", "messages":
-		parts = appendTextValue(parts, payload["content"])
-	case "openai", "openai-chat", "chat":
-		parts = appendChatChoiceText(parts, payload["choices"])
-	case "responses", "codex":
-		if text, ok := payload["output_text"].(string); ok {
-			parts = append(parts, text)
-		}
-		parts = appendResponsesOutputText(parts, payload["output"])
-	case "gemini":
-		parts = appendGeminiCandidateText(parts, payload["candidates"])
-	}
-
-	// 兼容部分中转站虽声明一种 serviceType、却返回另一种标准响应外形。
-	if len(parts) == 0 {
-		parts = appendTextValue(parts, payload["content"])
-		parts = appendChatChoiceText(parts, payload["choices"])
-		parts = appendResponsesOutputText(parts, payload["output"])
-		parts = appendGeminiCandidateText(parts, payload["candidates"])
-		if text, ok := payload["output_text"].(string); ok {
-			parts = append(parts, text)
-		}
-	}
-
-	text := strings.TrimSpace(strings.Join(parts, "\n"))
-	return text, text != ""
-}
-
-func appendTextValue(parts []string, value any) []string {
-	switch v := value.(type) {
-	case string:
-		if strings.TrimSpace(v) != "" {
-			parts = append(parts, v)
-		}
-	case []any:
-		for _, item := range v {
-			parts = appendTextValue(parts, item)
-		}
-	case map[string]any:
-		if text, ok := v["text"].(string); ok && strings.TrimSpace(text) != "" {
-			parts = append(parts, text)
-		}
-		if nested, ok := v["content"]; ok {
-			parts = appendTextValue(parts, nested)
-		}
-		if nested, ok := v["parts"]; ok {
-			parts = appendTextValue(parts, nested)
-		}
-	}
-	return parts
-}
-
-func appendChatChoiceText(parts []string, value any) []string {
-	choices, ok := value.([]any)
-	if !ok {
-		return parts
-	}
-	for _, choice := range choices {
-		choiceMap, ok := choice.(map[string]any)
-		if !ok {
-			continue
-		}
-		if message, ok := choiceMap["message"].(map[string]any); ok {
-			parts = appendTextValue(parts, message["content"])
-		}
-		parts = appendTextValue(parts, choiceMap["text"])
-	}
-	return parts
-}
-
-func appendResponsesOutputText(parts []string, value any) []string {
-	items, ok := value.([]any)
-	if !ok {
-		return parts
-	}
-	for _, item := range items {
-		itemMap, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		parts = appendTextValue(parts, itemMap["content"])
-		parts = appendTextValue(parts, itemMap["text"])
-	}
-	return parts
-}
-
-func appendGeminiCandidateText(parts []string, value any) []string {
-	candidates, ok := value.([]any)
-	if !ok {
-		return parts
-	}
-	for _, candidate := range candidates {
-		candidateMap, ok := candidate.(map[string]any)
-		if !ok {
-			continue
-		}
-		parts = appendTextValue(parts, candidateMap["content"])
-	}
-	return parts
+	return fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", baseURL, url.PathEscape(modelID))
 }

@@ -2568,9 +2568,9 @@ func applyDomainStrength(entry *channelScoreEntry, domain TaskDomain) {
 	if selected.ModelFamily != "" && selected.ModelFamily != ModelFamilyUnknown {
 		entry.ScoringCandidate.ModelFamily = selected.ModelFamily
 	}
-	if selected.ProviderQualityConfidence > 0 {
+	if confidence := effectiveProviderQualityConfidence(selected); confidence > 0 {
 		entry.ScoringCandidate.ProviderQualityScore = selected.ProviderQualityScore
-		entry.ScoringCandidate.ProviderQualityConfidence = selected.ProviderQualityConfidence
+		entry.ScoringCandidate.ProviderQualityConfidence = confidence
 	}
 }
 

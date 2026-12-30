@@ -574,6 +574,20 @@ func TestRankEligibleModels_PrefersLowerLatency(t *testing.T) {
 	}
 }
 
+func TestRankEligibleModels_IgnoresLegacyL3HeaderLatency(t *testing.T) {
+	for _, version := range []string{"pq-v1-20260715", "", providerQualityCanaryVersion} {
+		eligible := []ModelProfile{
+			makeModelProfile("legacy-fast", ModelFamilyClaude, QualityTierNormal, 100000, false, false, false, true, 1),
+			makeModelProfile("independent", ModelFamilyClaude, QualityTierNormal, 100000, false, false, false, true, 500),
+		}
+		eligible[0].ProviderQualitySource = "probe"
+		eligible[0].ProviderQualityProbeVersion = version
+		if best := rankTestModels(eligible, "claude-haiku-4-5"); best.ModelID != "independent" {
+			t.Errorf("version %q: legacy header timing won: %s", version, best.ModelID)
+		}
+	}
+}
+
 func TestRankEligibleModels_PrefersLowerKnownCost(t *testing.T) {
 	// 官方现役 deepseek 模型对：v4-flash 公开价低于 v4-pro，低成本者胜出。
 	eligible := []ModelProfile{

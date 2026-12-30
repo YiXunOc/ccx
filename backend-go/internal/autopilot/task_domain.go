@@ -353,11 +353,14 @@ func ResolveDomainStrengthForEffort(profile *ModelProfile, domain TaskDomain, ta
 // providerQualityFactor 将渠道质量证据折算为 [0,1] 的保守下调因子。
 // 无证据时因子为 1；置信度越高，越接近观测到的 providerQualityScore。
 func providerQualityFactor(profile *ModelProfile) float64 {
-	if profile == nil || profile.ProviderQualityConfidence < 0.5 {
+	if profile == nil {
+		return 1
+	}
+	confidence := clampUnit(effectiveProviderQualityConfidence(*profile))
+	if confidence < 0.5 {
 		return 1
 	}
 	quality := clampUnit(profile.ProviderQualityScore)
-	confidence := clampUnit(profile.ProviderQualityConfidence)
 	return clampUnit(1 - confidence*(1-quality))
 }
 

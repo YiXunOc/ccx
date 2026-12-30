@@ -7,9 +7,18 @@ import (
 	"strings"
 )
 
-func scoreProviderQualityOutput(text string, latencyMs int64) (ProviderQualityDimensions, ProviderQualityEvidence, float64) {
+// effectiveProviderQualityConfidence keeps legacy header-timed canary scores
+// out of all current comparisons without rewriting the stored evidence.
+func effectiveProviderQualityConfidence(profile ModelProfile) float64 {
+	if strings.EqualFold(profile.ProviderQualitySource, providerQualitySourceProbe) && profile.ProviderQualityProbeVersion != providerQualityCanaryVersion {
+		return 0
+	}
+	return profile.ProviderQualityConfidence
+}
+
+func scoreProviderQualityOutput(text string, firstContentMs int64) (ProviderQualityDimensions, ProviderQualityEvidence, float64) {
 	evidence := ProviderQualityEvidence{ContentPresent: strings.TrimSpace(text) != ""}
-	dimensions := ProviderQualityDimensions{Latency: providerQualityLatencyScore(latencyMs)}
+	dimensions := ProviderQualityDimensions{Latency: providerQualityLatencyScore(firstContentMs)}
 	if !evidence.ContentPresent {
 		return dimensions, evidence, 0
 	}

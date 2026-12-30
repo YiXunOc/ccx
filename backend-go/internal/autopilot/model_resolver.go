@@ -863,7 +863,7 @@ func (candidate rankedModelCandidate) reasonSummary() string {
 		providerQuality = fmt.Sprintf("%d(%s)", candidate.providerModelQualityPriority, status)
 	}
 	measuredQuality := "unknown"
-	if candidate.profile.ProviderQualityConfidence >= 0.5 {
+	if effectiveProviderQualityConfidence(candidate.profile) >= 0.5 {
 		measuredQuality = fmt.Sprintf("%.3f", candidate.measuredQualityScore)
 	}
 	latency := "unknown"
@@ -1070,6 +1070,7 @@ func (r *ModelResolver) buildRankedCandidates(
 			}
 		}
 		baseScore := measuredProviderQualityScore(profile)
+		probeLatencyMs := modelRankingProbeLatencyMs(profile)
 
 		effortLevels, effortDecided := r.resolveEffortVariants(profile, floor)
 		for i, effort := range effortLevels {
@@ -1127,8 +1128,8 @@ func (r *ModelResolver) buildRankedCandidates(
 				providerModelQualityPriority: qualityPriority,
 				providerModelQualitySource:   qualitySource,
 				measuredQualityScore:         baseScore + bonus + (domainScore-0.5)*0.1,
-				latencyKnown:                 profile.ProbeLatencyMs > 0,
-				latencyMs:                    profile.ProbeLatencyMs,
+				latencyKnown:                 probeLatencyMs > 0,
+				latencyMs:                    probeLatencyMs,
 				providerCostKnown:            providerKnown,
 				providerCostMultiplier:       providerMultiplier,
 				providerCostSource:           providerSource,
@@ -1450,10 +1451,20 @@ func compareRankedModelCost(candidate, current rankedModelCandidate) (better boo
 	return false, false
 }
 
+// L3 was the writer of header timing for probe-sourced ModelProfile rows.
+// A v2 reprobe intentionally keeps the stored value, so the score version
+// alone cannot establish the provenance of ProbeLatencyMs on those rows.
+func modelRankingProbeLatencyMs(profile ModelProfile) int64 {
+	if strings.EqualFold(profile.ProviderQualitySource, providerQualitySourceProbe) {
+		return 0
+	}
+	return profile.ProbeLatencyMs
+}
+
 // measuredProviderQualityScore 将供应商实测质量按置信度向 0.5 中性值收缩。
 // 无可信观测时保持中性，避免零值被误判为最差质量。
 func measuredProviderQualityScore(profile ModelProfile) float64 {
-	confidence := clampUnit(profile.ProviderQualityConfidence)
+	confidence := clampUnit(effectiveProviderQualityConfidence(profile))
 	if confidence < 0.5 {
 		return 0.5
 	}

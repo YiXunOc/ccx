@@ -104,7 +104,7 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 					uid, url, key string
 					quality       float64
 				}{{"ch_cheap", a.URL, "alpha", .45}, {"ch_cheap", b.URL, "beta", .97}, {"ch_expensive", c.URL, "gamma", .70}} {
-					err = store.Upsert(&autopilot.ModelProfile{ChannelUID: v.uid, ChannelKind: "responses", ModelID: "sample-any-model", MetricsKey: metrics.GenerateMetricsIdentityKey(v.url, v.key, "responses"), ProviderQualityScore: v.quality, ProviderQualitySource: "probe", ProviderQualityConfidence: 1, LastProbeAt: time.Now()})
+					err = store.Upsert(&autopilot.ModelProfile{ChannelUID: v.uid, ChannelKind: "responses", ModelID: "sample-any-model", MetricsKey: metrics.GenerateMetricsIdentityKey(v.url, v.key, "responses"), ProviderQualityScore: v.quality, ProviderQualitySource: "probe", ProviderQualityProbeVersion: "pq-v2-first-content", ProviderQualityConfidence: 1, LastProbeAt: time.Now()})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -121,7 +121,7 @@ func TestManualOrderResponsesOutbound(t *testing.T) {
 					url, key string
 					quality  float64
 				}{{a.URL, "alpha", .1}, {b.URL, "beta", .9}, {a.URL, "epsilon", .8}} {
-					if err := store.Upsert(&autopilot.ModelProfile{ChannelUID: "ch_cheap", ChannelKind: "responses", ModelID: "sample-any-model", MetricsKey: metrics.GenerateMetricsIdentityKey(v.url, v.key, "responses"), ProviderQualityScore: v.quality, ProviderQualitySource: "probe", ProviderQualityConfidence: .9}); err != nil {
+					if err := store.Upsert(&autopilot.ModelProfile{ChannelUID: "ch_cheap", ChannelKind: "responses", ModelID: "sample-any-model", MetricsKey: metrics.GenerateMetricsIdentityKey(v.url, v.key, "responses"), ProviderQualityScore: v.quality, ProviderQualitySource: "probe", ProviderQualityProbeVersion: "pq-v2-first-content", ProviderQualityConfidence: .9}); err != nil {
 						t.Fatal(err)
 					}
 				}
