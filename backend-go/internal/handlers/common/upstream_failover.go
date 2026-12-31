@@ -692,6 +692,15 @@ func TryUpstreamWithAllKeys(
 	if trial != nil || racingIsShadow(c) || tryOpts.explicitExecutionKey {
 		order = ""
 	}
+	// Evaluate the same ingress state gate as global Key selection, once per
+	// route attempt, before any provider-specific body rewrites or sends.
+	observeVisibleTextForRequest := isStream && (order == autopilot.CostPrefBalanced || order == autopilot.CostPrefQualityFirst) && !routingCfg.KillSwitch && routingCfg.GlobalKeyLatencyScoring.ObservesGlobalKeyLatency() &&
+		(kind == scheduler.ChannelKindChat || kind == scheduler.ChannelKindResponses) &&
+		(executionKind == scheduler.ChannelKindResponses && upstream.ServiceType == "responses" || executionKind == scheduler.ChannelKindChat && upstream.ServiceType == "openai")
+	if observeVisibleTextForRequest {
+		profile, ok := autopilot.RequestProfileFromContext(c.Request.Context())
+		observeVisibleTextForRequest = ok && autopilot.GlobalKeyTextProfileEligible(&profile) && autopilot.GlobalKeyRequestAllowed(kind, profile.Operation, GetEffectiveRequestBody(c, requestBody))
+	}
 	urlPolicy := endpointPolicy
 	if order != "" && urlPolicy != nil {
 		view := *urlPolicy
@@ -1511,6 +1520,8 @@ func TryUpstreamWithAllKeys(
 				trial.reserved = true
 			}
 			attemptStartedAt = time.Now()
+			observeVisibleText := observeVisibleTextForRequest && upstream.RelativePriceForKey(apiKey) != nil
+			var visibleTextDispatchAt time.Time
 			lifecycleTrace.OnDispatch = func() {
 				MarkRoutingAttemptDispatched(c)
 				if logRequestID != "" {
@@ -1521,6 +1532,9 @@ func TryUpstreamWithAllKeys(
 					})
 				}
 				recordManualOrderDispatchCost(c, upstream, apiKey)
+				if observeVisibleText {
+					visibleTextDispatchAt = time.Now()
+				}
 			}
 			SetStreamAttemptStartedAt(c, attemptStartedAt)
 			diagnosticAttempt := startFailedAttempt(c, captureCtx)
@@ -2118,7 +2132,22 @@ func TryUpstreamWithAllKeys(
 			if isStream {
 				c.Writer = ObserveDownstreamSSEWriter(c.Writer, payloadObserver)
 			}
+			var visibleText *visibleTextBody
+			requestBeforeObservation := c.Request
+			if observeVisibleText && !visibleTextDispatchAt.IsZero() && IsEventStreamResponse(resp, nil) && resp.Request != nil &&
+				resp.Request.Response == nil && resp.Request.Method == req.Method && resp.Request.URL.String() == req.URL.String() {
+				visibleText = &visibleTextBody{start: visibleTextDispatchAt, chat: executionKind == scheduler.ChannelKindChat}
+				if kind == scheduler.ChannelKindResponses {
+					c.Request = c.Request.WithContext(withVisibleTextResponse(c.Request.Context(), resp, visibleText))
+				} else {
+					visibleText.ReadCloser = resp.Body
+					resp.Body = visibleText
+				}
+			}
 			usage, err = handleSuccess(c, resp, upstreamCopy, apiKey, attemptBody)
+			if visibleText != nil && kind == scheduler.ChannelKindResponses {
+				c.Request = requestBeforeObservation
+			}
 			if cacheBodyKnown && err == nil && c.GetBool(globalKeyReportedCacheContext) && resp.Request != nil && resp.Request.Response == nil && resp.Request.Method == req.Method && resp.Request.URL.String() == req.URL.String() && !IsEventStreamResponse(resp, nil) {
 				c.Set(globalKeyReportedCacheContext, globalCacheProof{digest: cacheDigest, until: time.Now().Add(time.Minute)})
 			}
@@ -2153,7 +2182,11 @@ func TryUpstreamWithAllKeys(
 			racingSuperseded := isRacingSuperseded(c, err)
 			if isStream {
 				if err == nil && !racingSuperseded && req.Context().Err() == nil && c.Request.Context().Err() == nil {
-					RecordLatencyObservationFromSuccess(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort)
+					var ms int64
+					if visibleText != nil {
+						ms = visibleText.completedSampleMs()
+					}
+					recordLatencyObservationFromSuccess(c, upstream.ChannelUID, currentBaseURL, apiKey, string(executionKind), actualAttemptModel, actualReasoningEffort, ms)
 				} else if trial != nil && trial.sent && trial.parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) && trial.firstContentPending && !c.Writer.Written() {
 					parentBranch := c.Copy()
 					parentBranch.Request = c.Request.WithContext(trial.parent)

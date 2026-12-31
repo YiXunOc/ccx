@@ -1,8 +1,6 @@
 package common
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"strings"
 
@@ -48,7 +46,7 @@ func AttachAutopilotRequestProfile(
 	hasDocument := c != nil && HasDocumentContent(c, bodyBytes)
 	estTokens := estimateAutopilotInputTokens(kind, bodyBytes)
 	req := decodeAutopilotRequest(bodyBytes)
-	streaming, _ := req["stream"].(bool)
+	streaming := autopilot.RequestProfileStreaming(req)
 	if kind == scheduler.ChannelKindGemini {
 		streaming = c != nil && c.Request != nil && strings.HasSuffix(c.Request.URL.Path, ":streamGenerateContent")
 	}
@@ -85,7 +83,7 @@ func AttachAutopilotRequestProfile(
 		EmbeddingDimension:    embeddingDimension,
 		Streaming:             streaming,
 		SessionID:             sessionID,
-		PromptHash:            hashAutopilotRequest(bodyBytes),
+		PromptHash:            autopilot.RequestProfilePromptHash(bodyBytes),
 		DomainHints:           promptAnalysis.DomainHints,
 		ClientEffortRaw:       clientEffortRaw,
 		ClientEffortExplicit:  clientEffortExplicit,
@@ -220,14 +218,6 @@ func hasNonEmptyAutopilotFeature(value interface{}) bool {
 	default:
 		return true
 	}
-}
-
-func hashAutopilotRequest(bodyBytes []byte) string {
-	if len(bodyBytes) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256(bodyBytes)
-	return hex.EncodeToString(sum[:8])
 }
 
 // extractClientEffort 从请求体提取客户端显式声明的思考等级。

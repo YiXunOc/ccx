@@ -258,6 +258,9 @@ func TestProviderQualityProbePersistsSanitizedEvidence(t *testing.T) {
 		t.Fatalf("stored=%+v", stored)
 	}
 
+	if stored.ProviderQualityProbeDimensions == nil || *stored.ProviderQualityProbeDimensions != result.Samples[0].Dimensions {
+		t.Fatalf("probe dimensions not reloaded: %+v", stored.ProviderQualityProbeDimensions)
+	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)

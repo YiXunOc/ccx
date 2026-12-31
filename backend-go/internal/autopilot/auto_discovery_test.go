@@ -72,19 +72,20 @@ func TestAutoDiscoveryWriteProfilesPreservesProviderQualityEvidence(t *testing.T
 	discoveredAt := time.Date(2026, 7, 22, 0, 42, 12, 0, time.UTC)
 	metricsKey := computeMetricsIdentityKey(baseURL, apiKey, channel.ServiceType)
 	if err := modelStore.Upsert(&ModelProfile{
-		ChannelUID:                    channelUID,
-		ChannelKind:                   "messages",
-		ServiceType:                   channel.ServiceType,
-		MetricsKey:                    metricsKey,
-		ModelID:                       modelID,
-		ProviderQualityScore:          0.73,
-		ProviderQualitySource:         "probe",
-		ProviderQualityConfidence:     0.6,
-		ProviderQualityProbeVersion:   providerQualityCanaryVersion,
-		ProviderQualityFirstContentMs: new(int64),
-		LastProbeAt:                   probedAt,
-		ProbeLatencyMs:                1234,
-		ProbeConfidence:               0.6,
+		ChannelUID:                     channelUID,
+		ChannelKind:                    "messages",
+		ServiceType:                    channel.ServiceType,
+		MetricsKey:                     metricsKey,
+		ModelID:                        modelID,
+		ProviderQualityScore:           0.73,
+		ProviderQualitySource:          "probe",
+		ProviderQualityConfidence:      0.6,
+		ProviderQualityProbeVersion:    providerQualityCanaryVersion,
+		ProviderQualityFirstContentMs:  new(int64),
+		ProviderQualityProbeDimensions: &ProviderQualityDimensions{Latency: .8},
+		LastProbeAt:                    probedAt,
+		ProbeLatencyMs:                 1234,
+		ProbeConfidence:                0.6,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +117,9 @@ func TestAutoDiscoveryWriteProfilesPreservesProviderQualityEvidence(t *testing.T
 	}
 	if got.ProviderQualityScore != 0.73 || got.ProviderQualitySource != "probe" || got.ProviderQualityConfidence != 0.6 || got.ProviderQualityProbeVersion != providerQualityCanaryVersion || got.ProviderQualityFirstContentMs == nil || *got.ProviderQualityFirstContentMs != 0 {
 		t.Fatalf("ProviderQuality 证据被自动发现覆盖: %+v", got)
+	}
+	if got.ProviderQualityProbeDimensions == nil || got.ProviderQualityProbeDimensions.Latency != .8 {
+		t.Fatal("discovery erased probe dimensions")
 	}
 	if !got.LastProbeAt.Equal(probedAt) || got.ProbeLatencyMs != 1234 || got.ProbeConfidence != 0.6 {
 		t.Fatalf("L3 探测元数据未保留: %+v", got)

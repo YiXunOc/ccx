@@ -122,6 +122,7 @@ func handleFoldedResponsesStreamSuccess(
 	if err := utils.DecompressResponseBodyIfNeeded(resp); err != nil {
 		return nil, fmt.Errorf("%w: %v", common.ErrInvalidResponseBody, err)
 	}
+	common.ObserveDecodedVisibleText(c.Request.Context(), resp)
 
 	var baseBody map[string]interface{}
 	if err := json.Unmarshal(originalRequestJSON, &baseBody); err != nil {

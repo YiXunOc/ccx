@@ -11,16 +11,40 @@ import (
 // 它只描述调度器已经做出的判断，不参与选择决策；调用方可用于日志、
 // 诊断接口或测试断言。
 type SelectionTrace struct {
-	Kind         ChannelKind               `json:"kind"`
-	Model        string                    `json:"model,omitempty"`
-	RoutePrefix  string                    `json:"routePrefix,omitempty"`
-	ChannelName  string                    `json:"channelName,omitempty"`
-	AgentRole    string                    `json:"agentRole,omitempty"`
-	Stages       []SelectionTraceStage     `json:"stages,omitempty"`
-	Candidates   []SelectionTraceCandidate `json:"candidates,omitempty"`
-	Orders       []SelectionTraceOrder     `json:"orders,omitempty"`
-	Selected     *SelectionTraceSelection  `json:"selected,omitempty"`
-	LatencyTrial *LatencyTrialTrace        `json:"latencyTrial,omitempty"`
+	GlobalKeyLatency *GlobalKeyLatencyTrace    `json:"globalKeyLatency,omitempty"`
+	Kind             ChannelKind               `json:"kind"`
+	Model            string                    `json:"model,omitempty"`
+	RoutePrefix      string                    `json:"routePrefix,omitempty"`
+	ChannelName      string                    `json:"channelName,omitempty"`
+	AgentRole        string                    `json:"agentRole,omitempty"`
+	Stages           []SelectionTraceStage     `json:"stages,omitempty"`
+	Candidates       []SelectionTraceCandidate `json:"candidates,omitempty"`
+	Orders           []SelectionTraceOrder     `json:"orders,omitempty"`
+	Selected         *SelectionTraceSelection  `json:"selected,omitempty"`
+	LatencyTrial     *LatencyTrialTrace        `json:"latencyTrial,omitempty"`
+}
+
+// GlobalKeyLatencyTrace compares the best priced row in each counterfactual
+// ranking, before later scheduler traversal and actual transport admission.
+// It never includes candidate credentials, endpoint URLs, or request text.
+type GlobalKeyLatencyTrace struct {
+	QualifiedRows                  int                      `json:"qualifiedRows"`
+	Applied                        bool                     `json:"applied"`
+	WinnerChanged                  bool                     `json:"winnerChanged"`
+	WithoutPreferenceWinnerChanged bool                     `json:"withoutPreferenceWinnerChanged"`
+	BaselineUID                    string                   `json:"baselineUid"`
+	WithVisibleUID                 string                   `json:"withVisibleUid"`
+	BaselineWinner                 *GlobalKeyWinnerIdentity `json:"baselineWinner,omitempty"`
+	WithVisibleWinner              *GlobalKeyWinnerIdentity `json:"withVisibleWinner,omitempty"`
+	BaselineScore                  float64                  `json:"baselineScore"`
+	WithVisibleScore               float64                  `json:"withVisibleScore"`
+}
+
+// GlobalKeyWinnerIdentity identifies a scored candidate, not a dispatched request.
+type GlobalKeyWinnerIdentity struct {
+	Protocol       string `json:"protocol"`
+	EndpointUID    string `json:"endpointUid"`
+	KeyFingerprint string `json:"keyFingerprint"`
 }
 
 // LatencyTrialTrace contains no credentials or request content.

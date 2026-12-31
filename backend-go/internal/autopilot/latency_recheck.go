@@ -186,10 +186,9 @@ func (r *SmartRouter) latencyRecheckCandidate(p *RequestProfile, ch scheduler.Ch
 	if !verified {
 		return nil
 	}
-	r.latencyEstimator.mu.RLock()
-	points := r.latencyEstimator.samples[id]
-	r.latencyEstimator.mu.RUnlock()
-	_, weight, last := r.latencyEstimator.recentForPolicy(points, now, cfg.LatencyScoring)
+	quality := routingQualityReader{latency: r.latencyEstimator}
+	v := quality.recentLatency(id, now, cfg.LatencyScoring)
+	weight, last := v.EffectiveWeight, v.LastObservedAt
 	return &scheduler.LatencyRecheckCandidate{Protocol: protocol, KeyIdentity: ch.PinnedKeyIdentity, SampleWeight: weight, EndpointUID: id.EndpointUID, KeyHash: id.KeyHash, Model: id.Model, Effort: ch.PinnedEffort, LastObserved: last, CostUSD: cost, ComparisonCostUSD: compare, ExpectedCostUSD: expected, Eligible: weight < cfg.LatencyScoring.MinimumWeight()}
 }
 func routingPricingProvider(upstream *config.UpstreamConfig) string {

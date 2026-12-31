@@ -356,11 +356,12 @@ func providerQualityFactor(profile *ModelProfile) float64 {
 	if profile == nil {
 		return 1
 	}
-	confidence := clampUnit(effectiveProviderQualityConfidence(*profile))
+	q := profileQuality(profile)
+	confidence := clampUnit(q.confidence)
 	if confidence < 0.5 {
 		return 1
 	}
-	quality := clampUnit(profile.ProviderQualityScore)
+	quality := clampUnit(q.score)
 	return clampUnit(1 - confidence*(1-quality))
 }
 

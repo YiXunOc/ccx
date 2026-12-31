@@ -15,11 +15,16 @@ type GlobalKeyCandidate struct {
 	KeyIdentity, KeyHash, EndpointUID, URL, Model, Effort, QuotaGroup string
 	Price, QualityAdjustment                                          float64
 	KeyOrder                                                          int
+	VisibleQuality                                                    *GlobalKeyVisibleQuality
 }
 
 type globalKeyIdentity struct {
 	Route                ChannelRouteKey
 	Key, Endpoint, Model string
+}
+
+func (c GlobalKeyCandidate) traceWinner(protocol string) *GlobalKeyWinnerIdentity {
+	return &GlobalKeyWinnerIdentity{Protocol: protocol, EndpointUID: c.EndpointUID, KeyFingerprint: c.KeyHash}
 }
 
 func (c GlobalKeyCandidate) identity() globalKeyIdentity {
@@ -124,16 +129,28 @@ func (s *ChannelScheduler) globalCacheRateLimited(u *config.UpstreamConfig, kind
 	return false
 }
 
+// GlobalKeyVisibleQuality contains only sanitized numerical evidence. A nil
+// value denotes no qualified, replaceable live speed evidence.
+type GlobalKeyVisibleQuality struct {
+	Delta        float64 `json:"delta"`
+	FirstTextMs  int64   `json:"firstTextMs"`
+	SampleWeight float64 `json:"sampleWeight"`
+	Applied      bool    `json:"applied"`
+}
+
 // GlobalKeyScore explains a priced row before final runtime admission.
 type GlobalKeyScore struct {
-	KeyHash           string  `json:"keyHash"`
-	EndpointUID       string  `json:"endpointUid"`
-	Model             string  `json:"model"`
-	RelativePrice     float64 `json:"relativePrice"`
-	PriceScore        float64 `json:"priceScore"`
-	QualityAdjustment float64 `json:"qualityAdjustment"`
-	PreferenceBonus   float64 `json:"preferenceBonus"`
-	Score             float64 `json:"score"`
+	KeyHash           string                   `json:"keyHash"`
+	EndpointUID       string                   `json:"endpointUid"`
+	Model             string                   `json:"model"`
+	RelativePrice     float64                  `json:"relativePrice"`
+	PriceScore        float64                  `json:"priceScore"`
+	QualityAdjustment float64                  `json:"qualityAdjustment"`
+	PreferenceBonus   float64                  `json:"preferenceBonus"`
+	Score             float64                  `json:"score"`
+	VisibleQuality    *GlobalKeyVisibleQuality `json:"visibleQuality,omitempty"`
+	BaselineScore     float64                  `json:"baselineScore,omitempty"`
+	WithVisibleScore  float64                  `json:"withVisibleScore,omitempty"`
 }
 
 func (s *GlobalKeyState) Score(c GlobalKeyCandidate) GlobalKeyScore {
@@ -154,7 +171,17 @@ func (s *GlobalKeyState) Score(c GlobalKeyCandidate) GlobalKeyScore {
 	if bonus > .10 {
 		bonus = .10
 	}
-	return GlobalKeyScore{KeyHash: c.KeyHash, EndpointUID: c.EndpointUID, Model: c.Model, RelativePrice: c.Price, PriceScore: price, QualityAdjustment: c.QualityAdjustment, PreferenceBonus: bonus, Score: price + c.QualityAdjustment - bonus}
+	out := GlobalKeyScore{KeyHash: c.KeyHash, EndpointUID: c.EndpointUID, Model: c.Model, RelativePrice: c.Price, PriceScore: price, QualityAdjustment: c.QualityAdjustment, PreferenceBonus: bonus, Score: price + c.QualityAdjustment - bonus}
+	if v := c.VisibleQuality; v != nil {
+		out.VisibleQuality = v
+		out.BaselineScore = out.Score
+		out.WithVisibleScore = price + (c.QualityAdjustment + v.Delta) - bonus
+		if v.Applied {
+			out.Score = out.WithVisibleScore
+			out.QualityAdjustment += v.Delta
+		}
+	}
+	return out
 }
 
 func finishGlobalKey(finish func(*config.UpstreamConfig, int, string, ...ChannelInfo) *SelectionResult, ch ChannelInfo, u *config.UpstreamConfig, reason string) *SelectionResult {
@@ -164,7 +191,7 @@ func finishGlobalKey(finish func(*config.UpstreamConfig, int, string, ...Channel
 	return finish(u, ch.Index, reason)
 }
 
-func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *GlobalKeyState, cfg *config.Config, outputFallback map[ChannelRouteKey]bool, ingressModel string) []ChannelInfo {
+func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *GlobalKeyState, cfg *config.Config, outputFallback map[ChannelRouteKey]bool, ingressModel string, trace *SelectionTrace) []ChannelInfo {
 	type row struct {
 		ch      ChannelInfo
 		attempt GlobalKeyCandidate
@@ -251,11 +278,7 @@ func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *Global
 			state.frozen[v.attempt.identity()] = v.attempt
 		}
 	}
-	for i := range rows {
-		rows[i].score = state.Score(rows[i].attempt).Score
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := rows[i], rows[j]
+	less := func(a, b row) bool {
 		if a.tier != b.tier {
 			return a.tier < b.tier
 		}
@@ -275,7 +298,47 @@ func (s *ChannelScheduler) orderGlobalKeys(channels []ChannelInfo, state *Global
 			return a.attempt.KeyOrder < b.attempt.KeyOrder
 		}
 		return false
-	})
+	}
+	qualified := 0
+	for i := range rows {
+		rows[i].score = state.Score(rows[i].attempt).Score
+		if rows[i].attempt.VisibleQuality != nil {
+			qualified++
+		}
+	}
+	if trace != nil && qualified > 0 {
+		var baseline, proposed, noPreferenceBaseline, noPreferenceProposed row
+		applied := false
+		for i, r := range rows {
+			score := state.Score(r.attempt)
+			a, b, c, d := r, r, r, r
+			a.score, b.score = score.Score, score.Score
+			if v := r.attempt.VisibleQuality; v != nil {
+				a.score, b.score = score.BaselineScore, score.WithVisibleScore
+				applied = applied || v.Applied
+			}
+			c.score, d.score = a.score+score.PreferenceBonus, b.score+score.PreferenceBonus
+			if i == 0 || less(a, baseline) {
+				baseline = a
+			}
+			if i == 0 || less(b, proposed) {
+				proposed = b
+			}
+			if i == 0 || less(c, noPreferenceBaseline) {
+				noPreferenceBaseline = c
+			}
+			if i == 0 || less(d, noPreferenceProposed) {
+				noPreferenceProposed = d
+			}
+		}
+		trace.GlobalKeyLatency = &GlobalKeyLatencyTrace{QualifiedRows: qualified, Applied: applied,
+			WinnerChanged:                  baseline.attempt.identity() != proposed.attempt.identity(),
+			WithoutPreferenceWinnerChanged: noPreferenceBaseline.attempt.identity() != noPreferenceProposed.attempt.identity(),
+			BaselineUID:                    baseline.attempt.Route.ChannelUID, WithVisibleUID: proposed.attempt.Route.ChannelUID,
+			BaselineWinner: baseline.attempt.traceWinner(baseline.ch.Route.Kind), WithVisibleWinner: proposed.attempt.traceWinner(proposed.ch.Route.Kind),
+			BaselineScore: baseline.score, WithVisibleScore: proposed.score}
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return less(rows[i], rows[j]) })
 	out := make([]ChannelInfo, 0, len(rows)+len(channels))
 	for tier := 0; tier < 2; tier++ {
 		for _, v := range rows {

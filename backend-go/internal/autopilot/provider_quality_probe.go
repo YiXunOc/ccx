@@ -338,6 +338,7 @@ func (p *ProviderQualityProbe) persistResult(
 	modelProfile.LastProbeAt = now
 	modelProfile.ProbeSuccess = true
 	modelProfile.ProviderQualityFirstContentMs = averageProviderQualityFirstContent(result.Samples)
+	modelProfile.ProviderQualityProbeDimensions = aggregateProviderQualityDimensions(result.Samples)
 	modelProfile.ProbeConfidence = result.Confidence
 	modelProfile.UpdatedAt = now
 
@@ -384,6 +385,25 @@ func (p *ProviderQualityProbe) newProviderQualityModelProfile(
 	}
 	applyUpstreamModelCapability(modelProfile, resolved.Capability)
 	return modelProfile
+}
+
+// Include the same zero-contribution failures and denominator as the probe total.
+func aggregateProviderQualityDimensions(samples []ProviderQualitySampleResult) *ProviderQualityDimensions {
+	if len(samples) == 0 {
+		return nil
+	}
+	var d ProviderQualityDimensions
+	for _, sample := range samples {
+		if sample.ErrorCode != "" || sample.FirstContentMs == nil || !sample.Evidence.ContentPresent {
+			continue
+		}
+		d.Completeness += sample.Dimensions.Completeness
+		d.Semantic += sample.Dimensions.Semantic
+		d.Format += sample.Dimensions.Format
+		d.Latency += sample.Dimensions.Latency
+	}
+	n := float64(len(samples))
+	return &ProviderQualityDimensions{Completeness: d.Completeness / n, Semantic: d.Semantic / n, Format: d.Format / n, Latency: d.Latency / n}
 }
 
 func averageProviderQualityFirstContent(samples []ProviderQualitySampleResult) *int64 {

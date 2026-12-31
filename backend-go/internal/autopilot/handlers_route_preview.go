@@ -39,12 +39,13 @@ type RoutePreviewRequest struct {
 // RoutePreviewSchedulerDiagnose 预演响应中的 scheduler 层诊断结果。
 // 结构与 /api/{kind}/channels/scheduler/diagnose 对齐。
 type RoutePreviewSchedulerDiagnose struct {
-	OK       bool                      `json:"ok"`
-	Kind     scheduler.ChannelKind     `json:"kind"`
-	Reason   string                    `json:"reason,omitempty"`
-	Summary  string                    `json:"summary,omitempty"`
-	Trace    *scheduler.SelectionTrace `json:"trace,omitempty"`
-	Selected *RoutePreviewSelectedInfo `json:"selected,omitempty"`
+	OK                    bool                      `json:"ok"`
+	Kind                  scheduler.ChannelKind     `json:"kind"`
+	Reason                string                    `json:"reason,omitempty"`
+	Summary               string                    `json:"summary,omitempty"`
+	Trace                 *scheduler.SelectionTrace `json:"trace,omitempty"`
+	GlobalKeyCanaryBucket string                    `json:"globalKeyCanaryBucket,omitempty"`
+	Selected              *RoutePreviewSelectedInfo `json:"selected,omitempty"`
 }
 
 // RoutePreviewSelectedInfo scheduler 层最终选中的渠道信息。
@@ -176,6 +177,16 @@ func handleRoutePreview(smartRouter *SmartRouter, sch *scheduler.ChannelSchedule
 			schedDiag = &RoutePreviewSchedulerDiagnose{
 				Kind: kind,
 			}
+			if globalKeys != nil && autopilotCfg.GlobalKeyLatencyScoring.Mode == "canary" && GlobalKeyTextProfileEligible(&profile) {
+				switch {
+				case profile.SessionID == "" && profile.PromptHash == "":
+					schedDiag.GlobalKeyCanaryBucket = "unknown"
+				case serveLatency(autopilotCfg.GlobalKeyLatencyScoring, &profile):
+					schedDiag.GlobalKeyCanaryBucket = "preview_hit"
+				default:
+					schedDiag.GlobalKeyCanaryBucket = "preview_miss"
+				}
+			}
 			if err != nil {
 				schedDiag.OK = false
 				schedDiag.Reason = err.Error()
@@ -200,6 +211,8 @@ func handleRoutePreview(smartRouter *SmartRouter, sch *scheduler.ChannelSchedule
 
 		// 把 profile 的 Model 固定为最终使用的值，便于前端展示
 		profile.Model = model
+		// Bucket inputs are internal, not part of the preview payload.
+		profile.SessionID, profile.PromptHash = "", ""
 
 		c.JSON(http.StatusOK, RoutePreviewResponse{
 			Plan:              plan,
@@ -245,6 +258,10 @@ func buildRoutePreviewProfile(
 	estTokens := estimateRoutePreviewTokens(kind, bodyBytes)
 
 	parsedBody := parseRoutePreviewBody(bodyBytes)
+	affinityBody := bodyBytes
+	if kind == scheduler.ChannelKindResponses {
+		affinityBody = utils.NormalizeMetadataUserID(bodyBytes)
+	}
 	toolUseNeed := routePreviewUsesTools(parsedBody)
 	reasoningNeed := routePreviewNeedsReasoning(parsedBody)
 	severityClass := SeverityClassRequestShape(bodyBytes)
@@ -276,6 +293,10 @@ func buildRoutePreviewProfile(
 		ReasoningNeed:         reasoningNeed,
 		SeverityClassNeed:     severityClass,
 		EmbeddingDimension:    extractRoutePreviewEmbeddingDimension(kind, bodyBytes),
+		Streaming:             RequestProfileStreaming(parsedBody),
+		SessionID:             utils.ExtractUnifiedSessionID(c, affinityBody),
+		PromptHash:            RequestProfilePromptHash(bodyBytes),
+		DomainHints:           promptAnalysis.DomainHints,
 		ClientEffortRaw:       extractRoutePreviewClientEffort(bodyBytes, string(kind)),
 		ClientEffortExplicit:  routePreviewHasExplicitEffort(bodyBytes, string(kind)),
 		RoutingScenarioHeader: routingScenarioHeader,

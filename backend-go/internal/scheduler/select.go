@@ -799,7 +799,7 @@ func (s *ChannelScheduler) SelectChannelWithOptions(ctx context.Context, opts Se
 	}
 
 	if opts.GlobalKeys != nil && !bindingSnapshot.AutopilotRouting.KillSwitch && !overflowRedirected && candidateModels == nil && routePrefix == "" && channelName == "" {
-		activeChannels = s.orderGlobalKeys(activeChannels, opts.GlobalKeys, &bindingSnapshot, outputFallback, model)
+		activeChannels = s.orderGlobalKeys(activeChannels, opts.GlobalKeys, &bindingSnapshot, outputFallback, model, trace)
 		if opts.GlobalKeys.Active {
 			trace.setOrder("manual_order_global_key", activeChannels)
 			order := &trace.Orders[len(trace.Orders)-1]

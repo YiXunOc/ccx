@@ -67,7 +67,7 @@ func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []sco
 		valid  bool
 	}
 	rows := make([]row, len(entries))
-	e := r.latencyEstimator
+	quality := routingQualityReader{latency: r.latencyEstimator}
 	samples := make(map[LatencyIdentity][]latencySample)
 	for i, se := range entries {
 		if !candidates[i].Selected {
@@ -80,19 +80,16 @@ func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []sco
 			samples[id] = nil
 		}
 	}
-	e.mu.RLock()
-	for id := range samples {
-		samples[id] = e.samples[id]
-	}
-	e.mu.RUnlock()
+	quality.snapshotLatency(samples)
 
 	type cohortEvidence struct{ byChannel map[string][]int64 }
 	groups := make(map[LatencyCohort]cohortEvidence)
 	estimates := make(map[LatencyIdentity]LatencyEstimate, len(samples))
 	for id, points := range samples {
 		// Use the same success-only latency aggregate for baseline and scoring.
-		latency, weight, last := e.recentForPolicy(points, now, policy)
-		estimates[id] = LatencyEstimate{LatencyMs: latency, EffectiveWeight: weight, LastObservedAt: last}
+		estimate := quality.estimateLatency(points, now, policy)
+		estimates[id] = estimate
+		latency, weight := estimate.LatencyMs, estimate.EffectiveWeight
 		if weight < policy.MinimumWeight() || latency <= 0 {
 			continue
 		}
@@ -129,7 +126,7 @@ func (r *SmartRouter) attachLatencyShadow(profile *RequestProfile, entries []sco
 		if row.valid && estimate.EffectiveWeight >= policy.MinimumWeight() && baseline > 0 && estimate.LatencyMs > 0 {
 			out.State = LatencyStateKnown
 			out.SpeedSource = "measured"
-			out.SpeedScore = continuousLatencySpeedScore(e.cfg.Prior, estimate.EffectiveWeight, baseline, estimate.LatencyMs)
+			out.SpeedScore = continuousLatencySpeedScore(quality.latency.cfg.Prior, estimate.EffectiveWeight, baseline, estimate.LatencyMs)
 		}
 		out.TotalScore = se.scored.Score
 		if row.valid && baseline > 0 {

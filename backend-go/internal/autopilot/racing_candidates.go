@@ -6,7 +6,7 @@ import (
 
 // racingShadowExcludesLookup 供测试替换的慢组合排除查询（默认查延迟负反馈学习结论）。
 var racingShadowExcludesLookup = func(channelUID, model string) bool {
-	return learnedLatencyDegradedLookup(channelUID, model, "")
+	return (routingQualityReader{}).readSlowState(channelUID, model, "")
 }
 
 // RacingShadowCandidates 从 SmartRouter 排名缓存中选取竞速影子候选。

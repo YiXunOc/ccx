@@ -21,7 +21,7 @@ func NormalizeSelectionTrace(trace *scheduler.SelectionTrace) *SchedulerDecision
 		return nil
 	}
 
-	summary := &SchedulerDecisionSummary{LatencyTrial: trace.LatencyTrial}
+	summary := &SchedulerDecisionSummary{LatencyTrial: trace.LatencyTrial, GlobalKeyLatency: trace.GlobalKeyLatency}
 
 	// 阶段计数
 	for _, stage := range trace.Stages {

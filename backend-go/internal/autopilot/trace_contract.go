@@ -133,13 +133,14 @@ type TraceSummary struct {
 // SchedulerDecisionSummary 是 Scheduler 裁决的规范化摘要。
 // 不复制整个 SelectionTrace，只保留阶段计数、跳过原因代码、被滤渠道明细和最终选择。
 type SchedulerDecisionSummary struct {
-	Stages            []SchedulerStageSummary   `json:"stages,omitempty"`
-	SkipReasons       []string                  `json:"skipReasons,omitempty"`
-	SkippedCandidates []SkippedCandidateSummary `json:"skippedCandidates,omitempty"`
-	SelectedUID       string                    `json:"selectedUid,omitempty"`
-	SelectedName      string                    `json:"selectedName,omitempty"`
-	SelectionCode     string                    `json:"selectionCode,omitempty"`
-	LatencyTrial *scheduler.LatencyTrialTrace `json:"latencyTrial,omitempty"`
+	GlobalKeyLatency  *scheduler.GlobalKeyLatencyTrace `json:"globalKeyLatency,omitempty"`
+	Stages            []SchedulerStageSummary          `json:"stages,omitempty"`
+	SkipReasons       []string                         `json:"skipReasons,omitempty"`
+	SkippedCandidates []SkippedCandidateSummary        `json:"skippedCandidates,omitempty"`
+	SelectedUID       string                           `json:"selectedUid,omitempty"`
+	SelectedName      string                           `json:"selectedName,omitempty"`
+	SelectionCode     string                           `json:"selectionCode,omitempty"`
+	LatencyTrial      *scheduler.LatencyTrialTrace     `json:"latencyTrial,omitempty"`
 }
 
 // SchedulerStageSummary 记录一个过滤阶段的名称和通过候选数。

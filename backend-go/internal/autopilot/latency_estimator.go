@@ -51,10 +51,11 @@ type LatencyCohort struct {
 }
 
 type LatencyObservation struct {
-	FirstContentMs int64
-	WaitBudgetMs   int64
-	At             time.Time
-	Outcome        LatencyOutcome
+	FirstContentMs     int64
+	FirstVisibleTextMs int64
+	WaitBudgetMs       int64
+	At                 time.Time
+	Outcome            LatencyOutcome
 }
 
 type LatencyEstimatorConfig struct {
@@ -74,10 +75,11 @@ type LatencyEstimate struct {
 }
 
 type latencySample struct {
-	latencyMs    int64
-	waitBudgetMs int64
-	at           time.Time
-	outcome      LatencyOutcome
+	latencyMs     int64
+	visibleTextMs int64
+	waitBudgetMs  int64
+	at            time.Time
+	outcome       LatencyOutcome
 }
 
 // LatencyEstimator is bounded to a recent in-memory observation window. It never stores prompts or credentials.
@@ -111,7 +113,7 @@ func (e *LatencyEstimator) Observe(identity LatencyIdentity, cohort LatencyCohor
 	}
 	switch observation.Outcome {
 	case LatencyOutcomeSuccess:
-		if observation.FirstContentMs <= 0 {
+		if observation.FirstContentMs <= 0 && observation.FirstVisibleTextMs <= 0 {
 			return false
 		}
 	case LatencyOutcomeQualifiedTimeout:
@@ -151,7 +153,7 @@ func (e *LatencyEstimator) Observe(identity LatencyIdentity, cohort LatencyCohor
 		}
 	}
 	kept = append(kept, latencySample{
-		latencyMs: observation.FirstContentMs, waitBudgetMs: observation.WaitBudgetMs,
+		latencyMs: observation.FirstContentMs, visibleTextMs: observation.FirstVisibleTextMs, waitBudgetMs: observation.WaitBudgetMs,
 		at: observation.At, outcome: observation.Outcome,
 	})
 	if len(kept) > 256 {
@@ -215,7 +217,7 @@ func (e *LatencyEstimator) Score(identity LatencyIdentity, cohort LatencyCohort,
 	var last time.Time
 	for _, sample := range samples {
 		age := now.Sub(sample.at)
-		if age < 0 || age > e.cfg.MaxAge {
+		if age < 0 || age > e.cfg.MaxAge || sample.outcome == LatencyOutcomeSuccess && sample.latencyMs <= 0 {
 			continue
 		}
 		weight := math.Exp2(-age.Seconds() / e.cfg.HalfLife.Seconds())
@@ -262,16 +264,24 @@ func (e *LatencyEstimator) Score(identity LatencyIdentity, cohort LatencyCohort,
 // recentContentEstimate excludes timeout observations from speed; their effect
 // belongs to the separate reliability path.
 func (e *LatencyEstimator) recentContentEstimate(samples []latencySample, now time.Time) (int64, float64, time.Time) {
+	return e.recentEstimate(samples, now, false)
+}
+
+func (e *LatencyEstimator) recentEstimate(samples []latencySample, now time.Time, visibleText bool) (int64, float64, time.Time) {
 	var mass, logs float64
 	var last time.Time
 	for _, s := range samples {
 		age := now.Sub(s.at)
-		if age < 0 || age > e.cfg.MaxAge || s.outcome != LatencyOutcomeSuccess || s.latencyMs <= 0 {
+		ms := s.latencyMs
+		if visibleText {
+			ms = s.visibleTextMs
+		}
+		if age < 0 || age > e.cfg.MaxAge || s.outcome != LatencyOutcomeSuccess || ms <= 0 {
 			continue
 		}
 		weight := math.Exp2(-age.Seconds() / e.cfg.HalfLife.Seconds())
 		mass += weight
-		logs += weight * math.Log(float64(s.latencyMs))
+		logs += weight * math.Log(float64(ms))
 		if s.at.After(last) {
 			last = s.at
 		}

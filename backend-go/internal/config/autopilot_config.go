@@ -35,6 +35,10 @@ type AutopilotRoutingConfig struct {
 	// LatencyScoring is independent of the trial budget. Empty defaults to shadow.
 	LatencyScoring LatencyScoringConfig `json:"latencyScoring,omitempty"`
 
+	// GlobalKeyLatencyScoring is independent of ordinary routing and trials.
+	// Empty is shadow-only; off bypasses both collection and the new ranking.
+	GlobalKeyLatencyScoring LatencyScoringConfig `json:"globalKeyLatencyScoring,omitempty"`
+
 	// A non-nil policy takes precedence over the legacy budget (including explicit disable).
 	LatencyRecheck *LatencyRecheckConfig `json:"latencyRecheck,omitempty"`
 	// Zero disables real-traffic latency rechecks. Budget is estimated USD per UTC day.
@@ -1478,6 +1482,16 @@ type LatencyScoringConfig struct {
 	CanaryPercent       int     `json:"canaryPercent,omitempty"`
 	MinimumSampleWeight float64 `json:"minimumSampleWeight,omitempty"`
 	MaxSampleAgeMinutes int     `json:"maxSampleAgeMinutes,omitempty"`
+}
+
+// ObservesGlobalKeyLatency accepts only supported rollout modes.
+func (c LatencyScoringConfig) ObservesGlobalKeyLatency() bool {
+	switch c.Mode {
+	case "", "shadow", "canary", "active":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c LatencyScoringConfig) MinimumWeight() float64 {

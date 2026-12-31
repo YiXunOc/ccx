@@ -814,6 +814,7 @@ func (r *SmartRouter) executeFilter(
 	costMap := make(map[string]float64, len(channels))
 	entries := make([]channelScoreEntry, 0, len(channels))
 	admitted := make([]scheduler.ChannelInfo, 0, len(channels))
+	quality := routingQualityReader{profiles: r.modelProfileStore}
 	for _, ch := range channels {
 		upstream := upstreamFor(ch)
 		if upstream == nil {
@@ -857,8 +858,8 @@ func (r *SmartRouter) executeFilter(
 		admitted = append(admitted, ch)
 		// 五元组展开：模型行 × 全量 key × effort 档（已决档+相邻降档），逐行独立评分。
 		// 同名承接语义（MappedModel 判空防质量档折算误判）由 applyResolutionIdentity 保持。
-		entries = r.expandChannelCandidates(ch, upstream, executionKind, route, modelResolutions,
-			upstreamModelCapabilities, entries, costMap, profile.TaskClass, manualOrder)
+		entries = r.expandChannelCandidatesWithQuality(ch, upstream, executionKind, route, modelResolutions,
+			upstreamModelCapabilities, entries, costMap, profile.TaskClass, &quality, manualOrder)
 	}
 	// AFP 路由：为火山 Agent Plan 渠道填充 AFP 成本（含折扣），开启时用分组归一化
 	// 替代扁平 USD 归一化，使 GLM-5.2 ×0.25 等折扣真正影响 SavingsScore。
@@ -1298,7 +1299,8 @@ func (r *SmartRouter) executeFilter(
 	}
 
 	if manualOrder != "" && mode == RoutingModeAuto && matchedIntent == nil && !fallbackUsed {
-		r.attachGlobalKeys(profile, manualOrder, result, scoredEntries, upstreamFor)
+		quality.latency = r.latencyEstimator
+		r.attachGlobalKeys(profile, manualOrder, result, scoredEntries, upstreamFor, &quality, routingCfg, r.currentTime())
 	}
 
 	// 记录 trace 信息（v3：五元组展开后行数可膨胀，落盘前按渠道/全局上限截断）
@@ -1409,32 +1411,33 @@ type channelScoreEntry struct {
 	ChannelUID         string
 	ChannelName        string // 渠道显示名（来自 upstream.Name）
 	// LatencyDegraded 延迟负反馈学习结论（渠道×模型×任务类连续慢），进 ScoringCandidate 软降权。
-	LatencyDegraded   bool
-	ChannelKind       string
-	Route             scheduler.ChannelRouteRef
-	ProtocolFidelity  string
-	ConversionPenalty float64
-	MetricsKey        string
-	KeyMask           string // 掩码后的 key，如 sk-***abc
-	MappedModel       string
-	MappingSource     string
-	MappingReason     string
-	CandidateKey      string // 五元组粒度标识：channelUID|protocol|keyIdentity|model|effort
-	OriginTier        ChannelOriginTier
-	HealthState       HealthState
-	EstimatedCost     float64
-	ChannelIndex      int
-	ModelID           string
-	BenchmarkScore    float64
-	BenchmarkKnown    bool
-	DomainProfiles    []ModelProfile
-	SupportsVision    bool // 渠道是否支持识图（模型注册表 + 画像聚合 + 手动配置覆盖）
-	SupportsDocument  bool // 渠道是否支持文档（PDF 等，模型注册表来源，无画像聚合来源）
-	SupportsToolCalls bool // legacy positive capability hint
-	ToolCallSupport   CapabilitySupport
-	ToolCallEvidence  string // static_model_prior | key_negative_probe/error/runtime | unknown
-	SupportsReasoning bool   // 兼容旧展示字段；false 不代表明确不支持
-	ReasoningSupport  CapabilitySupport
+	LatencyDegraded      bool
+	ChannelKind          string
+	Route                scheduler.ChannelRouteRef
+	ProtocolFidelity     string
+	ConversionPenalty    float64
+	MetricsKey           string
+	KeyMask              string // 掩码后的 key，如 sk-***abc
+	MappedModel          string
+	MappingSource        string
+	MappingReason        string
+	CandidateKey         string // 五元组粒度标识：channelUID|protocol|keyIdentity|model|effort
+	OriginTier           ChannelOriginTier
+	HealthState          HealthState
+	EstimatedCost        float64
+	ChannelIndex         int
+	ModelID              string
+	BenchmarkScore       float64
+	BenchmarkKnown       bool
+	DomainProfiles       []ModelProfile
+	domainFallbackFamily ModelFamily
+	SupportsVision       bool // 渠道是否支持识图（模型注册表 + 画像聚合 + 手动配置覆盖）
+	SupportsDocument     bool // 渠道是否支持文档（PDF 等，模型注册表来源，无画像聚合来源）
+	SupportsToolCalls    bool // legacy positive capability hint
+	ToolCallSupport      CapabilitySupport
+	ToolCallEvidence     string // static_model_prior | key_negative_probe/error/runtime | unknown
+	SupportsReasoning    bool   // 兼容旧展示字段；false 不代表明确不支持
+	ReasoningSupport     CapabilitySupport
 	// SupportsSeverityClass 能否完成格式约束型安全分类请求。注册表无此维度，
 	// 构造处必须显式置 true（零值 false 会把分类请求的全部候选杀光），
 	// 仅运行期实测负结论（TraitNoSeverityClass）收紧为 false。
@@ -1860,6 +1863,15 @@ func (r *SmartRouter) buildChannelEntryForKey(
 	effort EffortLevel,
 	taskClass TaskClass,
 ) channelScoreEntry {
+	quality := routingQualityReader{profiles: r.modelProfileStore}
+	return r.buildChannelEntryWithQuality(ch, upstream, channelKind, model, upstreamModelCapabilities, keyCand, keyProfiles, effort, taskClass, &quality)
+}
+
+func (r *SmartRouter) buildChannelEntryWithQuality(
+	ch scheduler.ChannelInfo, upstream *config.UpstreamConfig, channelKind string, model string,
+	upstreamModelCapabilities map[string]config.UpstreamModelCapability, keyCand *routingKeyCandidate,
+	keyProfiles map[string]*KeyEndpointProfile, effort EffortLevel, taskClass TaskClass, quality *routingQualityReader,
+) channelScoreEntry {
 	channelUID := upstream.ChannelUID
 	if channelUID == "" {
 		channelUID = fmt.Sprintf("ch_%d", ch.Index)
@@ -1942,7 +1954,7 @@ func (r *SmartRouter) buildChannelEntryForKey(
 	// 延迟负反馈学习：渠道×模型×任务类组合连续慢证据（竞速被击败/触发/首字超家族
 	// p90），软降权（calcPenalty -15），非硬排除——延迟差不是能力缺失，
 	// 快样本乐观翻转即回升（docs/specs/racing.md）。
-	entry.LatencyDegraded = learnedLatencyDegraded(channelUID, actualModel, taskClass)
+	entry.LatencyDegraded = quality.slowState(channelUID, actualModel, taskClass)
 	if modelPricing != nil {
 		listCost := metrics.CalculateTokenCostUSDWithPricing(modelPricing, 1_000_000, 1_000_000, 1_000_000, 1_000_000)
 		entry.EstimatedCost = listCost
@@ -2054,8 +2066,8 @@ func (r *SmartRouter) buildChannelEntryForKey(
 					ProviderQualityScore: 0.5, ProviderQualityConfidence: 0.3,
 					ModelFamily: modelFamily, SavingsScore: 0.5, DomainStrengthScore: 0.5,
 				}
-				r.applyModelQualityTier(&entry)
-				r.attachDomainProfiles(&entry, modelProvider)
+				quality.attachDomainProfiles(&entry, modelProvider)
+				applyModelQualityTier(&entry, entry.DomainProfiles)
 				r.applyQuotaHeadroom(&entry, channelUID)
 				return entry
 			}
@@ -2093,8 +2105,8 @@ func (r *SmartRouter) buildChannelEntryForKey(
 				ProviderQualityScore: 0.5, ProviderQualityConfidence: 0.3,
 				ModelFamily: modelFamily, SavingsScore: 0.5, DomainStrengthScore: 0.5,
 			}
-			r.applyModelQualityTier(&entry)
-			r.attachDomainProfiles(&entry, modelProvider)
+			quality.attachDomainProfiles(&entry, modelProvider)
+			applyModelQualityTier(&entry, entry.DomainProfiles)
 			r.applyQuotaHeadroom(&entry, channelUID)
 			return entry
 		}
@@ -2120,8 +2132,8 @@ func (r *SmartRouter) buildChannelEntryForKey(
 				ProviderQualityScore: 0.5, ProviderQualityConfidence: 0.3,
 				ModelFamily: modelFamily, SavingsScore: 0.5, DomainStrengthScore: 0.5,
 			}
-			r.applyModelQualityTier(&entry)
-			r.attachDomainProfiles(&entry, modelProvider)
+			quality.attachDomainProfiles(&entry, modelProvider)
+			applyModelQualityTier(&entry, entry.DomainProfiles)
 			r.applyQuotaHeadroom(&entry, channelUID)
 			return entry
 		}
@@ -2133,8 +2145,8 @@ func (r *SmartRouter) buildChannelEntryForKey(
 		ProviderQualityScore: 0.5, ProviderQualityConfidence: 0.3,
 		ModelFamily: modelFamily, SavingsScore: 0.5, DomainStrengthScore: 0.5,
 	}
-	r.applyModelQualityTier(&entry)
-	r.attachDomainProfiles(&entry, modelProvider)
+	quality.attachDomainProfiles(&entry, modelProvider)
+	applyModelQualityTier(&entry, entry.DomainProfiles)
 	r.applyQuotaHeadroom(&entry, channelUID)
 	return entry
 }
@@ -2187,29 +2199,27 @@ func (r *SmartRouter) aggregateSiblingChannelProfile(channelUID string) (Channel
 // 的聚合档位会把前者的 Premium 错投给后者，导致轻量/worker 请求持续选择 K3。
 // 优先使用精确模型画像；自动发现的旧画像若模型族尚未补齐，则回退到当前
 // 模型注册表推导；只有发生实际映射时才用注册表结果覆盖聚合档位。
-func (r *SmartRouter) applyModelQualityTier(entry *channelScoreEntry) {
+func applyModelQualityTier(entry *channelScoreEntry, profiles []ModelProfile) {
 	if entry == nil || entry.ModelID == "" {
 		return
 	}
 
 	quality := QualityTier("")
-	if r.modelProfileStore != nil && entry.ChannelUID != "" {
-		for _, profile := range r.modelProfileStore.ListActiveByChannel(entry.ChannelUID) {
-			if profile.ChannelKind != entry.ChannelKind ||
-				!strings.EqualFold(profile.ModelID, entry.ModelID) || profile.QualityTier == "" {
-				continue
+	for _, profile := range profiles {
+		if profile.ChannelKind != entry.ChannelKind ||
+			!strings.EqualFold(profile.ModelID, entry.ModelID) || profile.QualityTier == "" {
+			continue
+		}
+		// auto_discovery 旧版本可能把 K3 写成 unknown/low；注册表是这类
+		// 模型的能力事实源，避免陈旧画像继续把 K3 当成低档模型。
+		if profile.Source == "auto_discovery" {
+			family := InferModelFamily(profile.ModelID, "")
+			if family != ModelFamilyUnknown {
+				profile.QualityTier = ModelProfileQualityTier(profile.ModelID, family)
 			}
-			// auto_discovery 旧版本可能把 K3 写成 unknown/low；注册表是这类
-			// 模型的能力事实源，避免陈旧画像继续把 K3 当成低档模型。
-			if profile.Source == "auto_discovery" {
-				family := InferModelFamily(profile.ModelID, "")
-				if family != ModelFamilyUnknown {
-					profile.QualityTier = ModelProfileQualityTier(profile.ModelID, family)
-				}
-			}
-			if quality == "" || qualityTierRank(profile.QualityTier) > qualityTierRank(quality) {
-				quality = profile.QualityTier
-			}
+		}
+		if quality == "" || qualityTierRank(profile.QualityTier) > qualityTierRank(quality) {
+			quality = profile.QualityTier
 		}
 	}
 	if quality == "" && entry.MappedModel != "" {
@@ -2509,47 +2519,17 @@ func normalizeCostGroup(costs map[string]float64) map[string]float64 {
 	return result
 }
 
-func (r *SmartRouter) attachDomainProfiles(entry *channelScoreEntry, provider string) {
-	if entry == nil {
-		return
-	}
-	if r.modelProfileStore != nil && entry.ChannelUID != "" && entry.ModelID != "" {
-		for _, profile := range r.modelProfileStore.ListActiveByChannel(entry.ChannelUID) {
-			if profile.ChannelKind != entry.ChannelKind || !strings.EqualFold(profile.ModelID, entry.ModelID) {
-				continue
-			}
-			if profile.ModelFamily == ModelFamilyUnknown || profile.ModelFamily == "" {
-				profile.ModelFamily = InferModelFamily(profile.ModelID, provider)
-			}
-			entry.DomainProfiles = append(entry.DomainProfiles, profile)
-		}
-		sort.SliceStable(entry.DomainProfiles, func(i, j int) bool {
-			if entry.DomainProfiles[i].MetricsKey != entry.DomainProfiles[j].MetricsKey {
-				return entry.DomainProfiles[i].MetricsKey < entry.DomainProfiles[j].MetricsKey
-			}
-			return entry.DomainProfiles[i].UpdatedAt.Before(entry.DomainProfiles[j].UpdatedAt)
-		})
-	}
-	if len(entry.DomainProfiles) == 0 {
-		entry.DomainProfiles = []ModelProfile{{
-			ChannelUID:  entry.ChannelUID,
-			ChannelKind: entry.ChannelKind,
-			ModelID:     entry.ModelID,
-			ModelFamily: InferModelFamily(entry.ModelID, provider),
-		}}
-	}
-}
-
 func applyDomainStrength(entry *channelScoreEntry, domain TaskDomain) {
 	if entry == nil {
 		return
 	}
 	profiles := entry.DomainProfiles
-	if len(profiles) == 0 {
-		profiles = []ModelProfile{{ModelID: entry.ModelID, ModelFamily: entry.ScoringCandidate.ModelFamily}}
+	selected := ModelProfile{ModelID: entry.ModelID, ModelFamily: entry.domainFallbackFamily}
+	if len(profiles) > 0 {
+		selected = profiles[0]
+	} else if selected.ModelFamily == "" {
+		selected.ModelFamily = entry.ScoringCandidate.ModelFamily
 	}
-
-	selected := profiles[0]
 	// effort 档锚定：候选行已决档时基准证据优先精确匹配 (domain, effort)，
 	// 跨档回退降低置信度（ResolveDomainStrengthForEffort 契约）；passthrough 行为空档。
 	best := ResolveDomainStrengthForEffort(&selected, domain, entry.Effort)
@@ -2568,9 +2548,9 @@ func applyDomainStrength(entry *channelScoreEntry, domain TaskDomain) {
 	if selected.ModelFamily != "" && selected.ModelFamily != ModelFamilyUnknown {
 		entry.ScoringCandidate.ModelFamily = selected.ModelFamily
 	}
-	if confidence := effectiveProviderQualityConfidence(selected); confidence > 0 {
-		entry.ScoringCandidate.ProviderQualityScore = selected.ProviderQualityScore
-		entry.ScoringCandidate.ProviderQualityConfidence = confidence
+	if q := profileQuality(&selected); q.confidence > 0 {
+		entry.ScoringCandidate.ProviderQualityScore = q.score
+		entry.ScoringCandidate.ProviderQualityConfidence = q.confidence
 	}
 }
 
@@ -2674,6 +2654,7 @@ func (r *SmartRouter) collectChannelEntries(profile *RequestProfile, order ...Co
 	}
 
 	entries := make([]channelScoreEntry, 0, len(upstreams))
+	quality := routingQualityReader{profiles: r.modelProfileStore}
 	for i, upstream := range upstreams {
 		status := upstream.Status
 		if status == "" {
@@ -2710,8 +2691,8 @@ func (r *SmartRouter) collectChannelEntries(profile *RequestProfile, order ...Co
 		}
 		// 五元组展开与真实路径同构（模型 × 全量 key × effort 档）。
 		route := scheduler.ChannelRouteRef{Kind: channelKind, Index: i, ChannelUID: upstream.ChannelUID}
-		entries = r.expandChannelCandidates(ch, &upstream, channelKind, route,
-			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, profile.TaskClass, order...)
+		entries = r.expandChannelCandidatesWithQuality(ch, &upstream, channelKind, route,
+			modelResolutions, cfg.UpstreamModelCapabilities, entries, nil, profile.TaskClass, &quality, order...)
 	}
 	return entries
 }

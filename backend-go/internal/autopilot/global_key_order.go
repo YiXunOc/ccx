@@ -2,6 +2,7 @@ package autopilot
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"time"
 
@@ -33,9 +34,15 @@ func GlobalKeyRequestAllowed(kind scheduler.ChannelKind, operation string, body 
 	return true
 }
 
+// GlobalKeyTextProfileEligible limits the first rollout to comparable text-only SSE.
+func GlobalKeyTextProfileEligible(p *RequestProfile) bool {
+	return p != nil && p.Streaming && p.Operation == "completion" && p.EstTokens > 0 && p.TaskClass != "" &&
+		(p.ChannelKind == "chat" || p.ChannelKind == "responses") && !p.ToolUseNeed && !p.HasImage && !p.HasDocument
+}
+
 // attachGlobalKeys retains executable combinations alongside the legacy route list.
 // A rejected row never appears in this list, even when legacy admission fails open.
-func (r *SmartRouter) attachGlobalKeys(profile *RequestProfile, pref CostPreferenceMode, routes []scheduler.ChannelInfo, rows []scoredChannelEntry, upstreamFor func(scheduler.ChannelInfo) *config.UpstreamConfig) {
+func (r *SmartRouter) attachGlobalKeys(profile *RequestProfile, pref CostPreferenceMode, routes []scheduler.ChannelInfo, rows []scoredChannelEntry, upstreamFor func(scheduler.ChannelInfo) *config.UpstreamConfig, quality *routingQualityReader, cfg config.AutopilotRoutingConfig, now time.Time) {
 	slots := make(map[scheduler.ChannelRouteKey]int)
 	for i, ch := range routes {
 		if ch.CollectGlobalKeys {
@@ -52,11 +59,21 @@ func (r *SmartRouter) attachGlobalKeys(profile *RequestProfile, pref CostPrefere
 	case CostPrefQualityFirst:
 		weight = 3.5
 	}
-	profiles := make(map[string][]ModelProfile)
 	type identity struct {
 		route           scheduler.ChannelRouteKey
 		key, url, model string
 	}
+	policy := cfg.GlobalKeyLatencyScoring
+	measure := weight != 0 && quality.latency != nil && policy.ObservesGlobalKeyLatency() && GlobalKeyTextProfileEligible(profile)
+	apply := measure && serveLatency(policy, profile)
+	effortPolicy := effortPolicyFor(cfg.ReasoningEffort)
+	type pendingQuality struct {
+		slot, index int
+		id          LatencyIdentity
+		probe       providerQualityEvidence
+	}
+	var pending []pendingQuality
+	var samples map[LatencyIdentity][]latencySample
 	seen := make(map[identity]bool)
 	comparable := true
 	model := ""
@@ -91,31 +108,28 @@ func (r *SmartRouter) attachGlobalKeys(profile *RequestProfile, pref CostPrefere
 			}
 			seen[id] = true
 			adjustment := 0.0
-			if weight != 0 && r.modelProfileStore != nil {
-				records, loaded := profiles[e.ChannelUID]
-				if !loaded {
-					records = r.modelProfileStore.ListActiveByChannel(e.ChannelUID)
-					profiles[e.ChannelUID] = records
-				}
+			var probe providerQualityEvidence
+			if weight != 0 && len(quality.channelProfiles(e.ChannelUID)) > 0 {
 				mk := computeMetricsIdentityKey(url, key, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(e.Route.Kind), u.ServiceType))
-				for i := range records {
-					p := &records[i]
-					if p.ChannelKind != e.Route.Kind || p.LastProbeAt.IsZero() || r.currentTime().Sub(p.LastProbeAt) > 7*24*time.Hour {
-						continue
+				probe = quality.exactProfile(e.ChannelUID, e.Route.Kind, mk, e.ModelID, now, true)
+				if probe.known {
+					adjustment = weight * math.Min(probe.confidence, 1) * (.5 - probe.score)
+				}
+			}
+			endpoint := GenerateEndpointUID(u.ChannelUID, url, e.KeyHash)
+			effort := string(effortPolicy.effectiveCandidateEffort(profile, e.Effort))
+			if measure && (e.Route.Kind == "responses" && u.ServiceType == "responses" || e.Route.Kind == "chat" && u.ServiceType == "openai") {
+				if id, _, ok := StreamingLatencyIdentity(profile, u.ChannelUID, e.Route.Kind, endpoint, e.KeyHash, e.ModelID, effort); ok {
+					if samples == nil {
+						samples = make(map[LatencyIdentity][]latencySample)
 					}
-					if q, ok := ManualOrderQuality(records[i:i+1], e.ModelID, mk); ok {
-						confidence := p.ProviderQualityConfidence
-						if confidence > 1 {
-							confidence = 1
-						}
-						adjustment = weight * confidence * (.5 - q)
-						break
-					}
+					samples[id] = nil
+					pending = append(pending, pendingQuality{i, len(ch.GlobalKeyCandidates), id, probe})
 				}
 			}
 			ch.GlobalKeyCandidates = append(ch.GlobalKeyCandidates, scheduler.GlobalKeyCandidate{
-				Route: e.Route.Key(), KeyIdentity: e.KeyIdentity, KeyHash: e.KeyHash, EndpointUID: GenerateEndpointUID(u.ChannelUID, url, e.KeyHash), URL: url, Model: e.ModelID,
-				Effort: string(effortPolicyFor(r.routingSnapshot().ReasoningEffort).effectiveCandidateEffort(profile, e.Effort)), QuotaGroup: e.QuotaGroup, Price: *e.relativePrice, QualityAdjustment: adjustment, KeyOrder: e.KeyOrder,
+				Route: e.Route.Key(), KeyIdentity: e.KeyIdentity, KeyHash: e.KeyHash, EndpointUID: endpoint, URL: url, Model: e.ModelID,
+				Effort: effort, QuotaGroup: e.QuotaGroup, Price: *e.relativePrice, QualityAdjustment: adjustment, KeyOrder: e.KeyOrder,
 			})
 		}
 	}
@@ -125,5 +139,40 @@ func (r *SmartRouter) attachGlobalKeys(profile *RequestProfile, pref CostPrefere
 				routes[i].GlobalKeyCandidates[j].QualityAdjustment = 0
 			}
 		}
+		return
 	}
+	if len(pending) == 0 {
+		return
+	}
+	quality.snapshotLatency(samples)
+	for _, row := range pending {
+		est := quality.estimateVisibleText(samples[row.id], now, policy)
+		if est.LatencyMs <= 0 || est.EffectiveWeight < policy.MinimumWeight() {
+			continue
+		}
+		c := &routes[row.slot].GlobalKeyCandidates[row.index]
+		change, ok := globalKeyVisibleQualityDelta(weight, row.probe, est)
+		if !ok {
+			continue
+		}
+		c.VisibleQuality = &scheduler.GlobalKeyVisibleQuality{
+			Delta: change, FirstTextMs: est.LatencyMs, SampleWeight: est.EffectiveWeight, Applied: apply,
+		}
+	}
+}
+
+// Old totals and manual feedback have no trustworthy speed breakdown. Keep
+// them unchanged. With no total, score just the 15% speed evidence vs neutral.
+func globalKeyVisibleQualityDelta(weight float64, probe providerQualityEvidence, observed LatencyEstimate) (float64, bool) {
+	speed := providerQualityLatencyScore(observed.LatencyMs)
+	confidence := observed.EffectiveWeight / (observed.EffectiveWeight + latencyNeutralPrior)
+	if !probe.known {
+		return weight * providerQualitySpeedWeight * confidence * (.5 - speed), true
+	}
+	if probe.source != providerQualitySourceProbe || probe.probeDimensions == nil {
+		return 0, false
+	}
+	// Remove the old speed contribution before substituting the confidence-
+	// adjusted real speed on the same scale. All other terms stay unchanged.
+	return weight * providerQualitySpeedWeight * (math.Min(probe.confidence, 1)*(probe.probeDimensions.Latency-.5) + confidence*(.5-speed)), true
 }

@@ -98,6 +98,10 @@ func MaybeLearnLatencyDegradation(c *gin.Context, channelUID, apiKey, model stri
 
 // RecordLatencyObservationFromSuccess records a real outbound attempt sample without changing routing.
 func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, apiKey, protocol, model, effort string) {
+	recordLatencyObservationFromSuccess(c, channelUID, baseURL, apiKey, protocol, model, effort, 0)
+}
+
+func recordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, apiKey, protocol, model, effort string, visibleTextMs int64) {
 	if c == nil || channelUID == "" || baseURL == "" || apiKey == "" || protocol == "" || model == "" {
 		return
 	}
@@ -106,7 +110,7 @@ func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, ap
 		return
 	}
 	firstContentMs := observer.AttemptFirstContentMs()
-	if firstContentMs <= 0 {
+	if firstContentMs <= 0 && visibleTextMs <= 0 {
 		return
 	}
 	profile, ok := autopilot.RequestProfileFromContext(c.Request.Context())
@@ -120,7 +124,7 @@ func RecordLatencyObservationFromSuccess(c *gin.Context, channelUID, baseURL, ap
 		return
 	}
 	recordLatencyObservation(identity, cohort, autopilot.LatencyObservation{
-		FirstContentMs: firstContentMs, At: time.Now().UTC(), Outcome: autopilot.LatencyOutcomeSuccess,
+		FirstContentMs: firstContentMs, FirstVisibleTextMs: visibleTextMs, At: time.Now().UTC(), Outcome: autopilot.LatencyOutcomeSuccess,
 	})
 }
 

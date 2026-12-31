@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/keypool"
@@ -230,6 +231,17 @@ func (r *SmartRouter) expandChannelCandidates(
 	taskClass TaskClass,
 	order ...CostPreferenceMode,
 ) []channelScoreEntry {
+	quality := routingQualityReader{profiles: r.modelProfileStore}
+	return r.expandChannelCandidatesWithQuality(ch, upstream, executionKind, route, resolutions, upstreamModelCapabilities, out, costMap, taskClass, &quality, order...)
+}
+
+func (r *SmartRouter) expandChannelCandidatesWithQuality(
+	ch scheduler.ChannelInfo, upstream *config.UpstreamConfig, executionKind string,
+	route scheduler.ChannelRouteRef, resolutions []channelModelResolution,
+	upstreamModelCapabilities map[string]config.UpstreamModelCapability,
+	out []channelScoreEntry, costMap map[string]float64, taskClass TaskClass,
+	quality *routingQualityReader, order ...CostPreferenceMode,
+) []channelScoreEntry {
 	if len(resolutions) == 0 {
 		return out
 	}
@@ -272,29 +284,40 @@ func (r *SmartRouter) expandChannelCandidates(
 			}
 		}
 		var orderEvidence map[int]ManualOrderItem
-		if len(order) > 0 && order[0] != "" {
-			orderEvidence = make(map[int]ManualOrderItem, len(keys))
-			sort.SliceStable(keys, func(i, j int) bool { return keys[i].Index < keys[j].Index })
-			items := make([]ManualOrderItem, len(keys))
-			var profiles []ModelProfile
-			if order[0] == CostPrefBalanced && r.modelProfileStore != nil {
-				profiles = r.modelProfileStore.ListActiveByChannel(channelUID)
-			}
-			for i, k := range keys {
-				url := latencyBaseURL(upstream, k.APIKey)
+		var singleOrderEvidence ManualOrderItem
+		if len(order) > 0 && order[0] != "" && len(keys) > 0 {
+			evidenceFor := func(k routingKeyCandidate) ManualOrderItem {
 				actual := res.ActualModel
 				if len(source) != 0 {
 					actual, _ = upstream.ResolveKeyModel(source[0], k.APIKey)
 				}
-				q, ok := ManualOrderQuality(profiles, actual, computeMetricsIdentityKey(url, k.APIKey, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(executionKind), upstream.ServiceType)))
-				items[i] = ManualOrderItem{Cost: k.Index, Quality: q, QualityKnown: ok, Model: actual}
-				orderEvidence[k.Index] = items[i]
+				item := ManualOrderItem{Cost: k.Index, Model: actual}
+				if order[0] == CostPrefBalanced && len(quality.channelProfiles(channelUID)) > 0 {
+					url := latencyBaseURL(upstream, k.APIKey)
+					mk := computeMetricsIdentityKey(url, k.APIKey, scheduler.NormalizedMetricsServiceType(scheduler.ChannelKind(executionKind), upstream.ServiceType))
+					q := quality.exactProfile(channelUID, "", mk, actual, time.Time{}, false)
+					item.Quality, item.QualityKnown = q.score, q.known
+				}
+				return item
 			}
-			ranked := make([]routingKeyCandidate, len(keys))
-			for i, j := range ManualOrderIndices(order[0], items) {
-				ranked[i] = keys[j]
+			if len(keys) == 1 {
+				// No within-channel sort is needed, but the evidence still
+				// participates in ordering between channels.
+				singleOrderEvidence = evidenceFor(keys[0])
+			} else {
+				orderEvidence = make(map[int]ManualOrderItem, len(keys))
+				sort.SliceStable(keys, func(i, j int) bool { return keys[i].Index < keys[j].Index })
+				items := make([]ManualOrderItem, len(keys))
+				for i, k := range keys {
+					items[i] = evidenceFor(k)
+					orderEvidence[k.Index] = items[i]
+				}
+				ranked := make([]routingKeyCandidate, len(keys))
+				for i, j := range ManualOrderIndices(order[0], items) {
+					ranked[i] = keys[j]
+				}
+				keys = ranked
 			}
-			keys = ranked
 		}
 		efforts := res.EffortChain
 		effortDecided := res.EffortDecided
@@ -305,14 +328,14 @@ func (r *SmartRouter) expandChannelCandidates(
 
 		if len(keys) == 0 {
 			// fail-open：渠道无可用 key 信息时保持单行无 key 维，不因 key 维丢失渠道。
-			entry := r.buildChannelEntryForKey(ch, upstream, executionKind, res.ActualModel,
-				upstreamModelCapabilities, nil, keyProfiles, efforts[0], taskClass)
+			entry := r.buildChannelEntryWithQuality(ch, upstream, executionKind, res.ActualModel,
+				upstreamModelCapabilities, nil, keyProfiles, efforts[0], taskClass, quality)
 			applyResolutionIdentity(&entry, channelUID, executionKind, res, "", "", "", efforts[0], effortDecided)
 			entry.Route = route
 			entry.ProtocolFidelity = ch.ProtocolFidelity
 			entry.EndpointUID = GenerateEndpointUID(channelUID, upstream.BaseURL, entry.KeyHash)
 			entry.ConversionPenalty = ch.ConversionPenalty
-			r.applyModelQualityTier(&entry)
+			applyModelQualityTier(&entry, entry.DomainProfiles)
 			channelRows++
 			out = append(out, entry)
 			if costMap != nil {
@@ -342,19 +365,23 @@ func (r *SmartRouter) expandChannelCandidates(
 					stop = true
 					break
 				}
-				entry := r.buildChannelEntryForKey(ch, upstream, executionKind, keyRes.ActualModel,
-					upstreamModelCapabilities, &key, keyProfiles, effort, taskClass)
+				entry := r.buildChannelEntryWithQuality(ch, upstream, executionKind, keyRes.ActualModel,
+					upstreamModelCapabilities, &key, keyProfiles, effort, taskClass, quality)
 				applyResolutionIdentity(&entry, channelUID, executionKind, keyRes, key.KeyIdentity, key.KeyHash, key.QuotaGroup, effort, effortDecided)
 				entry.Route = route
 				entry.KeyOrder = key.Index
 				if ch.CollectGlobalKeys && len(order) > 0 && order[0] != "" {
 					entry.relativePrice = upstream.RelativePriceForKey(key.APIKey)
 				}
-				entry.ManualOrderQuality = orderEvidence[key.Index]
+				if len(keys) == 1 {
+					entry.ManualOrderQuality = singleOrderEvidence
+				} else {
+					entry.ManualOrderQuality = orderEvidence[key.Index]
+				}
 				entry.ProtocolFidelity = ch.ProtocolFidelity
 				entry.EndpointUID = GenerateEndpointUID(channelUID, latencyBaseURL(upstream, key.APIKey), key.KeyHash)
 				entry.ConversionPenalty = ch.ConversionPenalty
-				r.applyModelQualityTier(&entry)
+				applyModelQualityTier(&entry, entry.DomainProfiles)
 				channelRows++
 				out = append(out, entry)
 				if costMap != nil {

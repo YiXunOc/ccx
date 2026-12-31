@@ -1,6 +1,8 @@
 package autopilot
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	"github.com/BenedictKing/ccx/internal/config"
@@ -41,6 +43,22 @@ type RequestProfileFeatures struct {
 	// ScenarioCfg 全局场景配置快照（由 handler 层从 ConfigManager 读取传入；
 	// 零值时仅请求头声明的场景可生效）。
 	ScenarioCfg config.ScenarioRoutingConfig
+}
+
+// RequestProfileStreaming reads the explicit stream flag (protocol path
+// overrides, such as Gemini, are supplied by the caller).
+func RequestProfileStreaming(req map[string]interface{}) bool {
+	stream, _ := req["stream"].(bool)
+	return stream
+}
+
+// RequestProfilePromptHash preserves the shared rollout fingerprint of raw ingress bytes.
+func RequestProfilePromptHash(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:8])
 }
 
 // BuildRequestProfile 将协议无关特征收敛为 SmartRouter 使用的请求画像。

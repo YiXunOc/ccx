@@ -297,7 +297,9 @@ func BuildEndpointPolicy(deps EndpointPolicyDeps, req *RequestProfile, mode Rout
 	if resolver := deps.ModelResolver; resolver != nil && resolver.profileStore != nil {
 		policy.ManualOrderQuality = func(uid, kind, url, key, service, model string) (float64, bool) {
 			metricsKey := computeMetricsIdentityKey(url, key, service)
-			return ManualOrderQuality(resolver.profileStore.GetModelProfiles(uid, kind, metricsKey), model, metricsKey)
+			reader := routingQualityReader{profiles: resolver.profileStore}
+			q := reader.bindingProfile(uid, kind, metricsKey, model)
+			return q.score, q.known
 		}
 	}
 	return policy

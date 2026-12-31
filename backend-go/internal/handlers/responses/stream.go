@@ -176,6 +176,7 @@ func handleStreamSuccess(
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("%w: %v", common.ErrInvalidResponseBody, err)
 	}
+	common.ObserveDecodedVisibleText(c.Request.Context(), resp)
 
 	if envCfg.EnableResponseLogs {
 		responseTime := time.Since(startTime).Milliseconds()

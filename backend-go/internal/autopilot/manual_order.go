@@ -1,9 +1,9 @@
 package autopilot
 
 import (
-	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BenedictKing/ccx/internal/config"
 	"github.com/BenedictKing/ccx/internal/routingref"
@@ -102,12 +102,8 @@ func ManualOrderIndices(mode CostPreferenceMode, items []ManualOrderItem) []int 
 // ManualOrderQuality uses explicit same-model supplier evidence, not tier priors
 // or an inferred quality number copied across Keys.
 func ManualOrderQuality(profiles []ModelProfile, model, metricsKey string) (float64, bool) {
-	for _, p := range profiles {
-		if p.MetricsKey == metricsKey && metricsKey != "" && strings.EqualFold(p.ModelID, model) && effectiveProviderQualityConfidence(p) >= 0.5 && !math.IsNaN(p.ProviderQualityScore) && p.ProviderQualityScore >= 0 && p.ProviderQualityScore <= 1 && (p.ProviderQualitySource == "probe" || p.ProviderQualitySource == "user_feedback") {
-			return p.ProviderQualityScore, true
-		}
-	}
-	return 0, false
+	q := findRoutingProfileQuality(profiles, "", metricsKey, model, time.Time{}, false)
+	return q.score, q.known
 }
 
 func sortManualOrderRows(rows []scoredChannelEntry, pref CostPreferenceMode, intent string) {

@@ -1150,6 +1150,9 @@ type ModelProfile struct {
 	ProviderQualityProbeVersion   string  `json:"providerQualityProbeVersion,omitempty"`   // 固定 canary 版本，仅 source=probe 时有值
 	ProviderQualityFirstContentMs *int64  `json:"providerQualityFirstContentMs,omitempty"` // L3 成功样本的平均首段正文耗时
 
+	// Only new probes retain independently measured dimensions; nil means a legacy total.
+	ProviderQualityProbeDimensions *ProviderQualityDimensions `json:"providerQualityProbeDimensions,omitempty"`
+
 	// ── 任务域优势（不同模型的强项任务不同）──
 	// 缺省时回退到 ModelFamily 级种子矩阵（§5.7），0.5 = 中性
 	TaskDomainStrengths map[TaskDomain]float64 `json:"taskDomainStrengths,omitempty"`

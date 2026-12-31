@@ -1455,20 +1455,18 @@ func compareRankedModelCost(candidate, current rankedModelCandidate) (better boo
 // A v2 reprobe intentionally keeps the stored value, so the score version
 // alone cannot establish the provenance of ProbeLatencyMs on those rows.
 func modelRankingProbeLatencyMs(profile ModelProfile) int64 {
-	if strings.EqualFold(profile.ProviderQualitySource, providerQualitySourceProbe) {
-		return 0
-	}
-	return profile.ProbeLatencyMs
+	return profileQuality(&profile).probeLatencyMs
 }
 
 // measuredProviderQualityScore 将供应商实测质量按置信度向 0.5 中性值收缩。
 // 无可信观测时保持中性，避免零值被误判为最差质量。
 func measuredProviderQualityScore(profile ModelProfile) float64 {
-	confidence := clampUnit(effectiveProviderQualityConfidence(profile))
+	q := profileQuality(&profile)
+	confidence := clampUnit(q.confidence)
 	if confidence < 0.5 {
 		return 0.5
 	}
-	quality := clampUnit(profile.ProviderQualityScore)
+	quality := clampUnit(q.score)
 	return 0.5 + (quality-0.5)*confidence
 }
 

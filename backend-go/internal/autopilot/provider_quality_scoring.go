@@ -10,11 +10,10 @@ import (
 // effectiveProviderQualityConfidence keeps legacy header-timed canary scores
 // out of all current comparisons without rewriting the stored evidence.
 func effectiveProviderQualityConfidence(profile ModelProfile) float64 {
-	if strings.EqualFold(profile.ProviderQualitySource, providerQualitySourceProbe) && profile.ProviderQualityProbeVersion != providerQualityCanaryVersion {
-		return 0
-	}
-	return profile.ProviderQualityConfidence
+	return profileQuality(&profile).confidence
 }
+
+const providerQualitySpeedWeight = 0.15
 
 func scoreProviderQualityOutput(text string, firstContentMs int64) (ProviderQualityDimensions, ProviderQualityEvidence, float64) {
 	evidence := ProviderQualityEvidence{ContentPresent: strings.TrimSpace(text) != ""}
@@ -62,7 +61,7 @@ func scoreProviderQualityOutput(text string, firstContentMs int64) (ProviderQual
 	score := 0.40*dimensions.Completeness +
 		0.30*dimensions.Semantic +
 		0.15*dimensions.Format +
-		0.15*dimensions.Latency
+		providerQualitySpeedWeight*dimensions.Latency
 	return dimensions, evidence, roundProviderQuality(score)
 }
 
